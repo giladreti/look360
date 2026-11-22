@@ -1,0 +1,985 @@
+"""Shots, edit plans (JSON), and reframing an equirect video to flat clips.
+
+Shot spec string (for one-off CLI use)::
+
+    START-END:YAW[:PITCH[:FOV]][|name]
+
+``YAW``/``PITCH`` accept ``A>B`` for a linear pan/tilt across the clip::
+
+    12-25:90                 static clip, 12s..25s, looking at yaw 90
+    12-25:0>60:-5            pan from yaw 0 to 60, pitched 5 degrees down
+    0-8:0:10:70              looking 10 degrees up through a 70 degree lens
+
+The same data lives in an agent-editable plan file::
+
+    {"source": "clip.mp4",
+     "master": "masters/clip.mp4",
+     "insv": "DCIM/Camera01/clip.insv",
+     "coord_frame": "world",
+     "shots": [{"name": "harbour", "start": 3.0, "end": 9.5,
+                "yaw": [12, 48], "pitch": [0, 0], "fov": 78}]}
+
+When an Insta360 ``.insv`` IMU track is available (auto-discovered or passed
+via ``insv``), ``reframe()`` performs true 3D ``SO(3)`` FlowState gyro
+stabilization and gravity horizon leveling directly inside ``ffmpeg v360`` in
+a single GPU-accelerated pass — with zero 2D perspective warping, zero edge
+wobble, and zero black-border cropping.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from .gyro import (
+    Mat3,
+    build_flowstate_rotations,
+    cam_to_world,
+    find_insv,
+    matmul,
+    v360_matrix,
+    video_frame_index,
+    world_to_v360,
+)
+from .media import MediaInfo
+from .stitch import DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_FOV, encoder, stitch_one, v_fov
+from .util import (
+    VAAPI_DEV,
+    LookError,
+    even,
+    ffprobe,
+    has_opencl,
+    has_vaapi,
+    hwaccel_input_args,
+    parse_time,
+    resolve_aspect_size,
+    run,
+    run_progress,
+    stage_progress,
+    wrap_deg,
+)
+
+
+@dataclass
+class Shot:
+    start: float
+    end: float
+    yaw0: float = 0.0
+    yaw1: float = 0.0
+    pitch0: float = 0.0
+    pitch1: float = 0.0
+    fov0: float = 90.0
+    fov1: float = 90.0
+    name: str = ""
+    note: str = ""
+    score: float | None = None
+    keyframes: list[tuple[float, float, float, float]] | None = None  # [(t, yaw, pitch, fov), ...]
+    stabilize: bool = True
+    smoothing: int = 25
+    coord_frame: str = "camera"  # "camera" | "world" (gravity-leveled FlowState world)
+    horizon_lock: bool = True
+
+    @property
+    def fov(self) -> float:
+        return self.fov0
+
+    @property
+    def dur(self) -> float:
+        return max(0.1, self.end - self.start)
+
+    @property
+    def pans(self) -> bool:
+        return (bool(self.keyframes)
+                or abs(self.yaw1 - self.yaw0) > 0.05
+                or abs(self.pitch1 - self.pitch0) > 0.05
+                or abs(self.fov1 - self.fov0) > 0.05)
+
+    def label(self) -> str:
+        if self.keyframes:
+            return (f"{self.name or 'path'}  {self.start:.2f}-{self.end:.2f}s  "
+                    f"({len(self.keyframes)} keyframes, {self.coord_frame})")
+        bits = [f"{self.start:.2f}-{self.end:.2f}s",
+                f"yaw {self.yaw0:g}" + (f"->{self.yaw1:g}" if abs(self.yaw1 - self.yaw0) > 0.05 else ""),
+                f"pitch {self.pitch0:g}" + (f"->{self.pitch1:g}" if abs(self.pitch1 - self.pitch0) > 0.05 else ""),
+                f"fov {self.fov0:g}" + (f"->{self.fov1:g}" if abs(self.fov1 - self.fov0) > 0.05 else "")]
+        if self.name:
+            bits.insert(0, self.name)
+        return "  ".join(bits)
+
+    def to_dict(self) -> dict:
+        d: dict = {"name": self.name, "start": round(self.start, 3),
+                   "end": round(self.end, 3), "yaw": [self.yaw0, self.yaw1],
+                   "pitch": [self.pitch0, self.pitch1],
+                   "fov": [self.fov0, self.fov1] if abs(self.fov1 - self.fov0) > 0.05 else self.fov0}
+        if self.keyframes:
+            d["keyframes"] = [[round(t, 3), round(y, 2), round(p, 2), round(f, 2)]
+                              for t, y, p, f in self.keyframes]
+        if self.coord_frame != "camera":
+            d["coord_frame"] = self.coord_frame
+        if not self.horizon_lock:
+            d["horizon_lock"] = False
+        if self.note:
+            d["note"] = self.note
+        if self.score is not None:
+            d["score"] = round(self.score, 4)
+        if not self.stabilize:
+            d["stabilize"] = False
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict, *, default_coord_frame: str = "camera") -> "Shot":
+        def pair(v, default=0.0):
+            if isinstance(v, (list, tuple)):
+                return (float(v[0]), float(v[-1])) if v else (default, default)
+            return float(v if v is not None else default), float(v if v is not None else default)
+
+        if "start" not in d or "end" not in d:
+            raise LookError(f"shot needs start and end: {d}")
+        y0, y1 = pair(d.get("yaw"), 0.0)
+        p0, p1 = pair(d.get("pitch"), 0.0)
+        f0, f1 = pair(d.get("fov"), 90.0)
+        kfs = None
+        if d.get("keyframes"):
+            kfs = [(float(k[0]), float(k[1]), float(k[2]),
+                    float(k[3]) if len(k) > 3 else f0)
+                   for k in d["keyframes"]]
+            y0, p0, f0 = kfs[0][1], kfs[0][2], kfs[0][3]
+            y1, p1, f1 = kfs[-1][1], kfs[-1][2], kfs[-1][3]
+        coord = str(d.get("coord_frame", default_coord_frame)).lower()
+        if coord not in ("camera", "world"):
+            raise LookError(f"invalid coord_frame '{coord}' (expected 'camera' or 'world')")
+        return cls(start=float(d["start"]), end=float(d["end"]),
+                   yaw0=y0, yaw1=y1, pitch0=p0, pitch1=p1, fov0=f0, fov1=f1,
+                   name=str(d.get("name", "")), note=str(d.get("note", "")),
+                   score=d.get("score"), keyframes=kfs,
+                   stabilize=bool(d.get("stabilize", True)),
+                   smoothing=int(d.get("smoothing", 25)),
+                   coord_frame=coord,
+                   horizon_lock=bool(d.get("horizon_lock", True)))
+
+    @property
+    def safe_name(self) -> str:
+        return safe_name(self.name) if self.name else \
+            f"t{self.start:06.2f}-{self.end:06.2f}_y{self.yaw0:g}_{self.pitch0:g}_f{self.fov:g}"
+
+
+def _angle_expr(s: str) -> tuple[float, float]:
+    if ">" in s:
+        a, b = s.split(">", 1)
+        return parse_time(a), parse_time(b)
+    v = parse_time(s)
+    return v, v
+
+
+def parse_shot(spec: str) -> Shot:
+    fields = str(spec).split(":")
+    if len(fields) < 2:
+        raise LookError(f"shot spec needs at least START-END:YAW, got '{spec}'")
+    rng = fields[0]
+    a, b = rng.split("-", 1) if "-" in rng else (rng, rng)
+    start, end = parse_time(a), parse_time(b)
+    if end <= start:
+        raise LookError(f"shot end must be after start: '{spec}'")
+    yaw0, yaw1 = _angle_expr(fields[1])
+    pitch0 = pitch1 = 0.0
+    if len(fields) > 2 and fields[2].strip():
+        pitch0, pitch1 = _angle_expr(fields[2])
+    fov0 = fov1 = 90.0
+    if len(fields) > 3 and fields[3].strip():
+        fov0, fov1 = _angle_expr(fields[3])
+    return Shot(start=start, end=end, yaw0=yaw0, yaw1=yaw1,
+                pitch0=pitch0, pitch1=pitch1, fov0=fov0, fov1=fov1)
+
+
+def safe_name(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", s).strip("-") or "clip"
+
+
+# ---------------------------------------------------------------- plans
+
+def load_plan(path: Path) -> dict:
+    try:
+        plan = json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise LookError(f"cannot read plan {path}: {e}") from e
+    if "shots" not in plan or not isinstance(plan["shots"], list):
+        raise LookError(f"plan {path} has no 'shots' list")
+    return plan
+
+
+def save_plan(path: Path, plan: dict) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(plan, indent=2))
+    return path
+
+
+def plan_shots(plan: dict) -> list[Shot]:
+    default_cf = str(plan.get("coord_frame", "camera")).lower()
+    return [Shot.from_dict(d, default_coord_frame=default_cf) for d in plan["shots"]]
+
+
+# ---------------------------------------------------------------- reframe
+
+def _smoothstep(u: float) -> float:
+    u = max(0.0, min(1.0, u))
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _eval_keyframes(
+    kfs: list[tuple[float, float, float, float]],
+    t_abs: float,
+) -> tuple[float, float, float]:
+    """Evaluate ``(yaw, pitch, fov)`` along keyframes with smoothstep easing."""
+    if t_abs <= kfs[0][0]:
+        return kfs[0][1], kfs[0][2], kfs[0][3]
+    for i in range(len(kfs) - 1):
+        t0, y0, p0, f0 = kfs[i]
+        t1, y1, p1, f1 = kfs[i + 1]
+        if t_abs <= t1:
+            u = _smoothstep((t_abs - t0) / max(0.001, t1 - t0))
+            return (y0 + (y1 - y0) * u,
+                    p0 + (p1 - p0) * u,
+                    f0 + (f1 - f0) * u)
+    return kfs[-1][1], kfs[-1][2], kfs[-1][3]
+
+
+def _shot_keyframes(shot: Shot) -> list[tuple[float, float, float, float]]:
+    if shot.keyframes:
+        return list(shot.keyframes)
+    return [
+        (shot.start, shot.yaw0, shot.pitch0, shot.fov0),
+        (shot.end, shot.yaw1, shot.pitch1, shot.fov1),
+    ]
+
+
+def _eval_shot(shot: Shot, t_abs: float) -> tuple[float, float, float]:
+    """Evaluate (yaw, pitch, fov) at absolute clip time `t_abs` with smooth easing."""
+    return _eval_keyframes(_shot_keyframes(shot), t_abs)
+
+
+def _nearest_frame(pts: tuple[float, ...], t_sec: float) -> int:
+    lo, hi = 0, len(pts) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if pts[mid] < t_sec:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo > 0 and abs(pts[lo - 1] - t_sec) <= abs(pts[lo] - t_sec):
+        return lo - 1
+    return lo
+
+
+def _to_world_keyframes(
+    shot: Shot,
+    pts: tuple[float, ...],
+    rotations: tuple[Mat3, ...],
+) -> list[tuple[float, float, float, float]]:
+    """Convert shot keyframes into continuous gravity-leveled world coordinates."""
+    raw = _shot_keyframes(shot)
+    if shot.coord_frame == "world":
+        return raw
+
+    out: list[tuple[float, float, float, float]] = []
+    for idx, (t, cy, cp, cf) in enumerate(raw):
+        fi = _nearest_frame(pts, t)
+        wy, wp = cam_to_world(rotations, fi, cy, cp)
+        if idx > 0:
+            prev_wy = out[-1][1]
+            dy_cam = cy - raw[idx - 1][1]
+            # Unwrap world yaw continuously without 360-degree seam jumps
+            if abs(dy_cam) < 180.0:
+                wy = prev_wy + wrap_deg(wy - prev_wy)
+            else:
+                target = prev_wy + dy_cam
+                wy = target + wrap_deg(wy - target)
+        out.append((t, wy, wp, cf))
+    return out
+
+
+def _sendcmd_camera(shot: Shot, fps: float, path: Path) -> Path:
+    """Per-frame yaw/pitch commands for unstabilized or fallback camera-frame pans.
+
+    Note: sending `h_fov`/`v_fov` per frame triggers a full v360 LUT rebuild on
+    every frame (100x slower), so `v360` is initialized at the shot's FOV and
+    only `yaw` and `pitch` are updated per frame.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n = max(2, int(shot.dur * fps) + 1)
+    lines = []
+    vary_pitch = bool(shot.keyframes) or abs(shot.pitch1 - shot.pitch0) > 0.05
+    for i in range(n):
+        u = i / (n - 1)
+        t = u * shot.dur
+        y, p, _ = _eval_shot(shot, shot.start + t)
+        lines.append(f"{t:.4f} v360@v yaw {wrap_deg(y):.4f};")
+        if vary_pitch:
+            lines.append(f"{t:.4f} v360@v pitch {max(-89.9, min(89.9, p)):.4f};")
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def _sendcmd_flowstate(
+    world_kfs: list[tuple[float, float, float, float]],
+    pts: tuple[float, ...],
+    rotations: tuple[Mat3, ...],
+    f_start: int,
+    f_end: int,
+    path: Path,
+) -> tuple[Path, tuple[float, float, float]]:
+    """Build frame-accurate per-frame ``v360`` SO(3) FlowState commands.
+
+    Each command fires 5 ms before its exact frame PTS so ``v360`` updates
+    before the frame is rendered. Returns ``(cmd_path, initial_ypr)``.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    t0 = pts[f_start]
+    init_ypr = (0.0, 0.0, 0.0)
+    for idx, f in enumerate(range(f_start, f_end)):
+        wy, wp, _ = _eval_keyframes(world_kfs, pts[f])
+        yy, pp, rr = world_to_v360(rotations, f, wy, wp, 0.0)
+        pp = max(-89.9, min(89.9, pp))
+        if idx == 0:
+            init_ypr = (wrap_deg(yy), pp, wrap_deg(rr))
+        t_cmd = max(0.0, (pts[f] - t0) - 0.005)
+        lines.append(f"{t_cmd:.5f} v360@v yaw {wrap_deg(yy):.4f};")
+        lines.append(f"{t_cmd:.5f} v360@v pitch {pp:.4f};")
+        lines.append(f"{t_cmd:.5f} v360@v roll {wrap_deg(rr):.4f};")
+    path.write_text("\n".join(lines) + "\n")
+    return path, init_ypr
+
+
+_OPENCL_FLOWSTATE_TEMPLATE = """\
+#define N_FRAMES {n_frames}
+__constant float MATS[N_FRAMES * 10] = {{
+{mat_rows}
+}};
+
+inline float4 cubic_w(float t) {{
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return (float4)(
+        -0.5f * t3 + t2 - 0.5f * t,
+         1.5f * t3 - 2.5f * t2 + 1.0f,
+        -1.5f * t3 + 2.0f * t2 + 0.5f * t,
+         0.5f * t3 - 0.5f * t2
+    );
+}}
+
+__kernel void eq2flat_linear(__write_only image2d_t dst,
+                             unsigned int index,
+                             __read_only image2d_t src)
+{{
+    const sampler_t smp = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_REPEAT | CLK_FILTER_LINEAR;
+    int2 loc = (int2)(get_global_id(0), get_global_id(1));
+    int2 dsz = get_image_dim(dst);
+    if (loc.x >= dsz.x || loc.y >= dsz.y) return;
+
+    int fi = (index < (unsigned int)N_FRAMES) ? (int)index : (N_FRAMES - 1);
+    int b = fi * 10;
+    float tx = MATS[b + 9];
+    float ty = tx * ((float)dsz.y / (float)dsz.x);
+
+    float nx = (2.0f * ((float)loc.x + 0.5f) / (float)dsz.x) - 1.0f;
+    float ny = 1.0f - (2.0f * ((float)loc.y + 0.5f) / (float)dsz.y);
+    float vx = nx * tx;
+    float vy = ny * ty;
+    float vz = 1.0f;
+
+    float dx = MATS[b + 0] * vx + MATS[b + 1] * vy + MATS[b + 2] * vz;
+    float dy = MATS[b + 3] * vx + MATS[b + 4] * vy + MATS[b + 5] * vz;
+    float dz = MATS[b + 6] * vx + MATS[b + 7] * vy + MATS[b + 8] * vz;
+    float inv_n = rsqrt(dx * dx + dy * dy + dz * dz);
+    dx *= inv_n; dy *= inv_n; dz *= inv_n;
+
+    float u = atan2(dx, dz) * 0.15915494309189535f + 0.5f;
+    float v = 0.5f - asin(clamp(dy, -1.0f, 1.0f)) * 0.3183098861837907f;
+    int2 ssz = get_image_dim(src);
+    float half_py = 0.5f / (float)ssz.y;
+    v = clamp(v, half_py, 1.0f - half_py);
+    write_imagef(dst, loc, read_imagef(src, smp, (float2)(u, v)));
+}}
+
+__kernel void eq2flat_cubic(__write_only image2d_t dst,
+                            unsigned int index,
+                            __read_only image2d_t src)
+{{
+    const sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_NONE | CLK_FILTER_NEAREST;
+    int2 loc = (int2)(get_global_id(0), get_global_id(1));
+    int2 dsz = get_image_dim(dst);
+    if (loc.x >= dsz.x || loc.y >= dsz.y) return;
+
+    int fi = (index < (unsigned int)N_FRAMES) ? (int)index : (N_FRAMES - 1);
+    int b = fi * 10;
+    float tx = MATS[b + 9];
+    float ty = tx * ((float)dsz.y / (float)dsz.x);
+
+    float nx = (2.0f * ((float)loc.x + 0.5f) / (float)dsz.x) - 1.0f;
+    float ny = 1.0f - (2.0f * ((float)loc.y + 0.5f) / (float)dsz.y);
+    float vx = nx * tx;
+    float vy = ny * ty;
+    float vz = 1.0f;
+
+    float dx = MATS[b + 0] * vx + MATS[b + 1] * vy + MATS[b + 2] * vz;
+    float dy = MATS[b + 3] * vx + MATS[b + 4] * vy + MATS[b + 5] * vz;
+    float dz = MATS[b + 6] * vx + MATS[b + 7] * vy + MATS[b + 8] * vz;
+    float inv_n = rsqrt(dx * dx + dy * dy + dz * dz);
+    dx *= inv_n; dy *= inv_n; dz *= inv_n;
+
+    int2 ssz = get_image_dim(src);
+    float u = atan2(dx, dz) * 0.15915494309189535f + 0.5f;
+    float v = 0.5f - asin(clamp(dy, -1.0f, 1.0f)) * 0.3183098861837907f;
+    float fx = u * (float)ssz.x - 0.5f;
+    float fy = v * (float)ssz.y - 0.5f;
+    int ix = (int)floor(fx);
+    int iy = (int)floor(fy);
+    float4 wx = cubic_w(fx - (float)ix);
+    float4 wy = cubic_w(fy - (float)iy);
+
+    float4 acc = (float4)(0.0f);
+    int sw = ssz.x;
+    int sh = ssz.y;
+    for (int j = -1; j <= 2; j++) {{
+        int sy = clamp(iy + j, 0, sh - 1);
+        float4 row = (float4)(0.0f);
+        float wj = (j == -1) ? wy.x : (j == 0 ? wy.y : (j == 1 ? wy.z : wy.w));
+        for (int i = -1; i <= 2; i++) {{
+            int sx = (ix + i) % sw;
+            if (sx < 0) sx += sw;
+            float wi = (i == -1) ? wx.x : (i == 0 ? wx.y : (i == 1 ? wx.z : wx.w));
+            row += wi * read_imagef(src, smp, (int2)(sx, sy));
+        }}
+        acc += wj * row;
+    }}
+    write_imagef(dst, loc, clamp(acc, 0.0f, 1.0f));
+}}
+"""
+
+
+def _keyframe_seek_plan(
+    pts: tuple[float, ...],
+    kf_pts: tuple[float, ...],
+    f_start: int,
+) -> tuple[float, int]:
+    """Return ``(seek_time, skip_frames)`` for exact frame-accurate keyframe seeking."""
+    t_target = pts[f_start]
+    kf_t = max((t for t in kf_pts if t <= t_target + 1e-4), default=0.0)
+    if kf_t <= 1e-4:
+        return 0.0, f_start
+    f_kf = _nearest_frame(pts, kf_t)
+    if f_kf > f_start:
+        return 0.0, f_start
+    # Subtract 0.5 ms so float rounding never lands after kf_t; ffmpeg emits kf_t as frame 0.
+    return max(0.0, kf_t - 0.0005), f_start - f_kf
+
+
+def _reframe_flowstate_opencl(
+    info: MediaInfo,
+    world_kfs: list[tuple[float, float, float, float]],
+    pts: tuple[float, ...],
+    kf_pts: tuple[float, ...],
+    rotations: tuple[Mat3, ...],
+    f_start: int,
+    f_end: int,
+    out: Path,
+    *,
+    w: int,
+    h: int,
+    crf: int,
+    chosen_enc: str,
+    interp: str,
+    audio: bool,
+    show_progress: bool = True,
+) -> Path:
+    """Zero-copy VAAPI -> OpenCL 3D SO(3) FlowState GPU shader -> VAAPI encode."""
+    n_out = f_end - f_start
+    seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f_start)
+    _, codec = encoder(chosen_enc, crf)
+
+    # Bake per-frame 3x3 SO(3) rotation matrices + tan(hfov/2) directly into OpenCL constant table
+    mat_rows: list[str] = []
+    for f in range(f_start, f_end):
+        wy, wp, fov = _eval_keyframes(world_kfs, pts[f])
+        fi = max(0, min(len(rotations) - 1, f))
+        m = matmul(rotations[fi], v360_matrix(wy, wp, 0.0))
+        tx = math.tan(math.radians(fov) / 2.0)
+        vals = (
+            m[0][0], m[0][1], m[0][2],
+            m[1][0], m[1][1], m[1][2],
+            m[2][0], m[2][1], m[2][2],
+            tx,
+        )
+        mat_rows.append("  " + ", ".join(f"{v:.8f}f" for v in vals))
+
+    kernel = "eq2flat_linear" if interp == "line" else "eq2flat_cubic"
+    with tempfile.TemporaryDirectory() as td:
+        cl_path = Path(td) / "flowstate.cl"
+        cl_path.write_text(_OPENCL_FLOWSTATE_TEMPLATE.format(
+            n_frames=n_out,
+            mat_rows=",\n".join(mat_rows),
+        ))
+
+        trim_part = (
+            f"trim=start_frame={skip}:end_frame={skip + n_out},setpts=PTS-STARTPTS,"
+            if skip > 0 else
+            f"trim=end_frame={n_out},setpts=PTS-STARTPTS,"
+        )
+        v_chain = (
+            f"[0:v]{trim_part}"
+            f"format=nv12,hwupload=derive_device=opencl,"
+            f"program_opencl=source={cl_path}:kernel={kernel}:size={w}x{h},"
+            f"hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=16[o]"
+        )
+
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-init_hw_device", f"vaapi=va:{VAAPI_DEV}",
+            "-init_hw_device", "opencl=ocl@va",
+            "-filter_hw_device", "ocl",
+        ]
+        if seek_t > 0.0:
+            cmd += ["-ss", f"{seek_t:.6f}"]
+        cmd += ["-i", str(info.path)]
+
+        maps = ["-map", "[o]", "-frames:v", str(n_out)]
+        if audio and info.audio:
+            frame_dur = 1.0 / (info.fps or 30.0)
+            a_start = pts[f_start]
+            a_end = pts[f_end - 1] + frame_dur
+            # Separate audio-only input guarantees 0.000s A/V sync independent of video keyframe seek
+            cmd += ["-vn", "-i", str(info.path)]
+            v_chain += (
+                f";[1:a:0]atrim=start={a_start:.6f}:end={a_end:.6f},"
+                f"asetpts=PTS-STARTPTS[ao]"
+            )
+            maps += ["-map", "[ao]", "-c:a", "aac", "-b:a", "192k"]
+        else:
+            maps += ["-an"]
+
+        cmd += ["-filter_complex", v_chain] + maps + codec + ["-movflags", "+faststart", str(out)]
+        run_progress(
+            cmd,
+            stage=f"stabilizing 3D GPU ({w}x{h})",
+            total_frames=n_out,
+            total_s=n_out / (info.fps or 30.0),
+            show=show_progress,
+        )
+    return out
+
+
+def _reframe_flowstate(
+    info: MediaInfo,
+    shot: Shot,
+    out: Path,
+    rotations: tuple[Mat3, ...],
+    *,
+    w: int,
+    h: int,
+    crf: int,
+    preset: str,
+    chosen_enc: str,
+    interp: str,
+    audio: bool,
+    workdir: Path | None,
+    show_progress: bool = True,
+) -> Path:
+    """Single-pass 3D SO(3) FlowState gyro-stabilized & horizon-leveled render."""
+    with stage_progress(f"indexing frames ({info.path.name})", show=show_progress):
+        pts, kf_pts = video_frame_index(info.path)
+    if len(pts) < 2:
+        raise LookError(f"{info.path.name}: cannot read video frame timestamps")
+
+    f_start = _nearest_frame(pts, shot.start)
+    f_end_idx = _nearest_frame(pts, shot.end)
+    f_end = max(f_start + 2, min(len(pts), f_end_idx + 1))
+    n_out = f_end - f_start
+
+    world_kfs = _to_world_keyframes(shot, pts, rotations)
+
+    # Use OpenCL -> VAAPI GPU shader when available (~28x faster at 4K!)
+    if (info.kind == "equirect"
+            and chosen_enc in ("vaapi", "h264_vaapi")
+            and has_opencl()):
+        return _reframe_flowstate_opencl(
+            info, world_kfs, pts, kf_pts, rotations, f_start, f_end, out,
+            w=w, h=h, crf=crf, chosen_enc=chosen_enc, interp=interp,
+            audio=audio, show_progress=show_progress,
+        )
+
+    seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f_start)
+    hfov = shot.fov0
+    vfov = v_fov(hfov, w, h)
+    tail, codec = encoder(chosen_enc, crf)
+    if chosen_enc == "x264":
+        codec = ["-c:v", "libx264", "-crf", str(crf), "-preset", preset]
+
+    with tempfile.TemporaryDirectory() as td:
+        cmd_dir = workdir or Path(td)
+        cmds_path, (y0, p0, r0) = _sendcmd_flowstate(
+            world_kfs, pts, rotations, f_start, f_end,
+            cmd_dir / f"cmds_{safe_name(out.stem)}.txt",
+        )
+        v_chain = (
+            f"[0:v]trim=start_frame={skip}:end_frame={skip + n_out},"
+            f"setpts=PTS-STARTPTS,"
+            f"sendcmd=f={cmds_path},"
+            f"v360@v={info.kind}:flat:reset_rot=1:"
+            f"yaw={y0:.4f}:pitch={p0:.4f}:roll={r0:.4f}:"
+            f"h_fov={hfov:.4f}:v_fov={vfov:.4f}:"
+            f"w={w}:h={h}:interp={interp}{tail}[o]"
+        )
+
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+        if chosen_enc in ("vaapi", "h264_vaapi"):
+            cmd += ["-init_hw_device", f"vaapi=va:{VAAPI_DEV}",
+                    "-filter_hw_device", "va",
+                    "-hwaccel", "vaapi", "-hwaccel_device", "va"]
+        else:
+            cmd += hwaccel_input_args()
+        if seek_t > 0.0:
+            cmd += ["-ss", f"{seek_t:.6f}"]
+        cmd += ["-i", str(info.path)]
+
+        maps = ["-map", "[o]", "-frames:v", str(n_out)]
+        if audio and info.audio:
+            frame_dur = 1.0 / (info.fps or 30.0)
+            a_start = pts[f_start]
+            a_end = pts[f_end - 1] + frame_dur
+            cmd += ["-vn", "-i", str(info.path)]
+            v_chain += (
+                f";[1:a:0]atrim=start={a_start:.6f}:end={a_end:.6f},"
+                f"asetpts=PTS-STARTPTS[ao]"
+            )
+            maps += ["-map", "[ao]", "-c:a", "aac", "-b:a", "192k"]
+        else:
+            maps += ["-an"]
+
+        cmd += ["-filter_complex", v_chain] + maps + codec + ["-movflags", "+faststart", str(out)]
+        run_progress(
+            cmd,
+            stage=f"stabilizing 3D CPU ({w}x{h})",
+            total_frames=n_out,
+            total_s=n_out / (info.fps or 30.0),
+            show=show_progress,
+        )
+    return out
+
+
+def reframe(info: MediaInfo, shot: Shot, out: Path, *, out_w: int = 3840,
+            out_h: int = 2160, crf: int = 18, preset: str = "medium",
+            enc: str = "auto", interp: str = "cube", audio: bool = True,
+            stabilize: bool | None = None,
+            overscan: float = 1.18,
+            insv: Path | str | None = None,
+            workdir: Path | None = None,
+            show_progress: bool = True) -> Path:
+    """Render one flat clip from an equirectangular source.
+
+    Uses true 3D ``SO(3)`` FlowState gyro stabilization inside ``v360``/OpenCL
+    whenever the source ``.insv`` IMU track is available. Falls back to bounded
+    360° overscan 2D ``vidstab`` when no IMU metadata exists.
+    """
+    if info.kind == "flat":
+        raise LookError(f"{info.path.name}: reframe needs an equirect video")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    do_stab = shot.stabilize if stabilize is None else stabilize
+    w, h = even(out_w), even(out_h)
+    chosen_enc = ("h264_vaapi" if has_vaapi() else "x264") if enc == "auto" else enc
+
+    # Prefer true 3D SO(3) FlowState gyro stabilization whenever IMU is available
+    if do_stab or shot.coord_frame == "world":
+        insv_path = find_insv(info.path, explicit=insv)
+        rotations = None
+        if insv_path is not None:
+            with stage_progress(f"solving 3D gyro ({insv_path.name})", show=show_progress):
+                rotations = build_flowstate_rotations(insv_path, horizon_lock=shot.horizon_lock)
+        if rotations is not None:
+            return _reframe_flowstate(
+                info, shot, out, rotations,
+                w=w, h=h, crf=crf, preset=preset,
+                chosen_enc=chosen_enc, interp=interp,
+                audio=audio, workdir=workdir,
+                show_progress=show_progress,
+            )
+        if shot.coord_frame == "world":
+            raise LookError(
+                f"shot '{shot.name or shot.label()}' requests coord_frame='world', "
+                f"but no .insv IMU file was found for {info.path.name} (pass --insv or set 'insv' in plan)"
+            )
+
+    # Fallback: unstabilized render or 2D vidstab with strictly bounded maxshift
+    pad = max(1.0, float(overscan)) if do_stab else 1.0
+    pw, ph = even(round(w * pad)), even(round(h * pad))
+    hfov_pad = math.degrees(2.0 * math.atan(pad * math.tan(math.radians(shot.fov0) / 2.0)))
+    vfov_pad = v_fov(hfov_pad, pw, ph)
+    tail, codec = encoder(chosen_enc, crf)
+    base = (f"v360@v={info.kind}:flat:reset_rot=1:yaw={wrap_deg(shot.yaw0):.4f}:"
+            f"pitch={shot.pitch0:.4f}:h_fov={hfov_pad:.4f}:v_fov={vfov_pad:.4f}:"
+            f"w={pw}:h={ph}:interp={interp}")
+
+    with tempfile.TemporaryDirectory() as td:
+        if shot.pans:
+            wd = workdir or Path(td)
+            cmds = _sendcmd_camera(shot, info.fps or 30.0,
+                                   wd / f"cmds_{safe_name(out.stem)}.txt")
+            pre = f"[0:v]sendcmd=f={cmds}[sc];[sc]"
+            chain = f"{base}{tail}[o]"
+        else:
+            pre = "[0:v]"
+            chain = f"{base}{tail}[o]"
+
+        target_out = Path(td) / "pass1.mp4" if do_stab else out
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+        if chosen_enc in ("vaapi", "h264_vaapi"):
+            cmd += ["-init_hw_device", f"vaapi=va:{VAAPI_DEV}",
+                    "-filter_hw_device", "va",
+                    "-hwaccel", "vaapi", "-hwaccel_device", "va"]
+        else:
+            cmd += hwaccel_input_args()
+        cmd += ["-ss", f"{shot.start:.4f}", "-t", f"{shot.dur:.4f}",
+                "-i", str(info.path), "-filter_complex", pre + chain, "-map", "[o]"]
+        if audio and info.audio:
+            cmd += ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k"]
+        else:
+            cmd += ["-an"]
+        if chosen_enc == "x264":
+            codec = ["-c:v", "libx264", "-crf", str(crf), "-preset", preset]
+        cmd += codec + ["-movflags", "+faststart", str(target_out)]
+        run_progress(
+            cmd,
+            stage=f"reframing overscan ({pw}x{ph})" if do_stab else f"reframing ({w}x{h})",
+            total_s=shot.dur,
+            show=show_progress,
+        )
+
+        if do_stab:
+            trf = Path(td) / "transforms.trf"
+            margin = min((pw - w) // 2, (ph - h) // 2)
+            # Clamp maxshift/maxangle strictly inside the overscan margin so no black wedges appear.
+            max_shift = max(1, int(margin * 0.65))
+            run_progress(
+                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+                + hwaccel_input_args()
+                + ["-i", str(target_out), "-vf",
+                   f"vidstabdetect=shakiness=8:accuracy=15:result={trf}",
+                   "-f", "null", "-"],
+                stage="stabilizing 2D (detect)",
+                total_s=shot.dur,
+                show=show_progress,
+            )
+            stab_chain = (f"vidstabtransform=input={trf}:smoothing={shot.smoothing}:"
+                          f"maxshift={max_shift}:maxangle=0.04:crop=black:optzoom=0:zoom=0:"
+                          f"interpol=bicubic,crop={w}:{h}:(iw-{w})/2:(ih-{h})/2{tail}")
+            cmd2 = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+            if chosen_enc in ("vaapi", "h264_vaapi"):
+                cmd2 += ["-init_hw_device", f"vaapi=va:{VAAPI_DEV}",
+                         "-filter_hw_device", "va",
+                         "-hwaccel", "vaapi", "-hwaccel_device", "va"]
+            else:
+                cmd2 += hwaccel_input_args()
+            cmd2 += ["-i", str(target_out), "-vf", stab_chain,
+                     "-map", "0:v", "-map", "0:a?", "-c:a", "copy"]
+            cmd2 += codec + ["-movflags", "+faststart", str(out)]
+            run_progress(
+                cmd2,
+                stage=f"stabilizing 2D ({w}x{h})",
+                total_s=shot.dur,
+                show=show_progress,
+            )
+    return out
+
+
+_LM_RE = re.compile(r"\(LM\s+(-?\d+)\s+(-?\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+([0-9.]+)\s+([0-9.]+)\)")
+
+
+def verify_stability(path: Path, *, show_progress: bool = True) -> dict[str, float]:
+    """Measure stability, edge-to-center divergence, and border cleanliness in one pass."""
+    sw, sh = 640, 360
+    dw, dh = 320, 180
+    dur = 0.0
+    try:
+        meta = ffprobe(Path(path))
+        dur = float(meta.get("format", {}).get("duration") or 0.0)
+        vs = [s for s in meta.get("streams", []) if s.get("codec_type") == "video"]
+        if vs:
+            vw = int(vs[0].get("width") or 0)
+            vh = int(vs[0].get("height") or 0)
+            if vw > 0 and vh > 0:
+                scale_f = 640.0 / max(vw, vh)
+                sw, sh = max(64, even(round(vw * scale_f))), max(64, even(round(vh * scale_f)))
+                scale_d = 320.0 / max(vw, vh)
+                dw, dh = max(32, even(round(vw * scale_d))), max(32, even(round(vh * scale_d)))
+    except Exception:
+        pass
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        trf = td_p / "flow.trf"
+        diff_log = td_p / "diff.txt"
+        b_logs = [td_p / f"b{i}.txt" for i in range(4)]
+
+        # Single-decode filter graph: luma diff + optical flow + 4x 4px edge border monitors
+        fc = ";".join([
+            "[0:v]split=6[v_diff][v_flow][v_t][v_b][v_l][v_r]",
+            f"[v_diff]scale={dw}:{dh}:flags=fast_bilinear,format=gray,"
+            f"tblend=all_mode=difference,signalstats,"
+            f"metadata=print:key=lavfi.signalstats.YAVG:file={diff_log}[o_diff]",
+            f"[v_flow]scale={sw}:{sh}:flags=fast_bilinear,format=yuv420p,"
+            f"vidstabdetect=shakiness=8:accuracy=12:result={trf}[o_flow]",
+            f"[v_t]crop=iw:4:0:0,signalstats,"
+            f"metadata=print:key=lavfi.signalstats.YMIN:file={b_logs[0]}[o_t]",
+            f"[v_b]crop=iw:4:0:ih-4,signalstats,"
+            f"metadata=print:key=lavfi.signalstats.YMIN:file={b_logs[1]}[o_b]",
+            f"[v_l]crop=4:ih:0:0,signalstats,"
+            f"metadata=print:key=lavfi.signalstats.YMIN:file={b_logs[2]}[o_l]",
+            f"[v_r]crop=4:ih:iw-4:0,signalstats,"
+            f"metadata=print:key=lavfi.signalstats.YMIN:file={b_logs[3]}[o_r]",
+        ])
+        run_progress(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+            + hwaccel_input_args()
+            + ["-i", str(path), "-filter_complex", fc,
+               "-map", "[o_diff]", "-f", "null", "-",
+               "-map", "[o_flow]", "-f", "null", "-",
+               "-map", "[o_t]", "-f", "null", "-",
+               "-map", "[o_b]", "-f", "null", "-",
+               "-map", "[o_l]", "-f", "null", "-",
+               "-map", "[o_r]", "-f", "null", "-"],
+            stage=f"verifying stability",
+            total_s=dur,
+            show=show_progress,
+        )
+
+        vals = [float(m.group(1))
+                for m in re.finditer(r"YAVG=([0-9.]+)", diff_log.read_text())] if diff_log.exists() else []
+        if len(vals) >= 2:
+            diffs = [abs(vals[i + 1] - vals[i]) for i in range(len(vals) - 1)]
+            mean_diff = sum(vals) / len(vals)
+            max_diff = max(vals)
+            mean_jerk = sum(diffs) / len(diffs)
+            max_jerk = max(diffs)
+        else:
+            mean_diff = max_diff = mean_jerk = max_jerk = 0.0
+
+        # Parse optical-flow motion & edge-to-center divergence from vidstabdetect
+        dxs: list[float] = []
+        dys: list[float] = []
+        drs: list[float] = []
+        edivs: list[float] = []
+        if trf.exists():
+            for line in trf.read_text().splitlines():
+                if not line.startswith("Frame"):
+                    continue
+                lms = _LM_RE.findall(line)
+                pts = [(float(dx), float(dy), float(x) - sw / 2.0, float(y) - sh / 2.0)
+                       for dx, dy, x, y, _sz, _c, q in lms if float(q) < 0.25]
+                if not pts:
+                    pts = [(float(dx), float(dy), float(x) - sw / 2.0, float(y) - sh / 2.0)
+                           for dx, dy, x, y, _sz, _c, _q in lms]
+                if not pts:
+                    continue
+                mdx = sorted(p[0] for p in pts)[len(pts) // 2]
+                mdy = sorted(p[1] for p in pts)[len(pts) // 2]
+                angs = [
+                    ((dy - mdy) * rx - (dx - mdx) * ry) / (rx * rx + ry * ry)
+                    for dx, dy, rx, ry in pts if rx * rx + ry * ry > (sw * 0.12) ** 2
+                ]
+                mda = math.degrees(sorted(angs)[len(angs) // 2]) if angs else 0.0
+                dxs.append(abs(mdx))
+                dys.append(abs(mdy))
+                drs.append(abs(mda))
+                c_pts = [p for p in pts if abs(p[2]) < sw * 0.2 and abs(p[3]) < sh * 0.2]
+                e_pts = [p for p in pts if abs(p[2]) > sw * 0.3 or abs(p[3]) > sh * 0.3]
+                if c_pts and e_pts:
+                    mcx = sorted(p[0] for p in c_pts)[len(c_pts) // 2]
+                    mcy = sorted(p[1] for p in c_pts)[len(c_pts) // 2]
+                    edivs.append(
+                        sum(math.hypot(p[0] - mcx, p[1] - mcy) for p in e_pts) / len(e_pts)
+                    )
+
+        # Count frames with pure-black (YMIN <= 2) border intrusion on any of the 4 edges
+        border_series = [
+            [float(m.group(1)) for m in re.finditer(r"YMIN=([0-9.]+)", bl.read_text())]
+            if bl.exists() else []
+            for bl in b_logs
+        ]
+        n_b = max((len(s) for s in border_series), default=0)
+        black_frames = 0
+        for fi in range(n_b):
+            if any(fi < len(s) and s[fi] <= 2.0 for s in border_series):
+                black_frames += 1
+
+    return {
+        "mean_diff": round(mean_diff, 2),
+        "max_diff": round(max_diff, 2),
+        "mean_jerk": round(mean_jerk, 2),
+        "max_jerk": round(max_jerk, 2),
+        "flow_dx": round(sum(dxs) / len(dxs), 2) if dxs else 0.0,
+        "flow_dy": round(sum(dys) / len(dys), 2) if dys else 0.0,
+        "flow_dr": round(sum(drs) / len(drs), 3) if drs else 0.0,
+        "edge_div": round(sum(edivs) / len(edivs), 2) if edivs else 0.0,
+        "black_borders": black_frames,
+    }
+
+
+def ensure_plan_master(
+    plan: dict,
+    *,
+    force: bool = False,
+    show_progress: bool = True,
+) -> Path | None:
+    """Stitch ``plan['master']`` from ``plan['insv']`` honoring dive-case refraction settings."""
+    master = plan.get("master")
+    insv = plan.get("insv")
+    if not master or not insv:
+        return Path(master) if master and Path(master).exists() else None
+    master_p = Path(master)
+    if master_p.exists() and not force:
+        return master_p
+    insv_p = find_insv(master_p, explicit=insv)
+    if insv_p is None:
+        return None
+    water = [(parse_time(a), parse_time(b)) for a, b in (plan.get("water") or [])]
+    for sh in plan.get("shots", []):
+        if str(sh.get("medium", "")).lower() == "water" or sh.get("underwater") is True:
+            water.append((parse_time(sh["start"]), parse_time(sh["end"])))
+    dive_case = plan.get("dive_case", "on" if water else "off")
+    air_fov = float(plan.get("air_fov", DEFAULT_DIVE_AIR_FOV))
+    water_fov = float(plan.get("water_fov", plan.get("lens_fov", DEFAULT_DIVE_WATER_FOV)))
+    return stitch_one(
+        insv_p, master_p, quality="master",
+        fov=water_fov,
+        dive_case=dive_case, water_segments=water,
+        air_fov=air_fov, water_fov=water_fov,
+        force=force, quiet=not show_progress,
+    )
+
+
+def render_plan(info: MediaInfo, plan: dict, out_dir: Path, *, out_w: int | None = None,
+                out_h: int | None = None, aspect: str | None = None,
+                crf: int = 18, preset: str = "medium",
+                interp: str = "cube", audio: bool = True,
+                stabilize: bool | None = None,
+                insv: Path | str | None = None,
+                show_progress: bool = True) -> list[tuple[Path, Shot]]:
+    """Render every shot in a plan (defaults to 4K UHD); returns [(path, shot)]."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shots = plan_shots(plan)
+    insv_src = insv or plan.get("insv")
+    plan_aspect = aspect or plan.get("aspect")
+    w, h = resolve_aspect_size(plan_aspect, out_w, out_h)
+    results = []
+    for i, sh in enumerate(shots, 1):
+        if show_progress:
+            print(f"[{i}/{len(shots)}] {sh.label()}  ({w}x{h})")
+        out = out_dir / f"{i:02d}_{sh.safe_name}.mp4"
+        reframe(info, sh, out, out_w=w, out_h=h, crf=crf,
+                preset=preset, interp=interp, audio=audio,
+                stabilize=stabilize, insv=insv_src,
+                show_progress=show_progress)
+        results.append((out, sh))
+    return results

@@ -1,0 +1,447 @@
+"""look360 command line interface."""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from . import __version__
+from .media import MediaInfo, inspect, paired_proxy, resolve_card_path
+from .plan import make_plan, summarise
+from .render import sheet_png, still_png, view_png
+from .shots import (Shot, ensure_plan_master, load_plan, parse_shot, reframe,
+                    render_plan, save_plan, verify_stability)
+from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_FOV, MASTER_SIZE,
+                     PROXY_SIZE, PROJECTION_NAMES, PROJECTIONS, stitch_one)
+from .util import LookError, die, fmt_ts, parse_time, resolve_aspect_size, run
+from .viewer import serve, write_viewer
+
+VIDEO_EXTS = {".insv", ".lrv", ".mp4", ".mov"}
+IMAGE_EXTS = {".insp", ".jpg", ".png"}
+ALL_EXTS = VIDEO_EXTS | IMAGE_EXTS
+
+
+def _collect(path: Path) -> list[Path]:
+    resolved, note = resolve_card_path(path)
+    if note:
+        print(f"note: {note}")
+    path = resolved
+    if path.is_dir():
+        return sorted(p for p in path.iterdir()
+                      if p.suffix.lower() in ALL_EXTS and p.is_file())
+    if not path.exists():
+        die(f"no such file: {path}")
+    return [path]
+
+
+def _media(path: Path, kind: str | None = None) -> MediaInfo:
+    m = inspect(path, kind=kind)
+    if m.kind in ("error", "unknown", "flat"):
+        die(f"cannot use {path.name}: {m.kind} {m.note}".strip())
+    return m
+
+
+def cmd_probe(args):
+    files = _collect(Path(args.path))
+    if not files:
+        die(f"no media under {args.path}")
+    total = 0.0
+    counts: dict[str, int] = {}
+    for f in files:
+        try:
+            m = inspect(f, kind=args.from_kind)
+        except LookError as e:
+            print(f"{f.name}  [error]  {e}")
+            continue
+        total += m.duration
+        counts[m.kind] = counts.get(m.kind, 0) + 1
+        print(m.summary())
+    kinds = ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
+    print(f"-- {len(files)} files, {fmt_ts(total)} total ({kinds})")
+
+
+def _out_dir(src: Path, quality: str, o: str | None) -> Path:
+    if o:
+        return Path(o)
+    return src.parent / "processed" / ("proxies" if quality == "proxy" else "masters")
+
+
+def _water_segments(specs: list[str]) -> list[tuple[float, float]]:
+    out = []
+    for s in specs or []:
+        if "-" not in s:
+            die(f"--water wants START-END, got {s!r}")
+        a, b = s.split("-", 1)
+        out.append((parse_time(a), parse_time(b)))
+    return out
+
+
+def cmd_stitch(args):
+    raw = [f for f in _collect(Path(args.path)) if f.suffix.lower() in (".insv", ".lrv")]
+    if not raw:
+        die("nothing to stitch (need .insv or .lrv)")
+    # A proxy stitch reads the camera's own .lrv when one exists: same framing,
+    # a twelfth of the pixels, so previewing a whole card stays quick.
+    jobs: list[tuple[Path, str]] = []
+    for f in raw:
+        src, name = f, f.stem
+        if args.quality == "proxy" and f.suffix.lower() == ".insv":
+            lrv = paired_proxy(f)
+            if lrv is not None:
+                src = lrv
+                print(f"proxy source: {lrv.name} (for {f.name})")
+        jobs.append((src, name))
+    out_dir = _out_dir(raw[0].parent, args.quality, args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    size = tuple(int(v) for v in args.size.split("x")) if args.size else None
+    if size is None and args.quality == "proxy" and args.projection == "equirect" \
+            and jobs[0][0].suffix.lower() == ".lrv":
+        h = inspect(jobs[0][0]).height
+        size = (h * 2, h)                 # native proxy size, no wasted upscale
+    failed = 0
+    for i, (src, name) in enumerate(jobs, 1):
+        out = out_dir / f"{name}.mp4"
+        prefix = f"[{i}/{len(jobs)}] " if len(jobs) > 1 else ""
+        if out.exists() and not args.force:
+            print(f"{prefix}skip (exists): {out.name}")
+            continue
+        print(f"{prefix}stitching {src.name} -> {args.projection}")
+        try:
+            stitch_one(src, out, quality=args.quality, fov=args.fov,
+                       swap=args.swap, interp=args.interp, enc=args.enc,
+                       crf=args.crf, size=size, force=args.force,
+                       projection=args.projection, proj_fov=args.proj_fov,
+                       proj_pitch=args.proj_pitch,
+                       color_match=not args.no_color_match,
+                       dive_case=args.dive_case,
+                       water_segments=_water_segments(args.water),
+                       air_fov=args.air_fov,
+                       water_fov=args.water_fov,
+                       quiet=args.quiet)
+            print(f"wrote {out}")
+        except LookError as e:
+            failed += 1
+            print(f"  !! {src.name}: {e}")
+    if len(jobs) > 1:
+        print(f"done: {len(jobs) - failed} ok, {failed} failed")
+
+
+def cmd_sheet(args):
+    m = _media(Path(args.file), kind=args.from_kind)
+    base = Path(args.out)
+    every = 0.0 if args.every in (None, "auto") else parse_time(args.every)
+    written, index = sheet_png(
+        m, base, yaws=args.yaws, pitch=args.pitch, tfov=args.tfov,
+        tile=tuple(int(v) for v in args.tile.split("x")),
+        every=every, rows=args.rows, pages=args.pages,
+        fov=args.fov, swap=args.swap,
+        index_path=base.parent / f"{base.name}.index.json")
+    for w in written:
+        print(f"wrote {w}")
+    print(f"wrote {base.parent / (base.name + '.index.json')}  "
+          f"({len(written)} pages, {index['rows']} rows, "
+          f"every {index['every']}s)")
+
+
+def cmd_view(args):
+    m = _media(Path(args.file), kind=args.from_kind)
+    out = Path(args.out)
+    w, h = resolve_aspect_size(args.aspect, args.w, args.h,
+                               default_w=1600, default_h=900, long_edge=1600)
+    view_png(m, out, t=args.t, yaw=args.yaw, pitch=args.pitch, fov=args.fov,
+             w=w, h=h, stream=args.stream,
+             lens_fov=args.fov_lens, swap=args.swap)
+    print(f"wrote {out}  ({w}x{h})")
+
+
+def cmd_still(args):
+    m = _media(Path(args.file), kind=args.from_kind)
+    crop = None
+    if args.crop:
+        crop = tuple(int(v) for v in args.crop.split(","))
+        if len(crop) != 4:
+            die("--crop wants x,y,w,h")
+    out = Path(args.out)
+    still_png(m, out, t=args.t, eq=tuple(int(v) for v in args.eq.split("x")),
+              crop=crop, out_w=args.w, fov=args.fov, swap=args.swap,
+              projection=args.projection, proj_fov=args.proj_fov,
+              proj_pitch=args.proj_pitch)
+    print(f"wrote {out}")
+
+
+def cmd_plan(args):
+    m = _media(Path(args.file), kind=args.from_kind)
+    if m.is_raw and not args.accept_raw:
+        die(f"{m.path.name} is raw fisheye; plan on a stitched equirect video "
+            f"(stitch --quality proxy first) or pass --accept-raw")
+    plan = make_plan(m, clip=parse_time(args.clip),
+                     yaws=tuple(float(v) for v in args.yaws.split(",") if v.strip()),
+                     pitch=args.pitch, fov=args.fov, master=args.master,
+                     min_len=args.min_len)
+    out = Path(args.out)
+    save_plan(out, plan)
+    print(f"wrote {out}  ({len(plan['shots'])} shots)")
+    for s in plan["shots"]:
+        print(f"  {s['name']:4s} {fmt_ts(s['start'])}-{fmt_ts(s['end'])}  "
+              f"yaw {s['yaw'][0]:g}  score {s['score']:.2f}  {s.get('note', '')}")
+
+
+def cmd_render(args):
+    plan = load_plan(Path(args.plan))
+    show = not args.quiet
+    if args.stitch_master or args.force_stitch:
+        ensure_plan_master(plan, force=args.force_stitch, show_progress=show)
+    src = Path(plan.get("master") if plan.get("master") and Path(plan["master"]).exists()
+               else plan["source"])
+    m = _media(src, kind=args.from_kind)
+    out_dir = Path(args.out) if args.out else src.parent / "clips" / src.stem
+    stab = False if args.no_stabilize else None
+    results = render_plan(m, plan, out_dir, out_w=args.w, out_h=args.h,
+                          aspect=args.aspect, crf=args.crf, preset=args.preset,
+                          interp=args.interp, audio=not args.no_audio,
+                          stabilize=stab, insv=args.insv, show_progress=show)
+    for p, sh in results:
+        st = verify_stability(p, show_progress=show)
+        print(f"wrote {p}   ({sh.label()})  "
+              f"[dx={st['flow_dx']:.2f} dy={st['flow_dy']:.2f} dr={st['flow_dr']:.3f} "
+              f"edge_div={st['edge_div']:.2f} black={st['black_borders']} "
+              f"jerk={st['mean_jerk']:.2f}]")
+    print(f"done: {len(results)} clips from {summarise(plan)}")
+
+
+def cmd_reframe(args):
+    m = _media(Path(args.file), kind=args.from_kind)
+    shots = []
+    for spec in args.shot:
+        name = ""
+        if "|" in spec:
+            spec, name = spec.split("|", 1)
+        sh = parse_shot(spec)
+        sh.name = name
+        sh.coord_frame = args.coord_frame
+        shots.append(sh)
+    out_dir = Path(args.out) if args.out else m.path.parent / "clips" / m.stem
+    out_dir.mkdir(parents=True, exist_ok=True)
+    w, h = resolve_aspect_size(args.aspect, args.w, args.h)
+    stab = False if args.no_stabilize else None
+    show = not args.quiet
+    for i, sh in enumerate(shots, 1):
+        if show:
+            print(f"[{i}/{len(shots)}] {sh.label()}  ({w}x{h})")
+        out = out_dir / f"{i:02d}_{sh.safe_name}.mp4"
+        reframe(m, sh, out, out_w=w, out_h=h, crf=args.crf,
+                preset=args.preset, interp=args.interp, audio=not args.no_audio,
+                stabilize=stab, insv=args.insv, show_progress=show)
+        st = verify_stability(out, show_progress=show)
+        print(f"wrote {out}   ({sh.label()})  "
+              f"[dx={st['flow_dx']:.2f} dy={st['flow_dy']:.2f} dr={st['flow_dr']:.3f} "
+              f"edge_div={st['edge_div']:.2f} black={st['black_borders']} "
+              f"jerk={st['mean_jerk']:.2f}]")
+
+
+def cmd_projections(args):
+    print(f"{'name':13s} {'v360':12s} {'aspect':>6s}  default")
+    for name in PROJECTION_NAMES:
+        p = PROJECTIONS[name]
+        extra = f"fov {p.h_fov:g}" if p.h_fov else "full sphere"
+        if p.pitch:
+            extra += f", pitch {p.pitch:g}"
+        print(f"{name:13s} {p.proj:12s} {p.aspect:6.2f}  {extra}")
+    print("\naliases: " + ", ".join(sorted(PROJECTIONS)))
+    print("use: look360 stitch CLIP -p NAME [--proj-fov DEG] [--proj-pitch DEG]")
+
+
+def cmd_viewer(args):
+    video = Path(args.file)
+    out = write_viewer(video, Path(args.out) if args.out else None)
+    print(f"wrote {out}")
+    if args.serve:
+        serve(video.parent, args.port)
+    else:
+        print(f"to view:  cd {video.parent} && python3 -m http.server {args.port}")
+        print(f"then open http://localhost:{args.port}/{out.name}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="look360", description=__doc__)
+    ap.add_argument("--version", action="version", version=f"look360 {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def kind_opt(p):
+        p.add_argument("--from", dest="from_kind", default=None,
+                       choices=["dual2", "dfisheye", "equirect"],
+                       help="force the input layout instead of guessing")
+
+    p = sub.add_parser("probe", help="list files, detect packing, total duration")
+    p.add_argument("path")
+    kind_opt(p)
+    p.set_defaults(fn=cmd_probe)
+
+    p = sub.add_parser("stitch", help="stitch .insv/.lrv dual fisheye -> equirect 360")
+    p.add_argument("path")
+    p.add_argument("-o", "--out", help="output file (single input) or directory")
+    p.add_argument("--quality", choices=["master", "proxy"], default="master")
+    p.add_argument("--size", help="output WxH "
+                   f"(default {MASTER_SIZE[0]}x{MASTER_SIZE[1]} master, "
+                   f"{PROXY_SIZE[0]}x{PROXY_SIZE[1]} proxy)")
+    p.add_argument("--fov", type=float, default=190.0,
+                   help="lens field of view in degrees across the frame width (default 190 for X4)")
+    p.add_argument("-p", "--projection", default="equirect",
+                   help="output flattening: " + ", ".join(PROJECTION_NAMES))
+    p.add_argument("--proj-fov", type=float, default=None,
+                   help="fov of the flattened frame (default: per projection)")
+    p.add_argument("--proj-pitch", type=float, default=None,
+                   help="pitch of the flattened frame (default: per projection)")
+    p.add_argument("--swap", action="store_true", help="swap front/rear lens order")
+    p.add_argument("--interp", default="line",
+                   help="v360 interpolation: line|cube|lanc|sp16|mitchell")
+    p.add_argument("--enc", default="auto", choices=["auto", "vaapi", "h264_vaapi", "x265", "x264"])
+    p.add_argument("--crf", type=int, default=None, help="quality (vaapi: qp)")
+    p.add_argument("--no-color-match", action="store_true",
+                   help="disable automatic inter-lens exposure/white-balance matching")
+    p.add_argument("--dive-case", default="off", choices=["on", "off"],
+                   help="footage shot in an Invisible Dive Case: use in-air dome refraction "
+                        "except inside --water segments (default: off)")
+    p.add_argument("--water", action="append", default=[], metavar="START-END",
+                   help="underwater time range for --dive-case on (repeatable), e.g. --water 11.3-40.8")
+    p.add_argument("--air-fov", type=float, default=DEFAULT_DIVE_AIR_FOV,
+                   help=f"dive-case effective FOV in air in degrees (default {DEFAULT_DIVE_AIR_FOV:g})")
+    p.add_argument("--water-fov", type=float, default=DEFAULT_DIVE_WATER_FOV,
+                   help=f"dive-case effective FOV underwater in degrees (default {DEFAULT_DIVE_WATER_FOV:g})")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--progress", action="store_true", help="show progress bar (enabled by default)")
+    p.add_argument("-q", "--quiet", action="store_true", help="hide progress bars")
+    p.set_defaults(fn=cmd_stitch)
+
+    p = sub.add_parser("sheet", help="contact sheet: sampled times x yaw angles")
+    p.add_argument("file")
+    p.add_argument("-o", "--out", required=True, help="output base path (no ext)")
+    p.add_argument("--yaws", default="0,60,120,180,240,300")
+    p.add_argument("--pitch", type=float, default=0.0)
+    p.add_argument("--tfov", type=float, default=100.0, help="tile horizontal fov")
+    p.add_argument("--tile", default="512x288")
+    p.add_argument("--every", default="auto", help="seconds between samples, or auto")
+    p.add_argument("--rows", type=int, default=6)
+    p.add_argument("--pages", type=int, default=6)
+    p.add_argument("--fov", type=float, default=None, help="lens fov for raw input")
+    p.add_argument("--swap", action="store_true")
+    kind_opt(p)
+    p.set_defaults(fn=cmd_sheet)
+
+    p = sub.add_parser("view", help="flat perspective still at yaw/pitch/fov")
+    p.add_argument("file")
+    p.add_argument("-o", "--out", required=True)
+    p.add_argument("--t", default="0")
+    p.add_argument("--yaw", type=float, default=0.0)
+    p.add_argument("--pitch", type=float, default=0.0)
+    p.add_argument("--fov", type=float, default=90.0, help="horizontal fov of the view")
+    p.add_argument("--w", type=int, default=None)
+    p.add_argument("--h", type=int, default=None)
+    p.add_argument("--aspect", default=None, help="aspect ratio e.g. 16:9, 3:4, 4:3, 9:16, 1:1")
+    p.add_argument("--stream", type=int, default=None,
+                   help="view one raw lens stream (0=front, 1=rear) of an .insv")
+    p.add_argument("--fov-lens", type=float, default=None)
+    p.add_argument("--swap", action="store_true")
+    kind_opt(p)
+    p.set_defaults(fn=cmd_view)
+
+    p = sub.add_parser("still", help="one equirectangular frame, optional crop")
+    p.add_argument("file")
+    p.add_argument("-o", "--out", required=True)
+    p.add_argument("--t", default="0")
+    p.add_argument("--eq", default="2880x1440", help="equirect render size from raw")
+    p.add_argument("--crop", help="x,y,w,h in equirect pixels")
+    p.add_argument("--w", type=int, default=1600)
+    p.add_argument("--fov", type=float, default=None)
+    p.add_argument("--swap", action="store_true")
+    p.add_argument("-p", "--projection", default="equirect",
+                   help="output flattening: " + ", ".join(PROJECTION_NAMES))
+    p.add_argument("--proj-fov", type=float, default=None)
+    p.add_argument("--proj-pitch", type=float, default=None)
+    kind_opt(p)
+    p.set_defaults(fn=cmd_still)
+
+    p = sub.add_parser("plan", help="propose shots by motion score (editable JSON)")
+    p.add_argument("file", help="stitched equirect video (proxy is fine)")
+    p.add_argument("-o", "--out", required=True, help="plan JSON to write")
+    p.add_argument("--clip", default="6", help="target seconds per shot")
+    p.add_argument("--yaws", default="0,60,120,180,240,300")
+    p.add_argument("--pitch", type=float, default=0.0)
+    p.add_argument("--fov", type=float, default=95.0)
+    p.add_argument("--master", default=None,
+                   help="master file to record in the plan for rendering")
+    p.add_argument("--min-len", type=float, default=2.0, dest="min_len")
+    p.add_argument("--accept-raw", action="store_true",
+                   help="allow planning on raw fisheye (slow, less accurate)")
+    kind_opt(p)
+    p.set_defaults(fn=cmd_plan)
+
+    p = sub.add_parser("render", help="render a plan JSON to flat clips (default 4K)")
+    p.add_argument("plan")
+    p.add_argument("-o", "--out", help="output directory")
+    p.add_argument("--w", type=int, default=None, help="output width (default 3840 or derived from --aspect)")
+    p.add_argument("--h", type=int, default=None, help="output height (default 2160 or derived from --aspect)")
+    p.add_argument("--aspect", default=None,
+                   help="output aspect ratio projected directly from 360° sphere (e.g. 16:9, 3:4, 4:3, 9:16, 4:5, 1:1)")
+    p.add_argument("--crf", type=int, default=18)
+    p.add_argument("--preset", default="medium")
+    p.add_argument("--interp", default="cube", choices=["cube", "line"],
+                   help="projection resampling filter (default: cube)")
+    p.add_argument("--no-audio", action="store_true")
+    p.add_argument("--no-stabilize", action="store_true")
+    p.add_argument("-q", "--quiet", action="store_true", help="hide progress bars")
+    p.add_argument("--insv", default=None, help="source .insv carrying IMU for 3D FlowState stabilization")
+    p.add_argument("--stitch-master", action="store_true",
+                   help="stitch plan['master'] from plan['insv'] (using plan dive_case/water/air_fov/water_fov) if missing")
+    p.add_argument("--force-stitch", action="store_true",
+                   help="force re-stitching plan['master'] before rendering")
+    kind_opt(p)
+    p.set_defaults(fn=cmd_render)
+
+    p = sub.add_parser("reframe", help="one-off: export flat clips at chosen angles (default 4K)")
+    p.add_argument("file", help="equirect video (master or proxy)")
+    p.add_argument("--shot", action="append", required=True,
+                   help="START-END:YAW[:PITCH[:FOV]][|name]  (A>B = pan)")
+    p.add_argument("-o", "--out", help="output directory")
+    p.add_argument("--w", type=int, default=None, help="output width (default 3840 or derived from --aspect)")
+    p.add_argument("--h", type=int, default=None, help="output height (default 2160 or derived from --aspect)")
+    p.add_argument("--aspect", default=None,
+                   help="output aspect ratio projected directly from 360° sphere (e.g. 16:9, 3:4, 4:3, 9:16, 4:5, 1:1)")
+    p.add_argument("--crf", type=int, default=18)
+    p.add_argument("--preset", default="medium")
+    p.add_argument("--interp", default="cube", choices=["cube", "line"],
+                   help="projection resampling filter (default: cube)")
+    p.add_argument("--no-audio", action="store_true")
+    p.add_argument("--no-stabilize", action="store_true")
+    p.add_argument("-q", "--quiet", action="store_true", help="hide progress bars")
+    p.add_argument("--insv", default=None, help="source .insv carrying IMU for 3D FlowState stabilization")
+    p.add_argument("--coord-frame", default="camera", choices=["camera", "world"],
+                   help="interpret shot yaw/pitch in camera frame or gravity-leveled world frame")
+    kind_opt(p)
+    p.set_defaults(fn=cmd_reframe)
+
+    p = sub.add_parser("projections", help="list the flattening strategies")
+    p.set_defaults(fn=cmd_projections)
+
+    p = sub.add_parser("viewer", help="write an HTML 360 viewer next to a video")
+    p.add_argument("file")
+    p.add_argument("-o", "--out")
+    p.add_argument("--port", type=int, default=8123)
+    p.add_argument("--serve", action="store_true")
+    p.set_defaults(fn=cmd_viewer)
+    return ap
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        args.fn(args)
+    except LookError as e:
+        die(str(e))
+    except ValueError as e:
+        die(str(e))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

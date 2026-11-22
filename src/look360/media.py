@@ -1,0 +1,194 @@
+"""Classify camera files and describe their layout.
+
+Insta360 X4 writes three kinds of footage that look similar but are packed
+differently:
+
+  .insv   one file per clip holding **two square video streams** (front lens,
+          rear lens) plus audio.  Each stream is the raw fisheye sensor image.
+  .lrv    low-resolution proxy: a **single 2:1 frame** with the two fisheye
+          circles packed side by side (left = rear, right = front).
+  .insp   still photo: a single 2:1 frame, same dual-fisheye packing.
+
+Everything else (.mp4/.mov) is either an equirect export or flat footage.
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from .util import LookError, ffprobe, fmt_ts, human_size, parse_fps
+
+# Field of view (degrees) each X4 square lens frame covers across its 2880x2880
+# sensor width; the optical circle (~200 deg) overflows the square frame edges
+# slightly so the active 90 deg hemisphere lies well inside the clean optics.
+DEFAULT_LENS_FOV = 190.0
+
+DFISHEYE_KINDS = ("dfisheye",)
+RAW_KINDS = ("dual2", "dfisheye")
+
+
+@dataclass
+class MediaInfo:
+    path: Path
+    kind: str = "unknown"   # dual2 | dfisheye | equirect | flat | image | unknown
+    width: int = 0          # for dual2: one lens
+    height: int = 0
+    fps: float = 0.0
+    duration: float = 0.0
+    n_video: int = 0
+    audio: bool = False
+    note: str = ""
+    lens_fov: float = DEFAULT_LENS_FOV
+
+    @property
+    def stem(self) -> str:
+        return self.path.stem
+
+    @property
+    def is_raw(self) -> bool:
+        """True when the file needs projecting before it can be viewed flat."""
+        return self.kind in RAW_KINDS
+
+    def summary(self) -> str:
+        try:
+            size = human_size(self.path.stat().st_size)
+        except OSError:
+            size = "?"
+        extra = f"x{self.n_video}" if self.n_video > 1 else ""
+        return (f"{self.path.name}  [{self.kind}]  {self.width}x{self.height}{extra}"
+                f"  {self.fps:.2f}fps  {fmt_ts(self.duration)}  {size}"
+                + (f"  ({self.note})" if self.note else ""))
+
+
+def _corners_dark(path: Path) -> bool | None:
+    """True if the four frame corners are black (dual-fisheye packing).
+
+    A packed dual fisheye has two dark circles' corners at the frame corners;
+    an equirectangular export has picture content there.
+    """
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            vals = []
+            for i, (x, y) in enumerate([(0, 0), (1, 0), (0, 1), (1, 1)]):
+                v = subprocess.run(
+                    ["ffmpeg", "-v", "error", "-i", str(path),
+                     "-frames:v", "1", "-vf",
+                     f"crop=iw/8:ih/8:{x}*(iw-iw/8):{y}*(ih-ih/8),"
+                     "scale=1:1,signalstats,"
+                     f"metadata=print:key=lavfi.signalstats.YAVG:file={td}/c{i}.txt",
+                     "-f", "null", "-"],
+                    check=False, capture_output=True,
+                )
+                if v.returncode != 0:
+                    return None
+                txt = (td / f"c{i}.txt").read_text()
+                for line in txt.splitlines():
+                    if "YAVG" in line:
+                        vals.append(float(line.split("=")[-1]))
+                        break
+            if len(vals) != 4:
+                return None
+            return max(vals) < 26.0
+    except Exception:
+        return None
+
+
+_NAME_RE = re.compile(r"^(?:VID|IMG|LRV)_(\d{8}_\d{6})_\d{2}_(\d+)$", re.I)
+
+
+def paired_proxy(path: Path) -> Path | None:
+    """The .lrv proxy belonging to an .insv/.insp, if the camera wrote one.
+
+    Insta360 names them by capture stamp plus a sequence number, e.g.
+    ``VID_20181006_160646_00_011.insv`` <-> ``LRV_20181006_160646_01_011.lrv``.
+    """
+    m = _NAME_RE.match(Path(path).stem)
+    if not m:
+        return None
+    key = (m.group(1), m.group(2))
+    try:
+        siblings = Path(path).parent.iterdir()
+    except OSError:
+        return None
+    for p in siblings:
+        if p.suffix.lower() != ".lrv":
+            continue
+        mm = _NAME_RE.match(p.stem)
+        if mm and (mm.group(1), mm.group(2)) == key:
+            return p
+    return None
+
+
+def resolve_card_path(path: Path) -> tuple[Path, str]:
+    """Redirect an SD-card ``MISC/`` thumbnail stub to its real ``DCIM/Camera*/`` media file."""
+    path = Path(path)
+    if path.is_dir():
+        if path.name.upper() == "MISC":
+            dcim = path.parent / "DCIM"
+            if dcim.is_dir():
+                cams = sorted(p for p in dcim.iterdir() if p.is_dir())
+                if len(cams) == 1:
+                    return cams[0], f"redirected SD-card MISC/ stub directory -> {cams[0]}"
+                return dcim, f"redirected SD-card MISC/ stub directory -> {dcim}"
+        return path, ""
+    if path.parent.name.upper() == "MISC":
+        dcim = path.parent.parent / "DCIM"
+        if dcim.is_dir():
+            for cam in sorted(p for p in dcim.iterdir() if p.is_dir()):
+                cand = cam / path.name
+                if cand.is_file():
+                    return cand, f"redirected from MISC/ stub -> {cand}"
+    return path, ""
+
+
+def inspect(path: Path, kind: str | None = None) -> MediaInfo:
+    """Probe a file and work out how it is packed.
+
+    `kind` forces a layout ("dual2", "dfisheye", "equirect") when the guess
+    would be wrong, for example for an equirect export with black letterboxing.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise LookError(f"no such file: {path}")
+    resolved, redirect_note = resolve_card_path(path)
+    path = resolved
+    d = ffprobe(path)
+    vs = [s for s in d.get("streams", []) if s.get("codec_type") == "video"]
+    fmt = d.get("format", {})
+    m = MediaInfo(path=path)
+    m.n_video = len(vs)
+    m.audio = any(s.get("codec_type") == "audio" for s in d.get("streams", []))
+    if vs:
+        m.width = int(vs[0].get("width") or 0)
+        m.height = int(vs[0].get("height") or 0)
+        m.fps = parse_fps(vs[0].get("r_frame_rate", "0"))
+        m.duration = float(fmt.get("duration") or vs[0].get("duration") or 0.0)
+
+    if kind:
+        m.kind = kind
+        return m
+
+    if len(vs) >= 2 and all(
+        int(s.get("width") or 0) == int(s.get("height") or 0) for s in vs[:2]
+    ):
+        m.kind = "dual2"                      # two square lens streams (.insv)
+        m.note = "front lens = stream 0, rear lens = stream 1"
+    elif len(vs) == 1:
+        w, h = m.width, m.height
+        if h and w == 2 * h:
+            m.kind = "dfisheye" if _corners_dark(path) else "equirect"
+            if m.kind == "dfisheye":
+                m.note = "packed dual fisheye (left = rear, right = front)"
+        elif w and h and path.suffix.lower() in (".insp", ".jpg", ".png"):
+            m.kind = "image"
+        elif w and h:
+            m.kind = "flat"
+    if m.kind == "image":
+        m.duration = 0.0
+    if m.kind == "unknown":
+        m.note = "unrecognised layout (use --from to force one)"
+    return m

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "look360"
+version = "0.2.0"
+description = "Stitch Insta360 dual-fisheye .insv into equirectangular 360 video, look at it, and reframe shots with a virtual camera."
+readme = "README.md"
+requires-python = ">=3.9"
+# Zero runtime dependencies: ffmpeg/ffprobe do all the pixel work.
+
+[project.scripts]
+look360 = "look360.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
