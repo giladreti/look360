@@ -512,6 +512,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
    <select id="rate" title="playback speed"><option value="0.25">0.25x</option><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option></select>
    <label><input type="checkbox" id="loop" checked> stay in shot</label>
    <label><input type="checkbox" id="grid"> thirds</label>
+   <label title="Dragging the picture while the video plays records the view as you steer. Checked: when you let go, the rest of the shot is shifted by the same amount, so the camera stays where you left it. Unchecked: the camera returns to the next keyframe of the old path."><input type="checkbox" id="carry" checked> steering carries on</label>
    <span style="flex:1"></span>
    <button id="addk" class="pri" title="K">Add keyframe</button>
    <button id="look" title="L">Look around</button>
@@ -546,7 +547,8 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <div class="row"><button id="rshot" class="pri">Render this shot</button><button id="rall">Render all shots</button><button id="cancel" style="display:none">Cancel</button></div>
   <div id="jstat" class="dim"></div><div id="outs"></div><div id="log" style="display:none"></div>
   <h3>Help</h3>
-  <div class="dim">Drag the picture to aim the camera at the playhead (a keyframe is added there); wheel changes the field of view.
+  <div class="dim">Paused: drag the picture to aim the camera at the playhead (a keyframe is added there); wheel changes the field of view.
+   Playing: drag (or use the wheel) to steer - the video keeps running and the view is recorded as keyframes until you let go.
    <kbd>L</kbd> looks around without editing. Drag a diamond on the timeline to retime a keyframe.
    <kbd>Space</kbd> play, <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> frame (with Shift: 1 s), <kbd>[</kbd>/<kbd>]</kbd> keyframes, <kbd>K</kbd> add, <kbd>Del</kbd> remove.
    Look: pick a filter, then move any control by hand (double-click its name to put it back); hold <kbd>B</kbd> to see the picture without the look.
@@ -564,6 +566,7 @@ let undoStack = [], redoStack = [], dirty = false;
 let freeLook = false, look = {yaw: 0, pitch: 0, fov: 0};
 let zoomShot = true, lastWheelUndo = 0;
 let gradeBusy = false, showBefore = false;
+let rec = null;                        // steering while the video plays (see startRec)
 let needUpload = 3;
 const gradeIn = {};
 const video = $('v');
@@ -618,6 +621,7 @@ function doRedo() { if (!redoStack.length) return; undoStack.push(snapshot()); r
 function viewAt(t) {
   const sh = shot();
   let v = sh ? evalKf(sh.keyframes, t, sh.ease) : [0, 0, 100];
+  if (rec && rec.sel === sel && !freeLook) return [rec.yaw, rec.pitch, rec.fov];
   if (freeLook) v = [v[0] + look.yaw, clamp(v[1] + look.pitch, -89, 89), clamp(v[2] + look.fov, 20, maxFov(sh ? sh.curve : 0))];
   return v;
 }
@@ -743,7 +747,9 @@ function fitCanvas() {
 function draw() {
   requestAnimationFrame(draw);
   if (!S || !gl || !prog) return;
-  const t = now(), sh = shot(), v = viewAt(t), d = sh ? sh.curve : 0;
+  const t = now();
+  recTick(t);
+  const sh = shot(), v = viewAt(t), d = sh ? sh.curve : 0;
   if (video.readyState >= 2 && (!video.paused || video.seeking || needUpload > 0 || !haveFrame)) {
     // a paused picture is uploaded once, not sixty times a second
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -796,6 +802,10 @@ cv.addEventListener('pointerdown', e => {
   if (!S || !shot()) return;
   cv.setPointerCapture(e.pointerId); cv.classList.add('drag');
   if (freeLook) { drag = {x: e.clientX, y: e.clientY, k: -1}; return; }
+  if (!video.paused) {                 // playing: steer, the video keeps running
+    if (!startRec()) { cv.classList.remove('drag'); return; }
+    rec.pointer = true; drag = {x: e.clientX, y: e.clientY, k: -2}; return;
+  }
   const before = snapshot(), k = keyAt(now(), true);
   if (k < 0) { cv.classList.remove('drag'); return; }
   video.pause(); selK = k; drag = {x: e.clientX, y: e.clientY, k, before, moved: false}; buildKeyTable();
@@ -804,6 +814,7 @@ cv.addEventListener('pointermove', e => {
   if (!drag) return;
   const sh = shot(), v = viewAt(now()), s = degPerPx(v[2], sh.curve), dx = e.clientX - drag.x, dy = e.clientY - drag.y;
   drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.k === -2) { if (rec && (dx || dy)) { rec.yaw -= dx * s; rec.pitch = clamp(rec.pitch + dy * s, -89, 89); rec.moved = true; } return; }
   if (drag.k < 0) { look.yaw -= dx * s; look.pitch += dy * s; return; }
   const kf = sh.keyframes[drag.k]; if (!kf) return;
   if (!drag.moved && (dx || dy)) { undoStack.push(drag.before); redoStack = []; setDirty(true); drag.moved = true; }
@@ -813,6 +824,7 @@ cv.addEventListener('pointermove', e => {
 function endDrag() {
   if (!drag) return;
   cv.classList.remove('drag');
+  if (drag.k === -2) { if (rec) rec.pointer = false; drag = null; return; }     // recTick ends the recording
   if (drag.k >= 0 && !drag.moved) { shots = JSON.parse(drag.before); const i = keyAt(now(), false); selK = i; }   // a plain click adds nothing
   drag = null; buildKeyTable();
 }
@@ -821,11 +833,66 @@ cv.addEventListener('wheel', e => {
   e.preventDefault(); if (!S || !shot()) return;
   const f = e.deltaY > 0 ? 1.03 : 1 / 1.03, sh = shot();
   if (freeLook) { const v = viewAt(now()); look.fov += clamp(v[2] * f, 20, maxFov(sh.curve)) - v[2]; return; }
+  if (!video.paused) {                 // playing: zoom is steered like the aim
+    if (!startRec()) return;
+    rec.fov = clamp(rec.fov * f, 20, maxFov(sh.curve)); rec.moved = true; rec.wheelUntil = performance.now() + 600; return;
+  }
   const before = snapshot(), k = keyAt(now(), true); if (k < 0) return;
   if (performance.now() - lastWheelUndo > 800) { undoStack.push(before); redoStack = []; }
   lastWheelUndo = performance.now(); setDirty(true);
   video.pause(); selK = k; sh.keyframes[k][3] = clamp(sh.keyframes[k][3] * f, 20, maxFov(sh.curve)); buildKeyTable();
 }, {passive: false});
+
+// ---------------------------------------------------------------- steering while the video plays
+// The view is held under the mouse (world coordinates, so it stays put when the mouse rests) and
+// sampled five times a second; letting go writes the samples into the shot as keyframes, thinned
+// to those that matter, in place of the old keyframes of that stretch.
+function startRec() {
+  if (rec) return true;
+  const sh = shot(), t = now(), tol = 0.5 / S.fps;
+  if (!sh || t < sh.start - tol || t > sh.end - 0.1) { say('The playhead is outside this shot: steering needs it inside.'); return false; }
+  const v = evalKf(sh.keyframes, t, sh.ease);
+  rec = {before: snapshot(), sel, t0: t, yaw: v[0], pitch: v[1], fov: v[2], samples: [[t, v[0], v[1], v[2]]],
+         orig: sh.keyframes.map(k => k.slice()), ease: sh.ease, moved: false, pointer: false, wheelUntil: 0};
+  $('mode').textContent = 'steering: the view is recorded until you let go'; $('mode').style.display = 'block';
+  return true;
+}
+function recTick(t) {
+  if (!rec) return;
+  const sh = shots[rec.sel], last = rec.samples[rec.samples.length - 1];
+  if (!sh || rec.sel !== sel || video.paused || video.seeking || t < last[0] - 0.05 || t >= sh.end) { finishRec(); return; }
+  if (t - last[0] >= 0.2) rec.samples.push([t, rec.yaw, rec.pitch, rec.fov]);
+  if (!rec.pointer && performance.now() > rec.wheelUntil) finishRec();
+}
+function thinSamples(a) {              // keep the samples a straight line between their neighbours would miss
+  if (a.length <= 2) return a.slice();
+  const keep = new Array(a.length).fill(false), todo = [[0, a.length - 1]]; keep[0] = keep[a.length - 1] = true;
+  while (todo.length) {
+    const [i, j] = todo.pop(); let worst = 0, at = -1;
+    for (let k = i + 1; k < j; k++) {
+      const u = (a[k][0] - a[i][0]) / Math.max(1e-6, a[j][0] - a[i][0]), miss = c => Math.abs(a[k][c] - (a[i][c] + (a[j][c] - a[i][c]) * u));
+      const e = Math.max(miss(1), miss(2), 0.5 * miss(3)); if (e > worst) { worst = e; at = k; }
+    }
+    if (worst > 1.0) { keep[at] = true; todo.push([i, at], [at, j]); }       // 1 degree: below what a hand holds steady
+  }
+  return a.filter((_, k) => keep[k]);
+}
+function finishRec() {
+  const r = rec; rec = null;
+  $('mode').textContent = 'looking around: nothing is edited'; $('mode').style.display = freeLook ? 'block' : 'none';
+  const sh = shots[r.sel]; if (!sh || !r.moved) return;
+  const last = r.samples[r.samples.length - 1], t1 = clamp(now(), last[0], sh.end);
+  if (t1 - last[0] > 0.03) r.samples.push([t1, r.yaw, r.pitch, r.fov]); else { last[1] = r.yaw; last[2] = r.pitch; last[3] = r.fov; }
+  const end = r.samples[r.samples.length - 1][0], was = evalKf(r.orig, end, r.ease);
+  const eps = 0.5 / S.fps, carry = $('carry').checked, mx = maxFov(sh.curve);
+  const head = r.orig.filter(k => k[0] < r.t0 - eps);
+  let tail = r.orig.filter(k => k[0] > end + (carry ? eps : 0.75));
+  if (carry) tail = tail.map(k => [k[0], k[1] + (r.yaw - was[0]), clamp(k[2] + (r.pitch - was[1]), -89, 89), clamp(k[3] * r.fov / was[2], 20, mx)]);
+  const mid = thinSamples(r.samples).map(k => [+k[0].toFixed(3), k[1], k[2], k[3]]);
+  undoStack.push(r.before); if (undoStack.length > 200) undoStack.shift(); redoStack = []; setDirty(true);
+  sh.keyframes = head.concat(mid, tail); selK = -1; refresh();
+  if (sh.ease !== 'spline' && mid.length > 2) say('Steered path saved. This shot rests at every keyframe ("smoothstep"): set "move" to spline for one fluid move.', 6000);
+}
 
 // ---------------------------------------------------------------- timeline
 let tlDrag = null;
@@ -858,6 +925,7 @@ function drawTimeline(t) {
     g.beginPath(); g.moveTo(x, y - r); g.lineTo(x + r, y); g.lineTo(x, y + r); g.lineTo(x - r, y); g.closePath();
     g.fillStyle = i === selK ? '#ffd166' : '#9fb3c8'; g.fill();
   });
+  if (rec && rec.sel === sel) { g.fillStyle = '#ff9f43'; rec.samples.forEach(k => { g.beginPath(); g.arc(tlX(k[0], w), 38 * dpr, 2.5 * dpr, 0, 6.2832); g.fill(); }); }
   const px = Math.round(tlX(t, w)) + .5; g.strokeStyle = '#ff5d5d'; g.lineWidth = 2 * dpr; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, h); g.stroke();
 }
 function tlPos(e) { const c = $('tl'), r = c.getBoundingClientRect(); return {x: (e.clientX - r.left) * c.width / r.width, y: (e.clientY - r.top) * c.height / r.height, w: c.width, dpr: c.width / r.width}; }
