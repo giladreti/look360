@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .editor import serve_editor
 from .fog import FOG_STRENGTH
 from .mctf import GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, look_name, look_values, parse_grade
 from .media import MediaInfo, inspect, paired_proxy, resolve_card_path
@@ -309,6 +310,12 @@ def cmd_looks(args):
         print(f"  {k:11s} {lo:g} .. {hi:g}   neutral {neutral[k]:g}   {notes.get(k, '')}")
 
 
+def cmd_edit(args):
+    target, _ = resolve_card_path(Path(args.target))
+    serve_editor(target, port=args.port, out_dir=Path(args.out) if args.out else None,
+                 proxy=Path(args.proxy) if args.proxy else None, open_browser=not args.no_browser)
+
+
 def cmd_viewer(args):
     video = Path(args.file)
     out = write_viewer(video, Path(args.out) if args.out else None)
@@ -521,6 +528,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("looks", help="list the colour filters and the picture controls of a plan / render")
     p.set_defaults(fn=cmd_looks)
+
+    p = sub.add_parser("edit", help="web editor: aim the camera, edit keyframes, save the plan, render")
+    p.add_argument("target", help="an edit plan (.json), or a camera file (.insv) to start a new plan for")
+    p.add_argument("-o", "--out", help="folder the editor's renders go to (default clips/<plan>/editor)")
+    p.add_argument("--port", type=int, default=8124)
+    p.add_argument("--proxy", help="equirect preview video to use instead of stitching / finding one")
+    p.add_argument("--no-browser", action="store_true", help="do not open the page automatically")
+    p.set_defaults(fn=cmd_edit)
 
     p = sub.add_parser("viewer", help="write an HTML 360 viewer next to a video")
     p.add_argument("file")
