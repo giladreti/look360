@@ -88,7 +88,42 @@ stitched at 2:1.
    `{start, end, yaw, pitch, fov, name}`; `yaw: [12, 48]` pans, `[12, 12]`
    holds. Nothing else is needed to express a camera move.
 5. **Render** — `look360 render plan.json` cuts the clips from the master
-   (the plan remembers which master to use).
+   (the plan remembers which master to use).  A plan that names its `"insv"` is
+   rendered straight from the camera file in one GPU pass whenever no master has been
+   stitched (and always for dive-case footage); `--from-master` reframes the stitched
+   master instead.  `"ease": "spline"` turns a keyframe list into one continuous move.
+   `"curve": 1` makes the virtual camera stereographic instead of rectilinear, so a wide
+   view (fov 130-150) is not stretched towards its edges: the lens image is enlarged
+   about 1.5x instead of 2-4x, which is what makes a reframed shot look crisp.
+   `"rolling_shutter": true` stabilises every sensor row with the camera rotation of its
+   own exposure moment (removes the wobble that shake leaves in the picture).
+   `"seam_steady": "static"` freezes the stitch seam's geometry for shots where the seam
+   is inside a wide frame and the carrier's body sits on it (otherwise it twitches).
+   `"defog": true` (or `look360 render --defog`) measures a fogged or smeared patch on
+   each lens over the shot and takes its grey veil off before the lenses are stitched.
+   `"denoise": 2` (or `look360 render --denoise 2`) cleans up what the camera's own
+   encoder left in dark, fast-moving foliage and water -- ripple, blocks and mush that
+   read as coarse grain once the lens image is magnified to 4K -- at the lens' native
+   scale before the picture is enlarged; `"fade": [in, out]` fades a shot in and out.
+   Nothing is taken from other moments: neighbouring frames only contribute
+   where they agree with the current one.  The clean-up softens fine texture, so it is
+   for shots that have to stay narrow; a grainy shot is better fixed by a wider view.
+   **The look**: `"look": "hdr"`, `"bw"` or `"original"` (the picture as the camera
+   recorded it) picks a colour filter, and `"grade": {"brightness": 0.2, "contrast": 0.3,
+   "saturation": 1.2, "warmth": 2, "tint": 0, "shadows": 0.4, "highlights": -0.4,
+   "clarity": 0.2, "sharpen": 0.2, ...}` changes single controls by hand on top of it --
+   on the plan or per shot, or for one render with
+   `look360 render plan.json --look hdr --grade brightness=0.2,contrast=0.3`.
+   `look360 looks` lists the filters and every control with its range.
+
+`look360 edit plans/CLIP.json` opens the plan in a web editor (localhost): drag the
+picture to aim the camera -- also while the video plays, which records the view as you
+steer -- edit the keyframes on a timeline, pick a colour filter and move its sliders
+with a live preview, switch the corrections (fog removal, rolling shutter, seam,
+clean-up, fades) per shot, save the plan and render it from the page.  Whenever the
+video stands still the preview shows that frame at the camera's full resolution;
+`--sharp-preview` (or the "preview" menu of the page) prepares the clip once so that
+these frames appear at once and playback can use a 3840x1920 copy.
 
 The plan file is the hand-off between looking and rendering, which is what
 makes the decision step cheap to repeat.
