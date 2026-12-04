@@ -27,25 +27,43 @@ wobble, and zero black-border cropping.
 """
 from __future__ import annotations
 
+import functools
+import os
+from fractions import Fraction
 import json
 import math
 import re
 import tempfile
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 
 from .gyro import (
+    RS_AXIS,
+    RS_OFFSET_MS,
+    RS_REAR_FLIP,
+    RS_SAMPLES,
+    RS_SIGN,
     Mat3,
     build_flowstate_rotations,
     cam_to_world,
     find_insv,
+    keyframe_seek_plan as _keyframe_seek_plan,
     matmul,
+    nearest_frame as _nearest_frame,
+    parse_insv_imu,
+    rolling_shutter_vectors,
     v360_matrix,
     video_frame_index,
     world_to_v360,
 )
-from .media import MediaInfo
-from .stitch import DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_FOV, encoder, stitch_one, v_fov
+from .calib import _dive_case_on, parse_insv_calibration
+from .media import MediaInfo, inspect
+from .fog import estimate_fog_tables
+from .mctf import Finish, mctf_graph
+from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC, DEFAULT_DIVE_WATER_FOV,
+                     DiveSpec, RollingShutter, dive_fill_taps, dive_filter_graph, encoder, flow_filter_graph,
+                     run_gpu_ffmpeg, stitch_one, v_fov, view_half_width)
 from .util import (
     VAAPI_DEV,
     LookError,
@@ -81,6 +99,8 @@ class Shot:
     smoothing: int = 25
     coord_frame: str = "camera"  # "camera" | "world" (gravity-leveled FlowState world)
     horizon_lock: bool = True
+    ease: str = "smoothstep"     # "smoothstep" (ease to rest at every keyframe) | "spline" (one continuous move)
+    curve: float = 0.0           # view projection: 0 rectilinear ... 1 stereographic (direct renders only)
 
     @property
     def fov(self) -> float:
@@ -121,6 +141,10 @@ class Shot:
             d["coord_frame"] = self.coord_frame
         if not self.horizon_lock:
             d["horizon_lock"] = False
+        if self.ease != "smoothstep":
+            d["ease"] = self.ease
+        if self.curve > 0.0:
+            d["curve"] = round(self.curve, 3)
         if self.note:
             d["note"] = self.note
         if self.score is not None:
@@ -130,7 +154,8 @@ class Shot:
         return d
 
     @classmethod
-    def from_dict(cls, d: dict, *, default_coord_frame: str = "camera") -> "Shot":
+    def from_dict(cls, d: dict, *, default_coord_frame: str = "camera",
+                  default_ease: str = "smoothstep", default_curve: float = 0.0) -> "Shot":
         def pair(v, default=0.0):
             if isinstance(v, (list, tuple)):
                 return (float(v[0]), float(v[-1])) if v else (default, default)
@@ -151,6 +176,12 @@ class Shot:
         coord = str(d.get("coord_frame", default_coord_frame)).lower()
         if coord not in ("camera", "world"):
             raise LookError(f"invalid coord_frame '{coord}' (expected 'camera' or 'world')")
+        ease = str(d.get("ease", default_ease)).lower()
+        if ease not in ("smoothstep", "spline"):
+            raise LookError(f"invalid ease '{ease}' (expected 'smoothstep' or 'spline')")
+        curve = float(d.get("curve", default_curve) or 0.0)
+        if not 0.0 <= curve <= 1.0:
+            raise LookError(f"invalid curve {curve:g} (expected 0 = rectilinear ... 1 = stereographic)")
         return cls(start=float(d["start"]), end=float(d["end"]),
                    yaw0=y0, yaw1=y1, pitch0=p0, pitch1=p1, fov0=f0, fov1=f1,
                    name=str(d.get("name", "")), note=str(d.get("note", "")),
@@ -158,7 +189,8 @@ class Shot:
                    stabilize=bool(d.get("stabilize", True)),
                    smoothing=int(d.get("smoothing", 25)),
                    coord_frame=coord,
-                   horizon_lock=bool(d.get("horizon_lock", True)))
+                   horizon_lock=bool(d.get("horizon_lock", True)),
+                   ease=ease, curve=curve)
 
     @property
     def safe_name(self) -> str:
@@ -219,7 +251,10 @@ def save_plan(path: Path, plan: dict) -> Path:
 
 def plan_shots(plan: dict) -> list[Shot]:
     default_cf = str(plan.get("coord_frame", "camera")).lower()
-    return [Shot.from_dict(d, default_coord_frame=default_cf) for d in plan["shots"]]
+    default_ease = str(plan.get("ease", "smoothstep")).lower()
+    return [Shot.from_dict(d, default_coord_frame=default_cf, default_ease=default_ease,
+                           default_curve=float(plan.get("curve", 0.0) or 0.0))
+            for d in plan["shots"]]
 
 
 # ---------------------------------------------------------------- reframe
@@ -229,21 +264,57 @@ def _smoothstep(u: float) -> float:
     return u * u * (3.0 - 2.0 * u)
 
 
+def _pchip_tangents(ts: list[float], vs: list[float]) -> list[float]:
+    """Monotone cubic (Fritsch-Carlson) tangents: C1 through every keyframe, never overshooting
+    one, at rest at both ends of the path and wherever the motion reverses."""
+    n = len(ts)
+    h = [max(1e-6, ts[i + 1] - ts[i]) for i in range(n - 1)]
+    d = [(vs[i + 1] - vs[i]) / h[i] for i in range(n - 1)]
+    m = [0.0] * n
+    for i in range(1, n - 1):
+        if d[i - 1] * d[i] > 0.0:
+            w1 = 2.0 * h[i] + h[i - 1]
+            w2 = h[i] + 2.0 * h[i - 1]
+            m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
+    return m
+
+
+@functools.lru_cache(maxsize=64)
+def _spline_tangents(kfs: tuple[tuple[float, float, float, float], ...]) -> tuple[list[float], ...]:
+    ts = [k[0] for k in kfs]
+    return tuple(_pchip_tangents(ts, [k[c] for k in kfs]) for c in (1, 2, 3))
+
+
 def _eval_keyframes(
     kfs: list[tuple[float, float, float, float]],
     t_abs: float,
+    ease: str = "smoothstep",
 ) -> tuple[float, float, float]:
-    """Evaluate ``(yaw, pitch, fov)`` along keyframes with smoothstep easing."""
+    """Evaluate ``(yaw, pitch, fov)`` along keyframes.
+
+    ``smoothstep`` eases to rest at every keyframe (a sequence of separate moves); ``spline`` runs
+    one continuous monotone-cubic move through all of them (velocity never drops to zero between
+    keyframes unless the motion reverses there).
+    """
     if t_abs <= kfs[0][0]:
         return kfs[0][1], kfs[0][2], kfs[0][3]
+    spline = ease == "spline" and len(kfs) >= 3
+    tangents = _spline_tangents(tuple(tuple(k) for k in kfs)) if spline else None
     for i in range(len(kfs) - 1):
         t0, y0, p0, f0 = kfs[i]
         t1, y1, p1, f1 = kfs[i + 1]
         if t_abs <= t1:
-            u = _smoothstep((t_abs - t0) / max(0.001, t1 - t0))
-            return (y0 + (y1 - y0) * u,
-                    p0 + (p1 - p0) * u,
-                    f0 + (f1 - f0) * u)
+            h = max(0.001, t1 - t0)
+            x = (t_abs - t0) / h
+            if tangents is None:
+                u = _smoothstep(x)
+                return (y0 + (y1 - y0) * u,
+                        p0 + (p1 - p0) * u,
+                        f0 + (f1 - f0) * u)
+            x2, x3 = x * x, x * x * x
+            h00, h10, h01, h11 = 2 * x3 - 3 * x2 + 1, x3 - 2 * x2 + x, 3 * x2 - 2 * x3, x3 - x2
+            return tuple(h00 * a + h10 * h * m[i] + h01 * b + h11 * h * m[i + 1]
+                         for a, b, m in ((y0, y1, tangents[0]), (p0, p1, tangents[1]), (f0, f1, tangents[2])))
     return kfs[-1][1], kfs[-1][2], kfs[-1][3]
 
 
@@ -258,20 +329,7 @@ def _shot_keyframes(shot: Shot) -> list[tuple[float, float, float, float]]:
 
 def _eval_shot(shot: Shot, t_abs: float) -> tuple[float, float, float]:
     """Evaluate (yaw, pitch, fov) at absolute clip time `t_abs` with smooth easing."""
-    return _eval_keyframes(_shot_keyframes(shot), t_abs)
-
-
-def _nearest_frame(pts: tuple[float, ...], t_sec: float) -> int:
-    lo, hi = 0, len(pts) - 1
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if pts[mid] < t_sec:
-            lo = mid + 1
-        else:
-            hi = mid
-    if lo > 0 and abs(pts[lo - 1] - t_sec) <= abs(pts[lo] - t_sec):
-        return lo - 1
-    return lo
+    return _eval_keyframes(_shot_keyframes(shot), t_abs, shot.ease)
 
 
 def _to_world_keyframes(
@@ -330,6 +388,7 @@ def _sendcmd_flowstate(
     f_start: int,
     f_end: int,
     path: Path,
+    ease: str = "smoothstep",
 ) -> tuple[Path, tuple[float, float, float]]:
     """Build frame-accurate per-frame ``v360`` SO(3) FlowState commands.
 
@@ -341,7 +400,7 @@ def _sendcmd_flowstate(
     t0 = pts[f_start]
     init_ypr = (0.0, 0.0, 0.0)
     for idx, f in enumerate(range(f_start, f_end)):
-        wy, wp, _ = _eval_keyframes(world_kfs, pts[f])
+        wy, wp, _ = _eval_keyframes(world_kfs, pts[f], ease)
         yy, pp, rr = world_to_v360(rotations, f, wy, wp, 0.0)
         pp = max(-89.9, min(89.9, pp))
         if idx == 0:
@@ -461,21 +520,181 @@ __kernel void eq2flat_cubic(__write_only image2d_t dst,
 """
 
 
-def _keyframe_seek_plan(
+def _view_matrices(
+    world_kfs: list[tuple[float, float, float, float]],
     pts: tuple[float, ...],
-    kf_pts: tuple[float, ...],
+    rotations: tuple[Mat3, ...],
     f_start: int,
-) -> tuple[float, int]:
-    """Return ``(seek_time, skip_frames)`` for exact frame-accurate keyframe seeking."""
-    t_target = pts[f_start]
-    kf_t = max((t for t in kf_pts if t <= t_target + 1e-4), default=0.0)
-    if kf_t <= 1e-4:
-        return 0.0, f_start
-    f_kf = _nearest_frame(pts, kf_t)
-    if f_kf > f_start:
-        return 0.0, f_start
-    # Subtract 0.5 ms so float rounding never lands after kf_t; ffmpeg emits kf_t as frame 0.
-    return max(0.0, kf_t - 0.0005), f_start - f_kf
+    f_end: int,
+    ease: str = "smoothstep",
+    curve: float = 0.0,
+) -> list[tuple[float, ...]]:
+    """Per output frame: row-major 3x3 view->camera rotation followed by half the image-plane
+    width (``tan(hfov / 2)`` for a rectilinear view, see :func:`look360.stitch.view_half_width`)."""
+    rows: list[tuple[float, ...]] = []
+    for f in range(f_start, f_end):
+        wy, wp, fov = _eval_keyframes(world_kfs, pts[f], ease)
+        fi = max(0, min(len(rotations) - 1, f))
+        m = matmul(rotations[fi], v360_matrix(wy, wp, 0.0))
+        rows.append((
+            m[0][0], m[0][1], m[0][2],
+            m[1][0], m[1][1], m[1][2],
+            m[2][0], m[2][1], m[2][2],
+            view_half_width(fov, curve),
+        ))
+    return rows
+
+
+def _world_matrices(
+    world_kfs: list[tuple[float, float, float, float]],
+    pts: tuple[float, ...],
+    f_start: int,
+    f_end: int,
+    ease: str = "smoothstep",
+    curve: float = 0.0,
+) -> list[tuple[float, ...]]:
+    """Per output frame: row-major 3x3 view->world rotation followed by half the image-plane
+    width (the virtual camera's own motion, for registering neighbouring output frames)."""
+    rows: list[tuple[float, ...]] = []
+    for f in range(f_start, f_end):
+        wy, wp, fov = _eval_keyframes(world_kfs, pts[f], ease)
+        m = v360_matrix(wy, wp, 0.0)
+        rows.append((
+            m[0][0], m[0][1], m[0][2],
+            m[1][0], m[1][1], m[1][2],
+            m[2][0], m[2][1], m[2][2],
+            view_half_width(fov, curve),
+        ))
+    return rows
+
+
+def _reframe_direct(
+    insv: Path,
+    shot: Shot,
+    out: Path,
+    rotations: tuple[Mat3, ...],
+    dive: DiveSpec | None,
+    *,
+    w: int,
+    h: int,
+    crf: int,
+    chosen_enc: str,
+    audio: bool,
+    temporal_fill: bool = False,
+    finish: Finish | None = None,
+    show_progress: bool = True,
+) -> Path:
+    """Shot rendered straight from the two lenses: stitch (bare-lens seam flow, or dive-case
+    refraction + blind-band fill when ``dive`` is given) + 3D FlowState view in one GPU pass, with
+    no intermediate equirect master (one resampling instead of two, no intermediate encode, and
+    only the shot's own frames are ever decoded and stitched)."""
+    info = inspect(insv)
+    calib = parse_insv_calibration(insv)
+    if calib is None:
+        raise LookError(f"{insv.name}: no factory lens calibration (Record 0x0101) for a direct render")
+    with stage_progress(f"indexing frames ({insv.name})", show=show_progress):
+        pts, kf_pts = video_frame_index(insv)
+    if len(pts) < 2:
+        raise LookError(f"{insv.name}: cannot read video frame timestamps")
+    f_start = _nearest_frame(pts, shot.start)
+    f_end = max(f_start + 2, min(len(pts), _nearest_frame(pts, shot.end) + 1))
+    n_out = f_end - f_start
+    world_kfs = _to_world_keyframes(shot, pts, rotations)
+    taps = dive_fill_taps(insv, info, temporal=temporal_fill, quiet=not show_progress) if dive else ()
+    # decode from the keyframe that still leaves the earliest temporal tap decodable
+    seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f_start, lead=-min(taps + (0,)))
+    tail, codec = encoder(chosen_enc, crf)
+    mats = _view_matrices(world_kfs, pts, rotations, f_start, f_end, shot.ease, shot.curve)
+    fin = finish if finish is not None and finish.picture else None
+    # with a clean-up pass the shot is stitched at the lens' native scale and enlarged afterwards
+    ww, wh = fin.work_size(w, h) if fin else (w, h)
+    rolling = None
+    if finish is not None and finish.rolling_shutter != 0.0 and dive is None:
+        # rolling shutter: every lens row is asked for the camera rotation of its own exposure moment
+        track = parse_insv_imu(insv)
+        ms = finish.rolling_shutter if finish.rolling_shutter > 0.0 else (track.rolling_shutter_ms if track else None)
+        if ms:
+            sign = float(os.environ.get("LOOK360_RS_SIGN", RS_SIGN))
+            rs_rows = rolling_shutter_vectors(
+                insv, f_start, f_end, readout_s=sign * ms / 1000.0,
+                offset_s=float(os.environ.get("LOOK360_RS_OFFSET_MS", RS_OFFSET_MS)) / 1000.0, n=RS_SAMPLES)
+            if rs_rows:
+                rolling = RollingShutter(
+                    rs_rows, RS_SAMPLES, axis=int(os.environ.get("LOOK360_RS_AXIS", RS_AXIS)),
+                    rear_flip=bool(int(os.environ.get("LOOK360_RS_REAR_FLIP", int(RS_REAR_FLIP)))))
+        if show_progress:
+            print(f"  rolling shutter: {ms:.2f} ms readout corrected" if rolling else
+                  "  rolling shutter: no readout time in the file, not corrected")
+    fog = None
+    if finish is not None and finish.defog > 0.0 and dive is None and info.kind == "dual2":
+        # lens fog: a per-lens map of the veil, measured over the shot (see look360.fog)
+        with stage_progress(f"measuring lens fog ({insv.name})", show=show_progress):
+            f0, f1 = finish.defog_span or (shot.start, shot.end)
+            fog = estimate_fog_tables(insv, 2, f0, f1, duration=info.duration, strength=finish.defog)
+        if show_progress:
+            found = [name for name, t in zip(("stream 0", "stream 1"), fog) if t is not None]
+            print("  lens fog: " + (", ".join(f"{n} (up to {100 * max(t):.0f}% of the surrounding light)"
+                                               for n, t in zip(("stream 0", "stream 1"), fog) if t is not None)
+                                    if found else "none found"))
+        if not any(t is not None for t in fog):
+            fog = None
+    fps_q = Fraction(info.fps or 30.0).limit_denominator(1001)
+
+    with tempfile.TemporaryDirectory() as td:
+        def build(zero_copy: bool) -> list:
+            if dive is not None:
+                node, in_opts = dive_filter_graph(
+                    Path(td), insv, info, calib, w=ww, h=wh, n_frames=n_out, dive=dive,
+                    frame_base=f_start, skip=skip, taps=taps, view_mats=mats, view_curve=shot.curve,
+                    limited_out=True, zero_copy=zero_copy, quiet=not show_progress,
+                )
+            else:
+                node, in_opts = flow_filter_graph(
+                    Path(td), insv, info, calib, w=ww, h=wh, n_frames=n_out, pts=pts,
+                    frame_base=f_start, skip=skip, view_mats=mats, view_curve=shot.curve, fog=fog,
+                    seam_steady=finish.seam_steady if finish is not None else 0.0,
+                    rolling=rolling,
+                    limited_out=True, zero_copy=zero_copy, quiet=not show_progress,
+                )
+            if fin:
+                node = ";".join([f"{node}[st]"] + mctf_graph(
+                    Path(td), w=ww, h=wh, out_w=w, out_h=h, n_frames=n_out,
+                    norm_ts=f"settb=expr={fps_q.denominator}/{fps_q.numerator},setpts=N",
+                    world_mats=_world_matrices(world_kfs, pts, f_start, f_end, shot.ease, shot.curve),
+                    curve=shot.curve, fin=fin, fps=float(fps_q)))
+                # the last stage hands its frames straight to the mapping / download below
+                assert node.endswith("[fin]")
+                node = node[: -len("[fin]")]
+            if chosen_enc in ("vaapi", "h264_vaapi"):
+                v_chain = f"{node},hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=16[o]"
+            else:
+                v_chain = f"{node},hwdownload,format=nv12{tail}[o]"
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-init_hw_device", f"vaapi=va:{VAAPI_DEV}",
+                "-init_hw_device", "opencl=ocl@va",
+                "-filter_hw_device", "ocl",
+            ] + in_opts
+            if seek_t > 0.0:
+                cmd += ["-ss", f"{seek_t:.6f}"]
+            cmd += ["-i", str(insv)]
+            maps = ["-map", "[o]", "-frames:v", str(n_out)]
+            if audio and info.audio:
+                frame_dur = 1.0 / (info.fps or 30.0)
+                # Separate audio-only input guarantees 0.000s A/V sync independent of video keyframe seek
+                cmd += ["-vn", "-i", str(insv)]
+                v_chain += (f";[1:a:0]atrim=start={pts[f_start]:.6f}:end={pts[f_end - 1] + frame_dur:.6f},"
+                            f"asetpts=PTS-STARTPTS[ao]")
+                maps += ["-map", "[ao]", "-c:a", "aac", "-b:a", "192k"]
+            else:
+                maps += ["-an"]
+            return cmd + ["-filter_complex", v_chain] + maps + codec + [
+                "-color_range", "tv", "-movflags", "+faststart", str(out)]
+
+        stage = (f"stitching + stabilizing + cleaning 3D GPU ({ww}x{wh} -> {w}x{h})" if fin and fin.denoise
+                 else f"stitching + stabilizing 3D GPU ({w}x{h})")
+        run_gpu_ffmpeg(build, stage=stage, n_frames=n_out, fps=info.fps or 30.0, show=show_progress)
+    return out
 
 
 def _reframe_flowstate_opencl(
@@ -494,6 +713,7 @@ def _reframe_flowstate_opencl(
     chosen_enc: str,
     interp: str,
     audio: bool,
+    ease: str = "smoothstep",
     show_progress: bool = True,
 ) -> Path:
     """Zero-copy VAAPI -> OpenCL 3D SO(3) FlowState GPU shader -> VAAPI encode."""
@@ -502,19 +722,8 @@ def _reframe_flowstate_opencl(
     _, codec = encoder(chosen_enc, crf)
 
     # Bake per-frame 3x3 SO(3) rotation matrices + tan(hfov/2) directly into OpenCL constant table
-    mat_rows: list[str] = []
-    for f in range(f_start, f_end):
-        wy, wp, fov = _eval_keyframes(world_kfs, pts[f])
-        fi = max(0, min(len(rotations) - 1, f))
-        m = matmul(rotations[fi], v360_matrix(wy, wp, 0.0))
-        tx = math.tan(math.radians(fov) / 2.0)
-        vals = (
-            m[0][0], m[0][1], m[0][2],
-            m[1][0], m[1][1], m[1][2],
-            m[2][0], m[2][1], m[2][2],
-            tx,
-        )
-        mat_rows.append("  " + ", ".join(f"{v:.8f}f" for v in vals))
+    mat_rows = ["  " + ", ".join(f"{v:.8f}f" for v in vals)
+                for vals in _view_matrices(world_kfs, pts, rotations, f_start, f_end, ease)]
 
     kernel = "eq2flat_linear" if interp == "line" else "eq2flat_cubic"
     with tempfile.TemporaryDirectory() as td:
@@ -608,7 +817,7 @@ def _reframe_flowstate(
         return _reframe_flowstate_opencl(
             info, world_kfs, pts, kf_pts, rotations, f_start, f_end, out,
             w=w, h=h, crf=crf, chosen_enc=chosen_enc, interp=interp,
-            audio=audio, show_progress=show_progress,
+            audio=audio, ease=shot.ease, show_progress=show_progress,
         )
 
     seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f_start)
@@ -623,6 +832,7 @@ def _reframe_flowstate(
         cmds_path, (y0, p0, r0) = _sendcmd_flowstate(
             world_kfs, pts, rotations, f_start, f_end,
             cmd_dir / f"cmds_{safe_name(out.stem)}.txt",
+            ease=shot.ease,
         )
         v_chain = (
             f"[0:v]trim=start_frame={skip}:end_frame={skip + n_out},"
@@ -926,6 +1136,39 @@ def verify_stability(path: Path, *, show_progress: bool = True) -> dict[str, flo
     }
 
 
+def plan_dive_spec(plan: dict) -> DiveSpec | None:
+    """Dive-case refraction settings declared in an edit plan, or ``None`` for bare-lens footage."""
+    water = [(parse_time(a), parse_time(b)) for a, b in (plan.get("water") or [])]
+    for sh in plan.get("shots", []):
+        if str(sh.get("medium", "")).lower() == "water" or sh.get("underwater") is True:
+            water.append((parse_time(sh["start"]), parse_time(sh["end"])))
+    if not _dive_case_on(plan.get("dive_case", "on" if water else "off")):
+        return None
+    return DiveSpec(
+        water_segments=tuple(water),
+        air_fov=float(plan.get("air_fov", DEFAULT_DIVE_AIR_FOV)),
+        water_fov=float(plan.get("water_fov", DEFAULT_DIVE_WATER_FOV)),
+        water_cubic=float(plan.get("water_cubic", DEFAULT_DIVE_WATER_CUBIC)),
+    )
+
+
+def plan_direct_insv(plan: dict) -> Path | None:
+    """The ``.insv`` a plan can be rendered from directly (lenses -> flat view in one GPU pass, no
+    equirect master), or ``None`` when the plan needs the master / proxy route.
+
+    A dive-case plan always goes direct; a bare-lens plan does when its master has not been
+    stitched (so an existing master keeps being used as before)."""
+    insv = plan.get("insv")
+    if not insv:
+        return None
+    if plan_dive_spec(plan) is None and plan.get("master") and Path(plan["master"]).exists():
+        return None
+    insv_p = Path(insv)
+    if not insv_p.is_file() or parse_insv_calibration(insv_p) is None or not has_opencl():
+        return None
+    return insv_p
+
+
 def ensure_plan_master(
     plan: dict,
     *,
@@ -943,43 +1186,96 @@ def ensure_plan_master(
     insv_p = find_insv(master_p, explicit=insv)
     if insv_p is None:
         return None
-    water = [(parse_time(a), parse_time(b)) for a, b in (plan.get("water") or [])]
-    for sh in plan.get("shots", []):
-        if str(sh.get("medium", "")).lower() == "water" or sh.get("underwater") is True:
-            water.append((parse_time(sh["start"]), parse_time(sh["end"])))
-    dive_case = plan.get("dive_case", "on" if water else "off")
-    air_fov = float(plan.get("air_fov", DEFAULT_DIVE_AIR_FOV))
-    water_fov = float(plan.get("water_fov", plan.get("lens_fov", DEFAULT_DIVE_WATER_FOV)))
+    dive = plan_dive_spec(plan)
     return stitch_one(
         insv_p, master_p, quality="master",
-        fov=water_fov,
-        dive_case=dive_case, water_segments=water,
-        air_fov=air_fov, water_fov=water_fov,
+        fov=float(plan.get("lens_fov", 190.0)),
+        dive_case="on" if dive else "off",
+        water_segments=list(dive.water_segments) if dive else [],
+        air_fov=dive.air_fov if dive else DEFAULT_DIVE_AIR_FOV,
+        water_fov=dive.water_fov if dive else DEFAULT_DIVE_WATER_FOV,
+        water_cubic=dive.water_cubic if dive else DEFAULT_DIVE_WATER_CUBIC,
         force=force, quiet=not show_progress,
     )
 
 
-def render_plan(info: MediaInfo, plan: dict, out_dir: Path, *, out_w: int | None = None,
+def reframe_direct(insv: Path, shot: Shot, out: Path, dive: DiveSpec | None = None, *, out_w: int = 3840,
+                 out_h: int = 2160, crf: int = 18, enc: str = "auto", audio: bool = True,
+                 stabilize: bool | None = None, temporal_fill: bool = False,
+                 finish: Finish | None = None,
+                 show_progress: bool = True) -> Path:
+    """Render one flat clip straight from the ``.insv`` lenses (see :func:`_reframe_direct`);
+    ``dive`` carries the dive-case refraction settings, ``None`` means bare lenses; ``finish``
+    the clean-up and look (:class:`look360.mctf.Finish`)."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    chosen_enc = ("h264_vaapi" if has_vaapi() else "x264") if enc == "auto" else enc
+    do_stab = shot.stabilize if stabilize is None else stabilize
+    rotations = None
+    if do_stab or shot.coord_frame == "world":
+        with stage_progress(f"solving 3D gyro ({insv.name})", show=show_progress):
+            rotations = build_flowstate_rotations(insv, horizon_lock=shot.horizon_lock)
+        if rotations is None:
+            raise LookError(f"{insv.name}: no IMU track for 3D stabilization (render with --no-stabilize)")
+    else:
+        # camera-locked view: yaw / pitch are plain camera-sphere angles on every frame
+        ident: Mat3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        rotations = (ident,) * len(video_frame_index(insv)[0])
+    return _reframe_direct(insv, shot, out, rotations, dive, w=even(out_w), h=even(out_h),
+                                crf=crf, chosen_enc=chosen_enc, audio=audio,
+                                temporal_fill=temporal_fill, finish=finish,
+                                show_progress=show_progress)
+
+
+def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int | None = None,
                 out_h: int | None = None, aspect: str | None = None,
                 crf: int = 18, preset: str = "medium",
                 interp: str = "cube", audio: bool = True,
                 stabilize: bool | None = None,
                 insv: Path | str | None = None,
+                direct: bool = False,
+                temporal_fill: bool = False,
+                denoise: int | None = None,
+                defog: float | None = None,
                 show_progress: bool = True) -> list[tuple[Path, Shot]]:
-    """Render every shot in a plan (defaults to 4K UHD); returns [(path, shot)]."""
+    """Render every shot in a plan (defaults to 4K UHD); returns [(path, shot)].
+
+    ``direct`` renders straight from the plan's ``.insv`` (see :func:`plan_direct_insv`);
+    otherwise ``info`` is the stitched equirect master / proxy the shots are reframed from.
+    A direct render honours the plan's (and each shot's) ``"denoise"``, ``"grade"`` and ``"fade"``
+    (see :class:`look360.mctf.Finish`); ``denoise`` overrides the plan's setting.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     shots = plan_shots(plan)
     insv_src = insv or plan.get("insv")
     plan_aspect = aspect or plan.get("aspect")
     w, h = resolve_aspect_size(plan_aspect, out_w, out_h)
+    dive = plan_dive_spec(plan) if direct else None
+    if direct and not insv_src:
+        raise LookError("direct render needs a plan with an 'insv' source")
+    if not direct and info is None:
+        raise LookError("render needs a stitched master / proxy (or a plan with 'insv')")
     results = []
     for i, sh in enumerate(shots, 1):
         if show_progress:
             print(f"[{i}/{len(shots)}] {sh.label()}  ({w}x{h})")
         out = out_dir / f"{i:02d}_{sh.safe_name}.mp4"
-        reframe(info, sh, out, out_w=w, out_h=h, crf=crf,
-                preset=preset, interp=interp, audio=audio,
-                stabilize=stabilize, insv=insv_src,
-                show_progress=show_progress)
+        if direct:
+            raw = plan.get("shots", [])
+            fin = Finish.from_plan(plan, raw[i - 1] if i - 1 < len(raw) and isinstance(raw[i - 1], dict) else None)
+            if denoise is not None:
+                fin = dataclasses.replace(fin, denoise=max(0, int(denoise)))
+            if defog is not None:
+                fin = dataclasses.replace(fin, defog=max(0.0, float(defog)))
+            reframe_direct(Path(insv_src), sh, out, dive, out_w=w, out_h=h, crf=crf,
+                         audio=audio, stabilize=stabilize, temporal_fill=temporal_fill,
+                         finish=fin, show_progress=show_progress)
+        else:
+            if sh.curve > 0.0:
+                raise LookError(f"shot '{sh.name}': \"curve\" needs a direct render (a plan with 'insv', "
+                                "without --from-master)")
+            reframe(info, sh, out, out_w=w, out_h=h, crf=crf,
+                    preset=preset, interp=interp, audio=audio,
+                    stabilize=stabilize, insv=insv_src,
+                    show_progress=show_progress)
         results.append((out, sh))
     return results

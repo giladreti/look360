@@ -28,7 +28,7 @@ import math
 import re
 import struct
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .gyro import INSV_MAGIC, Mat3, matmul, matvec
@@ -40,11 +40,40 @@ from .util import hwaccel_input_args
 # (calibrated to sub-pixel horizon alignment: r(90°) ≈ 1347 px on 2880×2880).
 DEFAULT_CROP_RATIO = 6260.0 / 6000.0
 
-# Adaptive Insta360 X4 Invisible Dive Case refraction defaults:
-# In seawater (n=1.333), the outer acrylic dome index-matches water (190°);
-# in air (n=1.0), dome refraction compresses the hemisphere inward (209°).
+# Nominal bare-lens X4 FOV corresponding to rad_scale = 1.0 (r(90°) ≈ 1352 px).
+FACTORY_REF_FOV = 190.0
+
+# Insta360 X4 Invisible Dive Case refraction (calibrated on real dive-case footage from underwater
+# sunbeam vanishing-point geometry: every crepuscular beam must be a great circle through the
+# antisolar point, whose direction is known independently from the in-air sun position + gyro +
+# Snell's law).
+#
+# In air (n=1.0) the dome magnifies only slightly: the true mapping is lens angle = 1.03 x true
+# angle (fitted by requiring the sun to keep one gyro-stabilised world direction across ~160
+# frames at image radii 500..1235 px).  But in air each lens also sees the dive case's own
+# hardware from ~84 deg outwards, so a geometrically true air stitch shows a dark blob on the seam
+# or needs a ~13 deg temporal fill that looks worse than it helps on fast-moving surface water.
+# ``DEFAULT_DIVE_AIR_FOV = 209`` is therefore a deliberate *seam-closing* scale (lens angle =
+# 0.909 x true angle, rim capped at ``DIVE_AIR_RIM``): it hides the hardware wedge by joining the
+# two lenses at their ~82-deg circles, at the cost of ~9% angular compression in air.
+#
+# Underwater (n=1.34) the dome magnifies: a ray at true angle ``theta`` from the lens axis lands
+# at the lens angle ``alpha`` solving ``theta = alpha / S + C * alpha**3`` with
+# ``S = 190 / DEFAULT_DIVE_WATER_FOV`` and ``C = DEFAULT_DIVE_WATER_CUBIC``.  The usable image
+# circle (r <= ~1446 px; further out the dome-aperture penumbra turns violet) then ends at only
+# ~82 deg from each lens axis (~81 deg at the four cardinal square-sensor edges): the two lenses
+# DO NOT overlap underwater and leave a 16-19 deg blind band around the 90-deg seam that no blend
+# can recover.  The stitcher bridges its tone from the current frame's own lens edges and takes
+# the objects inside it from gyro-registered neighbouring frames (see ``stitch.dive_filter_graph``).
 DEFAULT_DIVE_AIR_FOV = 209.0
-DEFAULT_DIVE_WATER_FOV = 190.0
+DEFAULT_DIVE_WATER_FOV = 169.6
+DEFAULT_DIVE_WATER_CUBIC = -0.0152
+DIVE_WATER_INDEX = 1.34
+DIVE_LUT_N = 361               # lens-angle LUT samples over true angle [0, 180] deg (0.5 deg step)
+DIVE_AIR_RIM = 1290.0          # px (2880 grid): beyond this the case hardware shows in air
+DIVE_WATER_RIM = 1446.0        # px: beyond this the underwater dome-aperture penumbra turns violet
+DIVE_ALPHA_CAP = 1.95          # rad; lens angles beyond this are far outside any image circle
+N_COL_BINS = 36  # 10-deg azimuth bins for smooth 1D Poisson YUV seam boundary equalization
 
 _CALIB_132096_RE = re.compile(rb"2_[0-9._-]+_132096")
 
@@ -212,13 +241,62 @@ class SeamFlowSolution:
     shifts_rad: list[float]
     # Flat row-major [n_keys * n_bins]: optimal seam offset delta from 90 deg in radians
     seam_delta_rad: list[float]
-    # Flat row-major [n_keys * 3]: per-keyframe (gain_y, du_norm, dv_norm) in OpenCL [0..1] units
+    # Flat row-major [n_keys * n_col_bins * 3]: azimuth-local Poisson (dy_norm, du_norm, dv_norm) in [0..1] units
     color_gains: list[float]
-    # Per-keyframe dive-case refraction scale (1.0 for bare lens or underwater; ~0.909 in air dome)
+    n_col_bins: int = N_COL_BINS
+    # Per-keyframe dive-case refraction scale (1.0 for bare lens; ~1.056 underwater; ~0.909 air dome)
     rad_scales: list[float] = field(default_factory=list)
     water_probs: list[float] = field(default_factory=list)
     dive_case_active: bool = False
     submerged_frac: float = 0.0
+
+
+def steady_seam_flow(flow: SeamFlowSolution, fps: float, seconds: float) -> SeamFlowSolution:
+    """The seam solution with its geometry (parallax shift, seam position) held steady over time.
+
+    The solver follows the scene key by key (sigma 0.15 s), which is what a subject walking through
+    the seam needs -- but next to something close that stays on the seam (the body of whoever carries
+    the camera) it keeps flipping between matching that and matching the background: shifts of
+    0.5-2 deg that come and go within a second, and at 4K every degree is 25-35 px of scenery being
+    squeezed and released beside the seam.  ``seconds`` is the time constant the geometry may
+    follow (running median over +-``seconds``, then a Gaussian of sigma ``seconds`` / 2);
+    ``math.inf`` freezes it at each azimuth bin's median over the whole solution: a seam that does
+    not move at all, exact for everything far away.
+    """
+    n_keys, n_bins = flow.n_keys, flow.n_bins
+    if n_keys < 3 or seconds <= 0.0:
+        return flow
+    key_s = flow.key_step_frames / max(1.0, fps)
+
+    def steady(values: list[float]) -> list[float]:
+        out = [0.0] * (n_keys * n_bins)
+        if math.isinf(seconds):
+            for b in range(n_bins):
+                col = sorted(values[k * n_bins + b] for k in range(n_keys))
+                med = col[n_keys // 2]
+                for k in range(n_keys):
+                    out[k * n_bins + b] = med
+            return out
+        half = max(1, round(seconds / key_s))
+        sig = max(0.5, 0.5 * seconds / key_s)
+        rad = int(math.ceil(3.0 * sig))
+        wts = [math.exp(-0.5 * (d / sig) ** 2) for d in range(rad + 1)]
+        for b in range(n_bins):
+            col = [values[k * n_bins + b] for k in range(n_keys)]
+            med = []
+            for k in range(n_keys):
+                win = sorted(col[max(0, k - half): k + half + 1])
+                med.append(win[len(win) // 2])
+            for k in range(n_keys):
+                num = den = 0.0
+                for d in range(-rad, rad + 1):
+                    if 0 <= k + d < n_keys:
+                        num += wts[abs(d)] * med[k + d]
+                        den += wts[abs(d)]
+                out[k * n_bins + b] = num / den
+        return out
+
+    return replace(flow, shifts_rad=steady(flow.shifts_rad), seam_delta_rad=steady(flow.seam_delta_rad))
 
 
 def _dive_case_on(dive_case: str | bool | None) -> bool:
@@ -230,6 +308,146 @@ def _dive_case_on(dive_case: str | bool | None) -> bool:
     if s in ("off", "false", "no", "0", ""):
         return False
     raise ValueError(f"invalid dive_case {dive_case!r} (expected 'on' or 'off')")
+
+
+def dive_water_true_angle(alpha: float, water_fov: float = DEFAULT_DIVE_WATER_FOV,
+                          cubic: float = DEFAULT_DIVE_WATER_CUBIC) -> float:
+    """True underwater ray angle (rad) seen at factory lens angle ``alpha`` (rad) through the dome."""
+    scale = FACTORY_REF_FOV / max(120.0, float(water_fov))
+    return alpha / scale + cubic * alpha ** 3
+
+
+def dive_water_lens_lut(water_fov: float = DEFAULT_DIVE_WATER_FOV,
+                        cubic: float = DEFAULT_DIVE_WATER_CUBIC,
+                        n: int = DIVE_LUT_N) -> list[float]:
+    """Lens angle ``alpha`` (rad) for ``n`` true underwater angles evenly spaced over ``[0, pi]``.
+
+    Inverts :func:`dive_water_true_angle` by bisection.  True angles beyond the monotonic range
+    of the model continue linearly past ``DIVE_ALPHA_CAP`` so they always project outside the
+    image circle (and are therefore classified as not covered by that lens).
+    """
+    # Restrict to the monotonic part of theta(alpha)
+    cap = DIVE_ALPHA_CAP
+    scale = FACTORY_REF_FOV / max(120.0, float(water_fov))
+    if cubic < 0.0:
+        cap = min(cap, 0.98 * math.sqrt(1.0 / (3.0 * scale * -cubic)))
+    th_cap = dive_water_true_angle(cap, water_fov, cubic)
+    out: list[float] = []
+    for i in range(n):
+        th = math.pi * i / (n - 1)
+        if th >= th_cap:
+            out.append(cap + (th - th_cap))
+            continue
+        lo, hi = 0.0, cap
+        for _ in range(48):
+            mid = 0.5 * (lo + hi)
+            if dive_water_true_angle(mid, water_fov, cubic) < th:
+                lo = mid
+            else:
+                hi = mid
+        out.append(0.5 * (lo + hi))
+    return out
+
+
+DIVE_RIM_BINS = 72             # 5-deg image-azimuth bins of the per-lens usable-rim tables
+
+
+def measure_dive_rims(
+    frames: bytes,
+    width: int,
+    height: int,
+    frame_times: list[float],
+    calib: DualCalib,
+    *,
+    swap: bool = False,
+    water_segments: list[tuple[float, float]] | None = None,
+    default_rim: float = DIVE_WATER_RIM,
+    default_rim_air: float = DIVE_AIR_RIM,
+) -> dict[str, tuple[list[float], list[float]]]:
+    """Per-medium, per-lens usable image radius (2880-grid px) for every 5-deg image azimuth.
+
+    ``frames`` are gray ``[rear | front]`` side-by-side frames sampled through the clip.  In air,
+    a pixel that stays dark (90th percentile over all in-air frames below 90% of the same
+    azimuth's interior level) is not scene but a part of the dive case / grip intruding into the
+    view: each azimuth's limit is the first persistently dark radius minus a safety margin, capped
+    at ``default_rim_air``.  Azimuths that are dark everywhere are uninformative and keep the cap.
+    """
+    n_frames = len(frames) // (width * height)
+    w2 = width // 2
+    probs = water_weights(frame_times[:n_frames], water_segments)
+    groups = {
+        "air": [i for i in range(n_frames) if probs[i] <= 0.02],
+        # Underwater the rim is left at its default: persistently dark directions there are scene
+        # (the deep-water antisolar shadow, a hull), not hardware.
+        "water": [],
+    }
+    front_cal = calib.rear if swap else calib.front
+    rear_cal = calib.front if swap else calib.rear
+    radii = [1150.0 + 6.0 * k for k in range(60)]
+    scale = w2 / 2880.0
+    out: dict[str, tuple[list[float], list[float]]] = {}
+    for medium, idxs in groups.items():
+        tables: list[list[float]] = []
+        cap = default_rim_air if medium == "air" else default_rim
+        for lens, x_off in ((front_cal, w2), (rear_cal, 0)):
+            limits = [cap] * DIVE_RIM_BINS
+            if len(idxs) >= 10:
+                crop_h = lens.ref_h * calib.crop_ratio
+                cx = (0.5 + lens.cx_off / crop_h) * 2880.0
+                cy = (0.5 + lens.cy_off / crop_h) * 2880.0
+                for j in range(DIVE_RIM_BINS):
+                    az = (j + 0.5) * (2.0 * math.pi / DIVE_RIM_BINS)
+                    ca, sa = math.cos(az), math.sin(az)
+                    p90: list[float | None] = []
+                    for r in radii:
+                        x = int((cx + r * ca) * scale)
+                        y = int((cy + r * sa) * scale)
+                        if not (1 <= x < w2 - 1 and 1 <= y < height - 1):
+                            p90.append(None)
+                            continue
+                        pos = y * width + x_off + x
+                        vals = sorted(frames[i * width * height + pos] for i in idxs)
+                        p90.append(float(vals[(len(vals) * 9) // 10]))
+                    inner = sorted(v for r, v in zip(radii, p90) if r <= 1240.0 and v is not None)
+                    if not inner or inner[len(inner) // 2] < 30.0:
+                        continue
+                    thr = 0.9 * inner[len(inner) // 2]
+                    for k, r in enumerate(radii):
+                        if r <= 1240.0 or p90[k] is None:
+                            continue
+                        nxt = p90[k + 1] if k + 1 < len(radii) else None
+                        if p90[k] < thr and (nxt is None or nxt < thr):
+                            limits[j] = max(1150.0, min(cap, r - 36.0))
+                            break
+            # an occluder edge is never sharper than a bin: take the tighter of each neighbourhood
+            tables.append([
+                min(limits[(j + d) % DIVE_RIM_BINS] for d in (-2, -1, 0, 1, 2))
+                for j in range(DIVE_RIM_BINS)
+            ])
+        out[medium] = (tables[0], tables[1])
+    return out
+
+
+
+def dive_case_solution(
+    info: MediaInfo,
+    *,
+    water_segments: list[tuple[float, float]] | None = None,
+    sample_fps: float = 6.0,
+) -> SeamFlowSolution:
+    """Per-keyframe underwater weights for a dive-case clip (no seam flow: the lenses barely overlap)."""
+    fps_video = info.fps or 30.0
+    eff_fps = min(sample_fps, fps_video)
+    key_step = fps_video / max(0.1, eff_fps)
+    n_keys = max(2, int(math.ceil(max(0.0, info.duration) * eff_fps)) + 2)
+    key_times = [k * key_step / fps_video for k in range(n_keys)]
+    probs = water_weights(key_times, water_segments)
+    return SeamFlowSolution(
+        n_keys=n_keys, n_bins=1, key_step_frames=key_step,
+        shifts_rad=[0.0] * n_keys, seam_delta_rad=[0.0] * n_keys, color_gains=[],
+        rad_scales=[1.0] * n_keys, water_probs=probs, dive_case_active=True,
+        submerged_frac=sum(1 for wp in probs if wp >= 0.5) / n_keys,
+    )
 
 
 def water_weights(
@@ -268,8 +486,12 @@ def solve_clip_seam_flow(
     water_segments: list[tuple[float, float]] | None = None,
     air_fov: float = DEFAULT_DIVE_AIR_FOV,
     water_fov: float = DEFAULT_DIVE_WATER_FOV,
+    window: tuple[float, float] | None = None,
 ) -> SeamFlowSolution:
     """Solve bilateral 1D epipolar parallax, circular Viterbi optimal seam, YUV matching & dive-case refraction.
+
+    ``window = (start_s, duration_s)`` solves only that stretch of the clip (keyframe 0 is then the
+    first frame at or after ``start_s``), so a short shot out of a long clip costs seconds.
 
     Decodes the paired ``.lrv`` proxy (when available) or downscaled ``.insv`` at
     ``sample_fps`` into raw YUV420p and evaluates precomputed coordinate LUTs
@@ -278,7 +500,7 @@ def solve_clip_seam_flow(
     With ``dive_case="on"`` the clip is treated as shot inside an Invisible Dive
     Case: every keyframe uses the in-air dome refraction (``air_fov``, default
     209 deg) except inside the explicit ``water_segments`` ``[(start, end), ...]``
-    (seconds), which use ``water_fov`` (default 190 deg). Boundaries cross-fade
+    (seconds), which use ``water_fov`` (default 181.5 deg). Boundaries cross-fade
     over 0.4 s. There is no automatic water detection.
     """
     src_info = info
@@ -311,8 +533,9 @@ def solve_clip_seam_flow(
               f"[b]{rl},scale={S}:{S}:flags=fast_bilinear,format=yuv420p[f1];"
               f"[f0][f1]vstack=inputs=2[o]")
 
+    seek = ["-ss", f"{max(0.0, window[0]):.6f}", "-t", f"{max(0.05, window[1]):.6f}"] if window else []
     raw = subprocess.check_output(
-        ["ffmpeg", "-v", "error"] + hwaccel_input_args()
+        ["ffmpeg", "-v", "error"] + hwaccel_input_args() + seek
         + ["-i", str(src_info.path), "-filter_complex", fc,
            "-map", "[o]", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]
     )
@@ -337,8 +560,8 @@ def solve_clip_seam_flow(
         key_times = [k * key_step / fps_video for k in range(n_keys)]
         water_probs = water_weights(key_times, water_segments)
         submerged_frac = sum(1 for wp in water_probs if wp >= 0.5) / max(1, n_keys)
-        water_scale = DEFAULT_DIVE_WATER_FOV / max(180.5, float(water_fov))
-        air_scale = DEFAULT_DIVE_WATER_FOV / max(180.5, float(air_fov))
+        water_scale = FACTORY_REF_FOV / max(176.0, float(water_fov))
+        air_scale = FACTORY_REF_FOV / max(176.0, float(air_fov))
         for k in range(n_keys):
             rad_scales[k] = air_scale + (water_scale - air_scale) * water_probs[k]
 
@@ -355,20 +578,36 @@ def solve_clip_seam_flow(
     n_dp_s = len(dp_s_deg)
     win_pts = [(0.0, 0.0), (-0.75, 0.0), (0.75, 0.0), (0.0, -1.0), (0.0, 1.0)]
 
-    def _build_luts(rad_scale: float):
+    def _build_luts(rad_scale: float, *, is_water: bool = False):
         lut = []
         color_lut = []
         dp_lut = []
-        r_valid_ncc = 1422.0 * rad_scale
-        r_valid_col = 1380.0 * rad_scale
-        r_rim_dp = 1398.0 * rad_scale
-        r_nadir_dp = 1352.0 * rad_scale
+        # Measure actual 90-deg radius at this rad_scale to bound Viterbi seam carving
+        # strictly within the real overlap (prevents carving into underwater subjects when
+        # underwater FOV is ~181-182 deg and overlap margin is narrow).
+        _, _, r90 = project_lens_norm(
+            front_cal, 1.0, 0.0, 0.0, crop_ratio=calib.crop_ratio, rad_scale=rad_scale,
+        )
+        r_rim_cap = 1436.0 if is_water else min(1400.0, 1398.0 * rad_scale)
+        r_valid_ncc = min(1434.0, 1422.0 * rad_scale)
+        r_valid_col = 1432.0 if is_water else min(1395.0, 1395.0 * rad_scale)
+        r_rim_dp = r_rim_cap
+        r_nadir_dp = min(1410.0, 1352.0 * rad_scale)
+        max_dd = 4.0 if r90 <= 1370.0 else max(0.0, min(4.0, (r_rim_cap - r90) / 16.0))
+        valid_m = [m for m, dd in enumerate(deltas_deg) if abs(dd) <= max_dd + 1e-6] or [M // 2]
+
+        # Radial band just inside 90 deg on each lens for robust 1D Poisson YUV boundary matching
+        col_thetas = (
+            [math.radians(a) for a in (85.0, 86.2, 87.3, 88.2, 89.0)]
+            if is_water
+            else [math.radians(a) for a in (86.5, 87.5, 88.5, 89.2)]
+        )
 
         for bi in range(n_bins):
             az = (bi + 0.5) * (2.0 * math.pi / n_bins)
             is_nadir = (math.sin(az) < -0.82)
             bin_entries = []
-            bin_col: dict[int, tuple[int, int, int, int]] = {}
+            bin_col: list[tuple[int, int, int, int]] = []
             if math.sin(az) >= -0.91:
                 for ci, (s_deg, s_rad) in enumerate(zip(cands_deg, cands_rad)):
                     idx0 = []
@@ -401,23 +640,29 @@ def solve_clip_seam_flow(
                     if valid:
                         bin_entries.append((s_rad, 0.005 * abs(s_deg), tuple(idx0), tuple(idx1)))
 
+                if not is_nadir:
                     ca, sa = math.cos(az), math.sin(az)
-                    u0, v0, r0 = project_lens_norm(
-                        front_cal, ca, -sa, 0.0,
-                        crop_ratio=calib.crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
-                    )
-                    u1, v1, r1 = project_lens_norm(
-                        rear_cal, -ca, -sa, 0.0,
-                        crop_ratio=calib.crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
-                    )
-                    if r0 <= r_valid_col and r1 <= r_valid_col:
-                        y0_i = int(v0 * S) * S + int(u0 * S)
-                        y1_i = (S + int(v1 * S)) * S + int(u1 * S)
-                        uv0_i = int(v0 * S2) * S2 + int(u0 * S2)
-                        uv1_i = (S2 + int(v1 * S2)) * S2 + int(u1 * S2)
-                        bin_col[ci] = (y0_i, y1_i, uv0_i, uv1_i)
+                    for th_c in col_thetas:
+                        st_c, ct_c = math.sin(th_c), math.cos(th_c)
+                        u0, v0, r0 = project_lens_norm(
+                            front_cal, st_c * ca, -st_c * sa, ct_c,
+                            crop_ratio=calib.crop_ratio, rad_scale=rad_scale,
+                        )
+                        u1, v1, r1 = project_lens_norm(
+                            rear_cal, -st_c * ca, -st_c * sa, ct_c,
+                            crop_ratio=calib.crop_ratio, rad_scale=rad_scale,
+                        )
+                        if r0 <= r_valid_col and r1 <= r_valid_col and (
+                            0.008 < u0 < 0.992 and 0.008 < v0 < 0.992
+                            and 0.008 < u1 < 0.992 and 0.008 < v1 < 0.992
+                        ):
+                            y0_i = int(v0 * S) * S + int(u0 * S)
+                            y1_i = (S + int(v1 * S)) * S + int(u1 * S)
+                            uv0_i = int(v0 * S2) * S2 + int(u0 * S2)
+                            uv1_i = (S2 + int(v1 * S2)) * S2 + int(u1 * S2)
+                            bin_col.append((y0_i, y1_i, uv0_i, uv1_i))
             lut.append(bin_entries)
-            color_lut.append(bin_col)
+            color_lut.append(tuple(bin_col))
 
             # Viterbi DP cost LUT for this bin
             bi_m_list = []
@@ -453,18 +698,20 @@ def solve_clip_seam_flow(
                     m_s_list.append((static_pen, tuple(pts_idx)))
                 bi_m_list.append(m_s_list)
             dp_lut.append(bi_m_list)
-        return lut, color_lut, dp_lut
+        return lut, color_lut, dp_lut, valid_m
 
     if dive_case_active:
-        lut_water, col_water, dp_water = _build_luts(water_scale)
-        lut_air, col_air, dp_air = _build_luts(air_scale)
+        lut_water, col_water, dp_water, vm_water = _build_luts(water_scale, is_water=True)
+        lut_air, col_air, dp_air, vm_air = _build_luts(air_scale, is_water=False)
     else:
-        lut_water, col_water, dp_water = _build_luts(1.0)
-        lut_air, col_air, dp_air = lut_water, col_water, dp_water
+        lut_water, col_water, dp_water, vm_water = _build_luts(1.0, is_water=False)
+        lut_air, col_air, dp_air, vm_air = lut_water, col_water, dp_water, vm_water
 
     sp_w = [math.exp(-0.5 * (d / 1.6) ** 2) for d in range(9)]
     seam_sp_w = [math.exp(-0.5 * (d / 1.1) ** 2) for d in range(4)]
     seam_sp_den = sum(seam_sp_w[abs(d)] for d in range(-3, 4))
+    n_col_bins = N_COL_BINS
+    pois_az_w = [math.exp(-0.5 * (d / 1.8) ** 2) for d in range(8)]  # sigma = 9 deg on 72-bin ring
     start_b = n_bins // 4  # zenith sky (az = 90 deg) for clean circular wrap
     order = [(start_b + idx) % n_bins for idx in range(n_bins)]
 
@@ -474,7 +721,8 @@ def solve_clip_seam_flow(
 
     frame_s = [[0.0] * n_bins for _ in range(n_keys)]
     frame_seam = [[0.0] * n_bins for _ in range(n_keys)]
-    raw_gains = [[1.0, 0.0, 0.0] for _ in range(n_keys)]
+    # Per-keyframe, per-azimuth-bin [n_keys][n_col_bins] -> Poisson (dy_norm, du_norm, dv_norm)
+    frame_gains = [[(0.0, 0.0, 0.0)] * n_col_bins for _ in range(n_keys)]
 
     for k in range(n_keys):
         base = k * frame_bytes
@@ -486,11 +734,12 @@ def solve_clip_seam_flow(
         lut = lut_water if use_water else lut_air
         color_lut = col_water if use_water else col_air
         dp_lut = dp_water if use_water else dp_air
+        valid_m = vm_water if use_water else vm_air
+        valid_m_set = set(valid_m)
 
         # 1. Per-bin raw parallax NCC match
         raw_s = [0.0] * n_bins
         conf = [0.0] * n_bins
-        chosen_ci = [2] * n_bins
         for bi in range(n_bins):
             entries = lut[bi]
             if not entries:
@@ -498,8 +747,7 @@ def solve_clip_seam_flow(
             best_score = -1.0
             best_s = 0.0
             best_ncc = 0.0
-            best_ci = 2
-            for ci_local, (s_rad, pen, idx0, idx1) in enumerate(entries):
+            for _ci_local, (s_rad, pen, idx0, idx1) in enumerate(entries):
                 a0 = [yb[i] for i in idx0]
                 a1 = [yb[i] for i in idx1]
                 m0 = sum(a0) * inv_n
@@ -521,11 +769,9 @@ def solve_clip_seam_flow(
                     best_score = score
                     best_s = s_rad
                     best_ncc = ncc
-                    best_ci = ci_local
             if best_ncc > 0.60:
                 raw_s[bi] = best_s
                 conf[bi] = min(1.0, (best_ncc - 0.5) * 2.0)
-                chosen_ci[bi] = best_ci
 
         # 2. Bilateral (edge-preserving!) circular smoothing of raw_s
         bilat_s = [0.0] * n_bins
@@ -547,18 +793,18 @@ def solve_clip_seam_flow(
                 den += w
             bilat_s[i] = num / den if den > 1e-6 else 0.0
 
-        # 3. Circular Viterbi DP optimal seam contour theta_seam(bi) in [-4.0..+4.0] deg
-        dp_prev = [0.0] * M
-        backptr = [[0] * M for _ in range(n_bins)]
+        # 3. Overlap-bounded circular Viterbi DP optimal seam contour theta_seam(bi)
+        dp_prev = [1e12] * M
+        backptr = [[M // 2] * M for _ in range(n_bins)]
         chosen_s_state = [[0.0] * M for _ in range(n_bins)]
 
         for step, bi in enumerate(order):
             bs_deg = bilat_s[bi] * 57.2957795
             bi_lut = dp_lut[bi]
-            dp_cur = [0.0] * M
+            dp_cur = [1e12] * M
             bp_row = backptr[step]
             s_row = chosen_s_state[bi]
-            for m in range(M):
+            for m in valid_m:
                 dd = deltas_deg[m]
                 s_cap = max(0.0, 3.0 - abs(dd))
                 s_clamped_deg = max(-0.25, min(s_cap, bs_deg))
@@ -583,6 +829,8 @@ def solve_clip_seam_flow(
                     lo_m = 0 if m < 4 else m - 4
                     hi_m = M if m + 5 > M else m + 5
                     for pm in range(lo_m, hi_m):
+                        if pm not in valid_m_set:
+                            continue
                         v = dp_prev[pm] + 1.5 * abs(m - pm)
                         if v < bv:
                             bv = v
@@ -591,7 +839,7 @@ def solve_clip_seam_flow(
                     bp_row[m] = bpm
             dp_prev = dp_cur
 
-        cur_m = min(range(M), key=lambda m: dp_prev[m])
+        cur_m = min(valid_m, key=lambda m: dp_prev[m])
         raw_dd = [0.0] * n_bins
         raw_s_sel = [0.0] * n_bins
         for step in range(n_bins - 1, -1, -1):
@@ -613,33 +861,95 @@ def solve_clip_seam_flow(
             fd_k[i] = math.radians(acc_d / seam_sp_den)
             fs_k[i] = acc_s / seam_sp_den
 
-        # 4. Per-keyframe YUV seam color/exposure match
+        # 4. 1D Poisson YUV seam boundary equalization (72-bin radial median -> 3-bin
+        #    circular median outlier filter -> sigma=9 deg Gaussian -> 36x10 deg bins)
         if color_match:
-            y_ratios: list[float] = []
-            u_diffs: list[int] = []
-            v_diffs: list[int] = []
+            raw_dy: list[float | None] = [None] * n_bins
+            raw_du: list[float | None] = [None] * n_bins
+            raw_dv: list[float | None] = [None] * n_bins
             for bi in range(n_bins):
-                col_map = color_lut[bi]
-                if not col_map:
+                entries = color_lut[bi]
+                if not entries:
                     continue
-                ci = chosen_ci[bi] if chosen_ci[bi] in col_map else (2 if 2 in col_map else next(iter(col_map)))
-                y0_i, y1_i, uv0_i, uv1_i = col_map[ci]
-                yv0, yv1 = yb[y0_i], yb[y1_i]
-                if 25 < yv0 < 230 and 25 < yv1 < 230:
-                    y_ratios.append(yv1 / yv0)
-                    u_diffs.append(ub[uv1_i] - ub[uv0_i])
-                    v_diffs.append(vb[uv1_i] - vb[uv0_i])
-            if len(y_ratios) >= 12:
-                y_ratios.sort()
-                u_diffs.sort()
-                v_diffs.sort()
-                med_yr = y_ratios[len(y_ratios) // 2]
-                med_ud = u_diffs[len(u_diffs) // 2]
-                med_vd = v_diffs[len(v_diffs) // 2]
-                gy = max(0.85, min(1.18, math.sqrt(med_yr)))
-                du = max(-14.0, min(14.0, med_ud * 0.5)) / 255.0
-                dv = max(-14.0, min(14.0, med_vd * 0.5)) / 255.0
-                raw_gains[k] = [gy, du, dv]
+                dys: list[float] = []
+                dus: list[float] = []
+                dvs: list[float] = []
+                for y0_i, y1_i, uv0_i, uv1_i in entries:
+                    yv0, yv1 = yb[y0_i], yb[y1_i]
+                    if 18 < yv0 < 238 and 18 < yv1 < 238:
+                        dys.append((yv1 - yv0) * 0.5)
+                        dus.append((ub[uv1_i] - ub[uv0_i]) * 0.5)
+                        dvs.append((vb[uv1_i] - vb[uv0_i]) * 0.5)
+                if dys:
+                    dys.sort()
+                    dus.sort()
+                    dvs.sort()
+                    mid = len(dys) // 2
+                    raw_dy[bi] = max(-28.0, min(28.0, dys[mid])) / 255.0
+                    raw_du[bi] = max(-18.0, min(18.0, dus[mid])) / 255.0
+                    raw_dv[bi] = max(-18.0, min(18.0, dvs[mid])) / 255.0
+
+            # 3-bin (15 deg) circular median removes localized subjects touching the seam
+            med_dy: list[float | None] = [None] * n_bins
+            med_du: list[float | None] = [None] * n_bins
+            med_dv: list[float | None] = [None] * n_bins
+            vy: list[float] = []
+            vu: list[float] = []
+            vv: list[float] = []
+            for bi in range(n_bins):
+                wy = [raw_dy[(bi + d) % n_bins] for d in (-1, 0, 1) if raw_dy[(bi + d) % n_bins] is not None]
+                wu = [raw_du[(bi + d) % n_bins] for d in (-1, 0, 1) if raw_du[(bi + d) % n_bins] is not None]
+                wv = [raw_dv[(bi + d) % n_bins] for d in (-1, 0, 1) if raw_dv[(bi + d) % n_bins] is not None]
+                if wy:
+                    wy.sort()
+                    wu.sort()
+                    wv.sort()
+                    m_i = len(wy) // 2
+                    med_dy[bi] = wy[m_i]
+                    med_du[bi] = wu[m_i]
+                    med_dv[bi] = wv[m_i]
+                    vy.append(wy[m_i])
+                    vu.append(wu[m_i])
+                    vv.append(wv[m_i])
+
+            if len(vy) >= 8:
+                vy.sort()
+                vu.sort()
+                vv.sort()
+                g_dy = vy[len(vy) // 2]
+                g_du = vu[len(vu) // 2]
+                g_dv = vv[len(vv) // 2]
+
+                # Smooth on the 72-bin ring (sigma = 1.8 bins = 9 deg) then downsample 2:1 -> 36 bins
+                sm72: list[tuple[float, float, float]] = []
+                for bi in range(n_bins):
+                    ay = au = av = den = 0.0
+                    for d in range(-7, 8):
+                        j = (bi + d) % n_bins
+                        mdy = med_dy[j]
+                        if mdy is not None:
+                            w = pois_az_w[abs(d)]
+                            ay += w * mdy
+                            au += w * med_du[j]  # type: ignore[operator]
+                            av += w * med_dv[j]  # type: ignore[operator]
+                            den += w
+                    if den > 1e-6:
+                        sm72.append((ay / den, au / den, av / den))
+                    else:
+                        sm72.append((g_dy, g_du, g_dv))
+
+                step_c = max(1, n_bins // n_col_bins)
+                sm_row: list[tuple[float, float, float]] = []
+                for cb in range(n_col_bins):
+                    b_start = (cb * n_bins) // n_col_bins
+                    b_end = max(b_start + 1, ((cb + 1) * n_bins) // n_col_bins)
+                    cnt = float(b_end - b_start)
+                    sm_row.append((
+                        sum(sm72[j][0] for j in range(b_start, b_end)) / cnt,
+                        sum(sm72[j][1] for j in range(b_start, b_end)) / cnt,
+                        sum(sm72[j][2] for j in range(b_start, b_end)) / cnt,
+                    ))
+                frame_gains[k] = sm_row
 
     # Temporal Gaussian smoothing across keyframes (sigma = 0.9 samples = 0.15s at 6 fps)
     tm_s_w = [math.exp(-0.5 * (d / 0.9) ** 2) for d in range(4)]
@@ -660,22 +970,24 @@ def solve_clip_seam_flow(
             flat_shifts.append(num_s / den)
             flat_seam.append(num_d / den)
 
-    tm_c_sig = 1.2 if dive_case_active else 3.0
-    tm_c_rad = 4 if dive_case_active else 9
+    tm_c_sig = 1.2 if dive_case_active else 2.5
+    tm_c_rad = 4 if dive_case_active else 8
     tm_c_w = [math.exp(-0.5 * (d / tm_c_sig) ** 2) for d in range(tm_c_rad + 1)]
     flat_gains: list[float] = []
     for k in range(n_keys):
-        g_acc = [0.0, 0.0, 0.0]
-        den = 0.0
-        for d in range(-tm_c_rad, tm_c_rad + 1):
-            kk = k + d
-            if 0 <= kk < n_keys:
-                w = tm_c_w[abs(d)]
-                g_acc[0] += w * raw_gains[kk][0]
-                g_acc[1] += w * raw_gains[kk][1]
-                g_acc[2] += w * raw_gains[kk][2]
-                den += w
-        flat_gains.extend((g_acc[0] / den, g_acc[1] / den, g_acc[2] / den))
+        for cb in range(n_col_bins):
+            g0 = g1 = g2 = 0.0
+            den = 0.0
+            for d in range(-tm_c_rad, tm_c_rad + 1):
+                kk = k + d
+                if 0 <= kk < n_keys:
+                    w = tm_c_w[abs(d)]
+                    fg = frame_gains[kk][cb]
+                    g0 += w * fg[0]
+                    g1 += w * fg[1]
+                    g2 += w * fg[2]
+                    den += w
+            flat_gains.extend((g0 / den, g1 / den, g2 / den))
 
     return SeamFlowSolution(
         n_keys=n_keys,
@@ -684,6 +996,7 @@ def solve_clip_seam_flow(
         shifts_rad=flat_shifts,
         seam_delta_rad=flat_seam,
         color_gains=flat_gains,
+        n_col_bins=n_col_bins,
         rad_scales=rad_scales,
         water_probs=water_probs,
         dive_case_active=dive_case_active,

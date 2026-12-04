@@ -6,12 +6,14 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .fog import FOG_STRENGTH
 from .media import MediaInfo, inspect, paired_proxy, resolve_card_path
 from .plan import make_plan, summarise
 from .render import sheet_png, still_png, view_png
-from .shots import (Shot, ensure_plan_master, load_plan, parse_shot, reframe,
+from .shots import (Shot, ensure_plan_master, load_plan, parse_shot, plan_direct_insv, reframe,
                     render_plan, save_plan, verify_stability)
-from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_FOV, MASTER_SIZE,
+from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC,
+                     DEFAULT_DIVE_WATER_FOV, MASTER_SIZE,
                      PROXY_SIZE, PROJECTION_NAMES, PROJECTIONS, stitch_one)
 from .util import LookError, die, fmt_ts, parse_time, resolve_aspect_size, run
 from .viewer import serve, write_viewer
@@ -117,6 +119,8 @@ def cmd_stitch(args):
                        water_segments=_water_segments(args.water),
                        air_fov=args.air_fov,
                        water_fov=args.water_fov,
+                       water_cubic=args.water_cubic,
+                       temporal_fill=args.temporal_fill,
                        quiet=args.quiet)
             print(f"wrote {out}")
         except LookError as e:
@@ -188,25 +192,46 @@ def cmd_plan(args):
 
 def cmd_render(args):
     plan = load_plan(Path(args.plan))
+    if args.insv:
+        plan = {**plan, "insv": args.insv}
     show = not args.quiet
-    if args.stitch_master or args.force_stitch:
+    # A plan with an .insv renders straight from the lenses (one GPU pass, no equirect master):
+    # always for dive-case footage, and for bare lenses when no master has been stitched --
+    # unless the two-step master route is asked for.
+    via_master = args.from_master or args.stitch_master or args.force_stitch
+    direct = None if via_master else plan_direct_insv(plan)
+    if direct is None and (args.stitch_master or args.force_stitch):
         ensure_plan_master(plan, force=args.force_stitch, show_progress=show)
-    src = Path(plan.get("master") if plan.get("master") and Path(plan["master"]).exists()
-               else plan["source"])
-    m = _media(src, kind=args.from_kind)
+    master = plan.get("master")
+    src_name = master if master and (Path(master).exists() or not plan.get("source")) else plan.get("source")
+    if not src_name:
+        if direct is None:
+            raise LookError("the plan names no 'source' / 'master' to reframe (and no 'insv' to render from)")
+        src_name = str(direct)                     # only names the default output folder
+    src = Path(src_name)
+    m = None
+    if direct is None:
+        m = _media(src, kind=args.from_kind)
+    elif show:
+        print(f"direct render from {direct.name} (lenses -> view in one pass; "
+              f"--from-master reframes the stitched master instead)")
     out_dir = Path(args.out) if args.out else src.parent / "clips" / src.stem
     stab = False if args.no_stabilize else None
     results = render_plan(m, plan, out_dir, out_w=args.w, out_h=args.h,
                           aspect=args.aspect, crf=args.crf, preset=args.preset,
                           interp=args.interp, audio=not args.no_audio,
-                          stabilize=stab, insv=args.insv, show_progress=show)
+                          stabilize=stab, insv=args.insv, direct=direct is not None,
+                          temporal_fill=args.temporal_fill, denoise=args.denoise, defog=args.defog, show_progress=show)
     for p, sh in results:
         st = verify_stability(p, show_progress=show)
         print(f"wrote {p}   ({sh.label()})  "
               f"[dx={st['flow_dx']:.2f} dy={st['flow_dy']:.2f} dr={st['flow_dr']:.3f} "
               f"edge_div={st['edge_div']:.2f} black={st['black_borders']} "
               f"jerk={st['mean_jerk']:.2f}]")
-    print(f"done: {len(results)} clips from {summarise(plan)}")
+    if direct is not None:
+        print(f"done: {len(results)} clips straight from {direct}")
+    else:
+        print(f"done: {len(results)} clips from {summarise(plan)}")
 
 
 def cmd_reframe(args):
@@ -300,14 +325,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-color-match", action="store_true",
                    help="disable automatic inter-lens exposure/white-balance matching")
     p.add_argument("--dive-case", default="off", choices=["on", "off"],
-                   help="footage shot in an Invisible Dive Case: use in-air dome refraction "
-                        "except inside --water segments (default: off)")
+                   help="footage shot in an Invisible Dive Case: calibrated dome refraction (neutral in "
+                        "air, magnifying inside --water segments) and a fill of the underwater blind "
+                        "band between the lenses (default: off)")
     p.add_argument("--water", action="append", default=[], metavar="START-END",
                    help="underwater time range for --dive-case on (repeatable), e.g. --water 11.3-40.8")
     p.add_argument("--air-fov", type=float, default=DEFAULT_DIVE_AIR_FOV,
-                   help=f"dive-case effective FOV in air in degrees (default {DEFAULT_DIVE_AIR_FOV:g})")
+                   help=f"dive-case lens FOV scale in air (default {DEFAULT_DIVE_AIR_FOV:g}: seam-closing scale that "
+                        "hides the case hardware; the optically true value is ~184.5)")
     p.add_argument("--water-fov", type=float, default=DEFAULT_DIVE_WATER_FOV,
-                   help=f"dive-case effective FOV underwater in degrees (default {DEFAULT_DIVE_WATER_FOV:g})")
+                   help=f"dive-case paraxial FOV scale underwater: lens angle = true angle * 190 / FOV "
+                        f"near the axis (default {DEFAULT_DIVE_WATER_FOV:g})")
+    p.add_argument("--water-cubic", type=float, default=DEFAULT_DIVE_WATER_CUBIC,
+                   help=f"dive-case underwater cubic refraction term (default {DEFAULT_DIVE_WATER_CUBIC:g})")
+    p.add_argument("--temporal-fill", action=argparse.BooleanOptionalAction, default=False,
+                   help="dive-case: also show objects inside the underwater blind band by borrowing them "
+                        "from gyro-registered frames up to 1.5 s earlier / later -- real footage, but not "
+                        "from that instant, and slower (default: off, the band is filled from the "
+                        "current frame only)")
     p.add_argument("--force", action="store_true")
     p.add_argument("--progress", action="store_true", help="show progress bar (enabled by default)")
     p.add_argument("-q", "--quiet", action="store_true", help="hide progress bars")
@@ -391,10 +426,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-stabilize", action="store_true")
     p.add_argument("-q", "--quiet", action="store_true", help="hide progress bars")
     p.add_argument("--insv", default=None, help="source .insv carrying IMU for 3D FlowState stabilization")
+    p.add_argument("--from-master", action="store_true",
+                   help="reframe the stitched master / proxy even when the plan could render straight from "
+                        "plan['insv'] (the default for dive-case plans, and for bare-lens plans whose master "
+                        "has not been stitched)")
     p.add_argument("--stitch-master", action="store_true",
-                   help="stitch plan['master'] from plan['insv'] (using plan dive_case/water/air_fov/water_fov) if missing")
+                   help="stitch plan['master'] from plan['insv'] (using plan dive_case/water/air_fov/water_fov) "
+                        "if missing, then reframe it (implies --from-master)")
     p.add_argument("--force-stitch", action="store_true",
-                   help="force re-stitching plan['master'] before rendering")
+                   help="force re-stitching plan['master'] before rendering (implies --from-master)")
+    p.add_argument("--denoise", type=int, default=None, metavar="N",
+                   help="direct renders: clean up the camera encoder's ripple / block / mush with a "
+                        "motion-compensated filter over N frames on each side (2 is a good value, 0 = off); "
+                        "the shot is stitched at 2/3 size, cleaned and enlarged. Overrides the plan's "
+                        "\"denoise\" (plans can also carry \"grade\" and \"fade\")")
+    p.add_argument("--defog", type=float, nargs="?", const=FOG_STRENGTH, default=None, metavar="STRENGTH",
+                   help="direct renders: measure a fogged / smeared patch on each lens over the shot and take "
+                        f"its veil off before stitching (default strength {FOG_STRENGTH:g}, 0 = off). Overrides "
+                        "the plan's \"defog\"")
+    p.add_argument("--temporal-fill", action=argparse.BooleanOptionalAction, default=False,
+                   help="dive-case: also show objects inside the underwater blind band by borrowing them "
+                        "from gyro-registered frames up to 1.5 s earlier / later -- real footage, but not "
+                        "from that instant, and slower (default: off, the band is filled from the "
+                        "current frame only)")
     kind_opt(p)
     p.set_defaults(fn=cmd_render)
 
