@@ -17,6 +17,7 @@ from __future__ import annotations
 import array
 import http.server
 import json
+import math
 import os
 import re
 import subprocess
@@ -28,6 +29,7 @@ import urllib.parse
 import webbrowser
 from pathlib import Path
 
+from .fog import FOG_STRENGTH
 from .gyro import build_flowstate_rotations, video_frame_index
 from .mctf import (GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, grade_value, grade_values, look_name,
                    look_values)
@@ -43,6 +45,49 @@ _CLIP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.mp4$")
 # plan keys the editor owns in a shot; everything else (fade, defog, ...) is carried over, and so are
 # "look" / "grade" unless the look of that shot was changed in the editor
 _SHOT_KEYS = ("name", "start", "end", "yaw", "pitch", "fov", "keyframes", "ease", "curve", "coord_frame")
+
+
+def shot_fx(plan: dict, raw: dict | None) -> dict:
+    """The corrections and finish in force for a shot (plan-level keys, then the shot's own), in
+    the form the page edits: fog removal strength (0 = off), rolling-shutter readout (-1 = the
+    camera file's own, 0 = off), seam steadiness (seconds, or "static"), clean-up radius and
+    strength, fades in seconds."""
+    f = Finish.from_plan(plan, raw)
+    return {"defog": round(f.defog, 4), "rolling_shutter": f.rolling_shutter,
+            "seam_steady": "static" if math.isinf(f.seam_steady) else f.seam_steady,
+            "denoise": int(f.denoise), "denoise_strength": f.strength, "fade_in": f.fade_in, "fade_out": f.fade_out}
+
+
+def _apply_fx(raw: dict, fx: dict, had: dict) -> None:
+    """Write into the shot ``raw`` what the page changed in ``fx`` relative to ``had``."""
+    def num(key: str, lo: float, hi: float) -> float:
+        try:
+            v = float(fx.get(key, had[key]))
+        except (TypeError, ValueError):
+            raise LookError(f"'{key}': not a number: {fx.get(key)!r}") from None
+        if v != v:
+            raise LookError(f"'{key}': not a number")
+        return min(hi, max(lo, v))
+
+    fog = num("defog", 0.0, 4.0)
+    if abs(fog - had["defog"]) > 1e-6:
+        raw["defog"] = False if fog == 0.0 else (True if abs(fog - FOG_STRENGTH) < 1e-6 else round(fog, 3))
+    rs = num("rolling_shutter", -1.0, 40.0)
+    if abs(rs - had["rolling_shutter"]) > 1e-6:
+        raw["rolling_shutter"] = False if rs == 0.0 else (True if rs < 0.0 else round(rs, 3))
+    seam = fx.get("seam_steady", had["seam_steady"])
+    seam = "static" if str(seam).lower() in ("static", "frozen", "inf") else num("seam_steady", 0.0, 600.0)
+    if seam != had["seam_steady"]:
+        raw["seam_steady"] = seam if seam == "static" else round(seam, 3)
+    dn = int(round(num("denoise", 0, 4)))
+    if dn != had["denoise"]:
+        raw["denoise"] = dn
+    st = num("denoise_strength", 0.1, 4.0)
+    if abs(st - had["denoise_strength"]) > 1e-6:
+        raw["denoise_strength"] = round(st, 3)
+    fi, fo = num("fade_in", 0.0, 30.0), num("fade_out", 0.0, 30.0)
+    if abs(fi - had["fade_in"]) > 1e-6 or abs(fo - had["fade_out"]) > 1e-6:
+        raw["fade"] = [round(fi, 2), round(fo, 2)]
 
 
 def starter_plan(insv: Path) -> dict:
@@ -132,7 +177,7 @@ class Editor:
             kfs = _to_world_keyframes(sh, self.pts, self.rotations)
             look, grade = grade_values(self.plan, raw)
             out.append({"src": i, "name": sh.name or f"shot_{i + 1}", "start": sh.start, "end": sh.end,
-                        "ease": sh.ease, "curve": sh.curve, "look": look, "grade": grade,
+                        "ease": sh.ease, "curve": sh.curve, "look": look, "grade": grade, "fx": shot_fx(self.plan, raw),
                         "keyframes": [[round(t, 3), round(y, 3), round(p, 3), round(f, 3)] for t, y, p, f in kfs]})
         return out
 
@@ -146,6 +191,7 @@ class Editor:
             "looks": {name: {"title": LOOK_TITLES.get(name, name), "values": look_values(name)} for name in LOOKS},
             "sharp": self.sharp_status(),
             "still": {"available": self.can_still, "w": self.full_size[0], "h": self.full_size[1]},
+            "fog_strength": FOG_STRENGTH, "fx_default": shot_fx(self.plan, None),
             "grade_limits": GRADE_LIMITS,
         }
 
@@ -182,6 +228,10 @@ class Editor:
             curve = min(1.0, max(0.0, float(c.get("curve", curve_d))))
             if abs(curve - curve_d) > 1e-6:
                 shot["curve"] = round(curve, 3)
+            if isinstance(c.get("fx"), dict):
+                # corrections and finish: only what was changed in the editor is written into the shot
+                known_fx = isinstance(src, int) and 0 <= src < len(raws)
+                _apply_fx(raw, c["fx"], shot_fx(self.plan, raws[src] if known_fx else None))
             if isinstance(c.get("grade"), dict):
                 # the look as set in the editor; written into the shot only when it differs from what
                 # the plan gives this shot anyway (then in full: a "look" to start from + what was
@@ -612,6 +662,7 @@ input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-
 input[type=text]{width:100%}
 .row{display:flex;gap:6px;align-items:center;margin:4px 0;flex-wrap:wrap}
 .row label{color:var(--dim);min-width:44px}
+.row label.ck{color:var(--text)}
 .shot{padding:5px 7px;border:1px solid var(--line);border-radius:5px;margin:3px 0;cursor:pointer;display:flex;justify-content:space-between;gap:8px}
 .shot.sel{border-color:var(--acc);background:#22324a}
 .shot small{color:var(--dim)}
@@ -675,6 +726,18 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <div id="gr1"></div>
   <details><summary>More: black point, white point, gamma</summary><div id="gr2"></div></details>
   <div class="row"><button id="lookall">Use for all shots</button><button id="before" title="B">Hold: without the look</button></div>
+  <h3>Corrections and finish <span class="dim" style="text-transform:none;letter-spacing:0">(seen in a render only)</span></h3>
+  <div class="row"><label class="ck" title="Takes the grey veil of a fogged or smeared lens off: it is measured per lens over the shot and removed before stitching. Adds about half a minute per shot."><input type="checkbox" id="fxfog"> Fog removal</label>
+   <span class="dim">strength</span><input type="number" id="fxfogs" step="0.1" min="0.2" max="4" style="width:56px" title="1.8 is the default; 1 takes off exactly the measured veil"></div>
+  <div class="row"><label class="ck" title="Stabilises every sensor row with the camera rotation of its own exposure moment: removes the wobble that shake leaves in the picture."><input type="checkbox" id="fxrs"> Rolling-shutter correction</label></div>
+  <div class="row"><label style="min-width:60px" title="How the stitch line between the two lenses behaves. It normally follows the scene several times a second (right when people walk through it); held steady it stops squeezing the scenery next to something close that stays on the seam.">Seam</label>
+   <select id="fxseam"><option value="0">follows the scene</option><option value="1">steady over 1 s</option><option value="3">steady over 3 s</option><option value="static">frozen for the shot</option></select></div>
+  <div class="row"><label style="min-width:60px" title="Removes the camera encoder's ripple and block patterns. It trades fine texture for smoothness and renders about five times slower: meant for narrow (zoomed-in) shots.">Clean-up</label>
+   <select id="fxdn"><option value="0">off</option><option value="1">light</option><option value="2">normal</option><option value="3">strong</option></select>
+   <span class="dim">strength</span><input type="number" id="fxdns" step="0.1" min="0.1" max="4" style="width:56px"></div>
+  <div class="row"><label style="min-width:60px">Fade</label><span class="dim">in</span><input type="number" id="fxfi" step="0.1" min="0" max="30" style="width:56px">
+   <span class="dim">out</span><input type="number" id="fxfo" step="0.1" min="0" max="30" style="width:56px"><span class="dim">s</span></div>
+  <div class="row"><button id="fxall">Use for all shots</button></div>
   <h3>Keyframes <span class="dim" style="text-transform:none;letter-spacing:0">(time s, yaw, pitch, field of view)</span></h3>
   <table id="kt"></table>
   <h3>Render</h3>
@@ -688,7 +751,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
    <kbd>L</kbd> looks around without editing. Drag a diamond on the timeline to retime a keyframe.
    <kbd>Space</kbd> play, <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> frame (with Shift: 1 s), <kbd>[</kbd>/<kbd>]</kbd> keyframes, <kbd>K</kbd> add, <kbd>Del</kbd> remove.
    Look: pick a filter, then move any control by hand (double-click its name to put it back); hold <kbd>B</kbd> to see the picture without the look.
-   The preview shows framing, motion and the look; sharpening, the stitch seam and fog removal only appear in a render.</div>
+   The preview shows framing, motion and the look; sharpening and everything under "Corrections and finish" only appear in a render.</div>
  </div>
 </div>
 <video id="v" muted playsinline preload="auto" style="display:none"></video>
@@ -1202,7 +1265,32 @@ $('lookall').onclick = () => {
 { const b = $('before'), on = e => { showBefore = true; b.setPointerCapture(e.pointerId); }, off = () => { showBefore = false; };
   b.addEventListener('pointerdown', on); b.addEventListener('pointerup', off); b.addEventListener('pointercancel', off); }
 
-function refresh() { buildShots(); buildShotForm(); buildLook(); buildKeyTable(); $('zshot').className = zoomShot ? 'on' : ''; $('zclip').className = zoomShot ? '' : 'on'; }
+// ---------------------------------------------------------------- corrections and finish (render only)
+function buildFx() {
+  const sh = shot(); if (!sh || !sh.fx) return; const f = sh.fx;
+  const pick = (id, v, label) => { const el = $(id); if (![...el.options].some(o => o.value === String(v))) { const o = document.createElement('option'); o.value = String(v); o.textContent = label; el.append(o); } el.value = String(v); };
+  $('fxfog').checked = f.defog > 0; $('fxfogs').disabled = !(f.defog > 0); $('fxfogs').value = +(f.defog > 0 ? f.defog : S.fog_strength).toFixed(2);
+  $('fxrs').checked = f.rolling_shutter !== 0;
+  pick('fxseam', f.seam_steady, `steady over ${f.seam_steady} s`); pick('fxdn', f.denoise, `${f.denoise} frames each side`);
+  $('fxdns').disabled = !f.denoise; $('fxdns').value = +f.denoise_strength.toFixed(2);
+  $('fxfi').value = +f.fade_in.toFixed(2); $('fxfo').value = +f.fade_out.toFixed(2);
+}
+const fxSet = fn => () => { const sh = shot(); if (!sh || !sh.fx) return; pushUndo(); fn(sh.fx); buildFx(); };
+const fxNum = (id, dflt, lo, hi) => { const v = parseFloat($(id).value); return clamp(isFinite(v) ? v : dflt, lo, hi); };
+$('fxfog').onchange = fxSet(f => { f.defog = $('fxfog').checked ? fxNum('fxfogs', S.fog_strength, 0.2, 4) : 0; });
+$('fxfogs').onchange = fxSet(f => { f.defog = fxNum('fxfogs', S.fog_strength, 0.2, 4); });
+$('fxrs').onchange = fxSet(f => { f.rolling_shutter = $('fxrs').checked ? -1 : 0; });
+$('fxseam').onchange = fxSet(f => { const v = $('fxseam').value; f.seam_steady = v === 'static' ? 'static' : parseFloat(v); });
+$('fxdn').onchange = fxSet(f => { f.denoise = parseInt($('fxdn').value, 10) || 0; });
+$('fxdns').onchange = fxSet(f => { f.denoise_strength = fxNum('fxdns', 1, 0.1, 4); });
+$('fxfi').onchange = fxSet(f => { f.fade_in = fxNum('fxfi', 0, 0, 30); });
+$('fxfo').onchange = fxSet(f => { f.fade_out = fxNum('fxfo', 0, 0, 30); });
+$('fxall').onclick = () => {
+  const sh = shot(); if (!sh || !sh.fx || shots.length < 2) return; pushUndo();
+  shots.forEach(o => { o.fx = Object.assign({}, sh.fx); }); say('All ' + shots.length + ' shots now have these corrections.');
+};
+
+function refresh() { buildShots(); buildShotForm(); buildLook(); buildFx(); buildKeyTable(); $('zshot').className = zoomShot ? 'on' : ''; $('zclip').className = zoomShot ? '' : 'on'; }
 function shotField(fn) { return () => { const sh = shot(); if (!sh) return; pushUndo(); fn(sh); refresh(); }; }
 $('sname').onchange = shotField(sh => { sh.name = $('sname').value.trim() || sh.name; });
 $('sstart').onchange = shotField(sh => { sh.start = clamp(parseFloat($('sstart').value) || 0, 0, sh.end - 0.1); });
@@ -1221,6 +1309,7 @@ $('newshot').onclick = () => {
   pushUndo();
   shots.push({src: null, name: `shot_${shots.length + 1}`, start: +t.toFixed(3), end, ease: cur ? cur.ease : 'spline', curve: cur ? cur.curve : 1,
               look: cur ? cur.look : '', grade: Object.assign({}, cur ? cur.grade : S.looks.original.values),
+              fx: Object.assign({}, cur && cur.fx ? cur.fx : S.fx_default),
               keyframes: [[+t.toFixed(3), v[0], v[1], v[2]], [end, v[0], v[1], v[2]]]});
   shots.sort((a, b) => a.start - b.start); sel = shots.findIndex(s => s.start === +t.toFixed(3)); selK = -1; refresh();
 };
