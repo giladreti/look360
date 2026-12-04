@@ -367,8 +367,12 @@ def lens_graph(info: MediaInfo, stream: int, w: int, h: int, *, yaw: float = 0.0
 # encoding
 
 
-def encoder(enc: str, crf: int) -> tuple[str, list]:
-    """Return (filter tail, codec args) for the chosen encoder."""
+def encoder(enc: str, crf: int, gop: int | None = None) -> tuple[str, list]:
+    """Return (filter tail, codec args) for the chosen encoder; ``gop`` sets the key-frame
+    distance (a short one makes a file quick to scrub through)."""
+    if gop:
+        tail, codec = encoder(enc, crf)
+        return tail, codec + ["-g", str(int(gop))]
     if enc == "vaapi":
         return ",format=nv12,hwupload", \
                ["-c:v", "hevc_vaapi", "-qp", str(crf), "-tag:v", "hvc1"]
@@ -397,7 +401,7 @@ def stitch_cmd(src: Path, out: Path, *, w: int, h: int, fov: float = 190.0,
                projection: str = "equirect", proj_fov: float | None = None,
                proj_pitch: float | None = None,
                out_size: tuple[int, int] | None = None,
-               color_match: bool = True, quiet: bool = True) -> list:
+               color_match: bool = True, quiet: bool = True, gop: int | None = None) -> list:
     """Assemble the full ffmpeg command for one stitch pass.
 
     `w`/`h` are the equirect working size; `out_size` is the delivered frame
@@ -407,7 +411,7 @@ def stitch_cmd(src: Path, out: Path, *, w: int, h: int, fov: float = 190.0,
     proj = resolve_projection(projection)
     ow, oh = out_size or (w, h)
     enc = pick_encoder(enc, "master")
-    tail, codec = encoder(enc, crf)
+    tail, codec = encoder(enc, crf, gop)
     graph = equirect_graph(info, w, h, fov=fov, swap=swap, interp=interp,
                            color_match=color_match, label="[eq]")
     if proj.proj != "equirect" or (ow, oh) != (w, h):
@@ -1807,6 +1811,7 @@ def _stitch_opencl_flow(
     air_fov: float = DEFAULT_DIVE_AIR_FOV,
     water_fov: float = DEFAULT_DIVE_WATER_FOV,
     quiet: bool,
+    gop: int | None = None,
 ) -> Path:
     """GPU OpenCL factory-calibrated optical-flow dual-fisheye stitcher."""
     with stage_progress(f"solving optical-flow seam ({src.name})", show=not quiet):
@@ -1824,7 +1829,7 @@ def _stitch_opencl_flow(
     rear_cal = calib.front if swap else calib.rear
     cl_src = _format_flow_cl(flow, w, front_cal, rear_cal, calib.crop_ratio)
 
-    tail, codec = encoder(enc, crf)
+    tail, codec = encoder(enc, crf, gop)
     ow, oh = out_size
 
     with tempfile.TemporaryDirectory() as td:
@@ -2412,6 +2417,7 @@ def _stitch_opencl_dive(
     temporal_fill: bool = False,
     quiet: bool,
     _window: tuple[float, float] | None = None,
+    gop: int | None = None,
 ) -> Path:
     """GPU dive-case stitcher: calibrated dome refraction + blind-band fill.
 
@@ -2443,7 +2449,7 @@ def _stitch_opencl_dive(
         n_frames = max(1, min(len(pts) - f_start, int(round(_window[1] * (info.fps or 30.0)))))
     seek_t, skip = keyframe_seek_plan(pts, kf_pts, f_start, lead=-min(taps + (0,)))
 
-    tail, codec = encoder(enc, crf)
+    tail, codec = encoder(enc, crf, gop)
     ow, oh = out_size
     with tempfile.TemporaryDirectory() as td:
         def build(zero_copy: bool) -> list:
@@ -2493,7 +2499,8 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                water_cubic: float = DEFAULT_DIVE_WATER_CUBIC,
                temporal_fill: bool = False,
                quiet: bool = False,
-               _window: tuple[float, float] | None = None) -> Path:
+               _window: tuple[float, float] | None = None,
+               gop: int | None = None) -> Path:
     """Stitch one clip to `out`; returns the path (existing file is reused)."""
     if out.exists() and not force:
         return out
@@ -2548,7 +2555,7 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                 dive=DiveSpec(tuple((float(a), float(b)) for a, b in (water_segments or [])),
                               air_fov, water_fov, water_cubic),
                 temporal_fill=temporal_fill,
-                quiet=quiet, _window=_window,
+                quiet=quiet, _window=_window, gop=gop,
             )
         if calib is not None:
             return _stitch_opencl_flow(
@@ -2559,7 +2566,7 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                 color_match=color_match,
                 dive_case=dive_case, water_segments=water_segments,
                 air_fov=air_fov, water_fov=water_fov,
-                quiet=quiet,
+                quiet=quiet, gop=gop,
             )
 
     if color_match:
@@ -2567,12 +2574,12 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
             cmd = stitch_cmd(src, out, w=w, h=h, fov=fov, swap=swap, interp=interp,
                              enc=enc, crf=crf, info=info, projection=projection,
                              proj_fov=proj_fov, proj_pitch=proj_pitch,
-                             out_size=out_size, color_match=color_match, quiet=True)
+                             out_size=out_size, color_match=color_match, quiet=True, gop=gop)
     else:
         cmd = stitch_cmd(src, out, w=w, h=h, fov=fov, swap=swap, interp=interp,
                          enc=enc, crf=crf, info=info, projection=projection,
                          proj_fov=proj_fov, proj_pitch=proj_pitch,
-                         out_size=out_size, color_match=False, quiet=True)
+                         out_size=out_size, color_match=False, quiet=True, gop=gop)
     run_progress(
         cmd,
         stage=f"stitching {out_size[0]}x{out_size[1]} ({projection})",

@@ -89,7 +89,7 @@ def cmd_stitch(args):
     jobs: list[tuple[Path, str]] = []
     for f in raw:
         src, name = f, f.stem
-        if args.quality == "proxy" and f.suffix.lower() == ".insv":
+        if args.quality == "proxy" and f.suffix.lower() == ".insv" and not args.no_lrv:
             lrv = paired_proxy(f)
             if lrv is not None:
                 src = lrv
@@ -113,7 +113,7 @@ def cmd_stitch(args):
         try:
             stitch_one(src, out, quality=args.quality, fov=args.fov,
                        swap=args.swap, interp=args.interp, enc=args.enc,
-                       crf=args.crf, size=size, force=args.force,
+                       crf=args.crf, size=size, force=args.force, gop=args.gop,
                        projection=args.projection, proj_fov=args.proj_fov,
                        proj_pitch=args.proj_pitch,
                        color_match=not args.no_color_match,
@@ -313,7 +313,8 @@ def cmd_looks(args):
 def cmd_edit(args):
     target, _ = resolve_card_path(Path(args.target))
     serve_editor(target, port=args.port, out_dir=Path(args.out) if args.out else None,
-                 proxy=Path(args.proxy) if args.proxy else None, open_browser=not args.no_browser)
+                 proxy=Path(args.proxy) if args.proxy else None, open_browser=not args.no_browser,
+                 sharp=args.sharp_preview)
 
 
 def cmd_viewer(args):
@@ -362,6 +363,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="v360 interpolation: line|cube|lanc|sp16|mitchell")
     p.add_argument("--enc", default="auto", choices=["auto", "vaapi", "h264_vaapi", "x265", "x264"])
     p.add_argument("--crf", type=int, default=None, help="quality (vaapi: qp)")
+    p.add_argument("--gop", type=int, default=None, metavar="N",
+                   help="key-frame distance in frames (a short one, e.g. 15, makes the file quick to scrub through)")
+    p.add_argument("--no-lrv", action="store_true",
+                   help="proxy quality: stitch from the camera file itself even when a low-resolution .lrv exists "
+                        "(with --size, a sharp proxy)")
     p.add_argument("--no-color-match", action="store_true",
                    help="disable automatic inter-lens exposure/white-balance matching")
     p.add_argument("--dive-case", default="off", choices=["on", "off"],
@@ -535,6 +541,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=8124)
     p.add_argument("--proxy", help="equirect preview video to use instead of stitching / finding one")
     p.add_argument("--no-browser", action="store_true", help="do not open the page automatically")
+    p.add_argument("--sharp-preview", action="store_true",
+                   help="also prepare the clip for a sharp preview: the sphere at full camera resolution (paused "
+                        "frames are cut from it at once) and a 3840x1920 copy for playback -- once per clip, about "
+                        "as long as a 4K render of the whole clip; it can also be started from the page")
     p.set_defaults(fn=cmd_edit)
 
     p = sub.add_parser("viewer", help="write an HTML 360 viewer next to a video")

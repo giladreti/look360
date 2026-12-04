@@ -21,8 +21,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.parse
 import webbrowser
 from pathlib import Path
 
@@ -30,10 +32,12 @@ from .gyro import build_flowstate_rotations, video_frame_index
 from .mctf import (GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, grade_value, grade_values, look_name,
                    look_values)
 from .media import inspect, paired_proxy
-from .shots import Shot, _to_world_keyframes, join_clips, load_plan
-from .stitch import stitch_one
-from .util import LookError, resolve_aspect_size
+from .shots import Shot, _nearest_frame, _to_world_keyframes, join_clips, load_plan, sphere_size, sphere_still
+from .stitch import _color_range, stitch_one
+from .util import VAAPI_DEV, LookError, has_vaapi, resolve_aspect_size, run
 
+SHARP_SIZE = (3840, 1920)         # sharp playback: the largest sphere a browser plays (H.264 stops at 4096 px)
+FULL_GOP = 15                     # key-frame distance of the full-resolution sphere paused frames are cut from
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.json$")
 _CLIP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.mp4$")
 # plan keys the editor owns in a shot; everything else (fade, defog, ...) is carried over, and so are
@@ -94,6 +98,13 @@ class Editor:
         self.out_dir = out_dir
         self.lock = threading.Lock()
         self.job: dict | None = None
+        self.sharp = proxy.parent / "sharp" / f"{insv.stem}.mp4"            # 3840x1920 H.264: playback
+        self.full = proxy.parent / "sharp" / f"{insv.stem}.full.mp4"        # full-resolution sphere: paused frames
+        self.sharp_job: dict | None = None
+        self.still_lock = threading.Lock()
+        self.still_dir = tempfile.TemporaryDirectory(prefix="look360_stills_")
+        self.stills: list[tuple[tuple[int, int], Path]] = []
+        self.can_still = not plan.get("dive_case")
         self._backed_up = False
         info = inspect(insv)
         self.fps = float(info.fps or 30.0)
@@ -105,6 +116,10 @@ class Editor:
             rot = (((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),) * max(1, len(self.pts))
         self.rotations = rot
         self.rot_bytes = array.array("f", (v for m in rot for row in m for v in row)).tobytes()
+        try:
+            self.full_size = sphere_size(insv)
+        except Exception:                                               # noqa: BLE001
+            self.full_size, self.can_still = (0, 0), False
 
     # ---- plan <-> browser
     def client_shots(self) -> list[dict]:
@@ -129,6 +144,8 @@ class Editor:
             "out_w": w, "out_h": h, "out_dir": str(self.out_dir), "has_gyro": self.has_gyro,
             "shots": self.client_shots(),
             "looks": {name: {"title": LOOK_TITLES.get(name, name), "values": look_values(name)} for name in LOOKS},
+            "sharp": self.sharp_status(),
+            "still": {"available": self.can_still, "w": self.full_size[0], "h": self.full_size[1]},
             "grade_limits": GRADE_LIMITS,
         }
 
@@ -286,6 +303,106 @@ class Editor:
             job["state"] = "cancelled"
             job["proc"].terminate()
 
+    # ---- the sharp preview
+    def start_sharp(self) -> None:
+        """Prepare the clip for a sharp preview in the background, once: the sphere stitched from
+        the camera file at full resolution (paused frames are cut from it in about a second) and a
+        3840x1920 H.264 copy of it that a browser can play."""
+        with self.lock:
+            if (self.sharp.is_file() and self.full.is_file()) or (self.sharp_job and self.sharp_job.get("state") == "running"):
+                return
+            job = {"state": "running", "log": [], "progress": "", "started": time.time(), "proc": None, "error": "",
+                   "stage": ""}
+            self.sharp_job = job
+        threading.Thread(target=self._run_sharp, args=(job,), daemon=True).start()
+
+    def _run_sharp(self, job: dict) -> None:
+        part = self.sharp.parent / ".part"
+        part.mkdir(parents=True, exist_ok=True)
+        if not self.full.is_file():
+            job["stage"] = "full-resolution sphere"
+            cmd = [sys.executable, "-m", "look360.cli", "stitch", str(self.insv), "--quality", "master",
+                   "--crf", "27", "--gop", str(FULL_GOP), "--force", "-o", str(part)]
+            if self.plan.get("dive_case"):
+                cmd += ["--dive-case", "on"]
+                for a, b in self.plan.get("water", []):
+                    cmd += ["--water", f"{float(a):g}-{float(b):g}"]
+            code = self._pump(job, cmd)
+            done = part / f"{self.insv.stem}.mp4"
+            if code != 0 or not done.is_file():
+                job.update(state="failed", error=job.get("error") or f"stitching the full-resolution sphere failed (exit code {code})")
+                return
+            done.replace(self.full)
+        if not self.sharp.is_file():
+            job.update(stage="playback copy", progress="")
+            tmp = part / f"{self.insv.stem}.play.mp4"
+            head = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+            if has_vaapi():
+                cmd = head + ["-hwaccel", "vaapi", "-hwaccel_device", VAAPI_DEV, "-hwaccel_output_format", "vaapi",
+                              "-i", str(self.full), "-vf", f"scale_vaapi=w={SHARP_SIZE[0]}:h={SHARP_SIZE[1]}",
+                              "-c:v", "h264_vaapi", "-qp", "29", "-g", "30"]
+            else:
+                cmd = head + ["-i", str(self.full), "-vf", f"scale={SHARP_SIZE[0]}:{SHARP_SIZE[1]}", "-pix_fmt", "yuv420p",
+                              "-c:v", "libx264", "-crf", "26", "-preset", "veryfast", "-g", "30"]
+            code = self._pump(job, cmd + ["-an", "-movflags", "+faststart", str(tmp)])
+            if code != 0 or not tmp.is_file():
+                job.update(state="failed", error=job.get("error") or f"making the playback copy failed (exit code {code})")
+                return
+            tmp.replace(self.sharp)
+        job.update(state="done", progress="", stage="")
+
+    def sharp_status(self) -> dict:
+        with self.lock:
+            job = self.sharp_job
+        out = {"available": self.sharp.is_file(), "full": self.full.is_file(), "state": "idle", "stage": "", "progress": "",
+               "error": "", "seconds": 0, "size": list(SHARP_SIZE),
+               "minutes": max(1, round(len(self.pts) / 10.0 / 60.0 * 1.2))}
+        if job:
+            out.update(state=job["state"], stage=job.get("stage", ""), progress=job["progress"], error=job["error"],
+                       seconds=round(time.time() - job["started"]))
+        return out
+
+    def still(self, t: float, width: int | None = None) -> Path:
+        """The sphere at the frame nearest ``t`` as a JPEG at the camera's full resolution: cut from
+        the prepared full-resolution sphere when there is one (about a second), else stitched from
+        the camera file for that one frame (several seconds)."""
+        if not self.can_still:
+            raise LookError("full-resolution frames are not available for this clip")
+        f = min(len(self.pts) - 1, max(0, _nearest_frame(self.pts, t)))
+        w = self.full_size[0] if not width else max(1024, min(self.full_size[0], int(width) // 2 * 2))
+        key = (f, w)
+        with self.still_lock:
+            for k, path in self.stills:
+                if k == key and path.is_file():
+                    return path
+            out = Path(self.still_dir.name) / f"{f}_{w}.jpg"
+            # Either way the JPEG holds the sphere's own BT.709 YCbCr, full range; the page undoes
+            # the BT.601 matrix a JPEG is read with (the GPU path below cannot convert it).
+            if self.full.is_file():
+                ss = ["-ss", f"{max(0.0, self.pts[f] - 0.4 / self.fps):.6f}", "-i", str(self.full), "-frames:v", "1"]
+                head = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+                done = False
+                if has_vaapi():
+                    # decode, range expansion and JPEG encoding on the GPU: about a second
+                    try:
+                        run(head + ["-hwaccel", "vaapi", "-hwaccel_device", VAAPI_DEV, "-hwaccel_output_format", "vaapi"] + ss
+                            + ["-vf", f"scale_vaapi=w={w}:h={w // 2}:out_range=full", "-c:v", "mjpeg_vaapi",
+                               "-global_quality", "90", "-f", "image2", str(out)])
+                        done = out.is_file() and out.stat().st_size > 0
+                    except LookError:
+                        done = False
+                if not done:
+                    rng = "full" if _color_range(self.full) == "pc" else "limited"
+                    run(head + ss + ["-vf", f"scale={w}:{w // 2}:flags=fast_bilinear:in_range={rng}:out_range=full,"
+                                            "format=yuvj420p", "-q:v", "3", "-threads", "4", "-f", "image2", str(out)])
+            else:
+                sphere_still(self.insv, self.pts[f], out, width=w, matrix="bt709")
+            self.stills.append((key, out))
+            while len(self.stills) > 8:
+                _, old = self.stills.pop(0)
+                old.unlink(missing_ok=True)
+            return out
+
     def job_status(self) -> dict:
         with self.lock:
             job = self.job
@@ -379,8 +496,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, ed.rot_bytes, "application/octet-stream")
         if path == "/api/job":
             return self._json(ed.job_status())
+        if path == "/api/sharp":
+            return self._json(ed.sharp_status())
+        if path == "/api/still":
+            q = urllib.parse.parse_qs(self.path.partition("?")[2])
+            try:
+                return self._file(ed.still(float(q.get("t", ["0"])[0]), int(q.get("w", ["0"])[0]) or None), "image/jpeg")
+            except (LookError, ValueError, OSError) as exc:
+                return self._json({"error": str(exc)}, 500)
         if path == "/proxy.mp4":
             return self._file(ed.proxy, "video/mp4")
+        if path == "/proxy_sharp.mp4":
+            return self._file(ed.sharp, "video/mp4")
         if path.startswith("/out/"):
             name = path[5:]
             if _CLIP_NAME.match(name) and (ed.out_dir / name).is_file():
@@ -407,14 +534,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if self.path == "/api/cancel":
                 ed.cancel()
                 return self._json({"cancelled": True})
+            if self.path == "/api/sharp":
+                ed.start_sharp()
+                return self._json(ed.sharp_status())
         except (LookError, ValueError, KeyError, TypeError) as exc:
             return self._json({"error": str(exc)}, 400)
         self._json({"error": "not found"}, 404)
 
 
 def serve_editor(target: Path, *, port: int = 8124, out_dir: Path | None = None, proxy: Path | None = None,
-                 open_browser: bool = True) -> None:
-    """Open the editor on a plan (``.json``) or start a new plan for a clip (``.insv``)."""
+                 open_browser: bool = True, sharp: bool = False) -> None:
+    """Open the editor on a plan (``.json``) or start a new plan for a clip (``.insv``); ``sharp``
+    also starts stitching the sharp preview (the page switches to it when it is ready)."""
     target = Path(target)
     if target.suffix.lower() == ".json":
         plan_path = target
@@ -431,7 +562,10 @@ def serve_editor(target: Path, *, port: int = 8124, out_dir: Path | None = None,
     proxy = Path(proxy) if proxy else editor_proxy(plan, insv)
     out_dir = Path(out_dir) if out_dir else Path.cwd() / "clips" / plan_path.stem / "editor"
     print(f"preparing the editor for {plan_path.name} (gyro, frame index) ...")
-    handler = type("Handler", (_Handler,), {"ed": Editor(plan_path, plan, insv, proxy, out_dir)})
+    ed = Editor(plan_path, plan, insv, proxy, out_dir)
+    if sharp:
+        ed.start_sharp()
+    handler = type("Handler", (_Handler,), {"ed": ed})
     http.server.ThreadingHTTPServer.allow_reuse_address = True
     with http.server.ThreadingHTTPServer(("127.0.0.1", port), handler) as httpd:
         url = f"http://127.0.0.1:{port}/"
@@ -513,6 +647,8 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
    <label><input type="checkbox" id="loop" checked> stay in shot</label>
    <label><input type="checkbox" id="grid"> thirds</label>
    <label title="Dragging the picture while the video plays records the view as you steer. Checked: when you let go, the rest of the shot is shifted by the same amount, so the camera stays where you left it. Unchecked: the camera returns to the next keyframe of the old path."><input type="checkbox" id="carry" checked> steering carries on</label>
+   <select id="pq" title="Picture the preview is drawn from. 'Full resolution when paused' plays from the standard picture and, whenever the video stands still, shows that frame stitched from the camera file at its full resolution (the pixels a 4K render is made from). 'Sharp playback as well' also plays from a 3840x1920 copy - the largest sphere a browser can play - and needs the clip prepared once."><option value="std">preview: standard</option><option value="pause">preview: full resolution when paused</option><option value="sharp">preview: sharp playback as well</option></select>
+   <span id="pqstat" class="dim"></span>
    <span style="flex:1"></span>
    <button id="addk" class="pri" title="K">Add keyframe</button>
    <button id="look" title="L">Look around</button>
@@ -556,6 +692,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
  </div>
 </div>
 <video id="v" muted playsinline preload="auto" style="display:none"></video>
+<video id="v2" muted playsinline preload="metadata" style="display:none"></video>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -567,9 +704,16 @@ let freeLook = false, look = {yaw: 0, pitch: 0, fov: 0};
 let zoomShot = true, lastWheelUndo = 0;
 let gradeBusy = false, showBefore = false;
 let rec = null;                        // steering while the video plays (see startRec)
-let needUpload = 3;
+let pq = 'std', pqWant = null, sharpPoll = null, needUpload = 3;
+// paused frames: time and level of the still in the texture (1 = frame of the 3840 copy, 2 = full camera resolution)
+let stillT = -1, stillLvl = 0, midWant = -1, fullWant = -1, stillTimer = null, fullBusy = false, fullBad = 0, fullSlowSaid = false;
+let sharpAvail = false, fullAvail = false, maxTex = 4096;
+// a full-resolution frame arrives as a JPEG holding the camera's BT.709 YCbCr; a browser reads a JPEG as BT.601.
+// This takes the colours back (column-major: inverse(BT.709 RGB->YCbCr) x (BT.601 RGB->YCbCr)).
+const CF_NONE = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+const CF_STILL = new Float32Array([1.0864, 0.09655, -0.01411, -0.07235, 0.84505, -0.02769, -0.01405, 0.0584, 1.0418]);
 const gradeIn = {};
-const video = $('v');
+const video = $('v'), v2 = $('v2');
 
 // ---------------------------------------------------------------- keyframe maths (as in look360.shots)
 function pchip(ts, vs) {
@@ -642,7 +786,7 @@ const cv = $('gl'), gl = cv.getContext('webgl', {antialias: false, preserveDrawi
 const VS = 'attribute vec2 p;varying vec2 vUv;void main(){vUv=p;gl_Position=vec4(p,0.,1.);}';
 // the planned view, then the look as in the finishing kernel (look360.mctf: finish / tone_map)
 const FS = `precision highp float;varying vec2 vUv;uniform sampler2D T;uniform sampler2D LOW;uniform sampler2D TON;
-uniform mat3 M;uniform vec2 HW;uniform float D;uniform float G;uniform float MODE;uniform vec2 LSZ;
+uniform mat3 M;uniform mat3 CF;uniform vec2 HW;uniform float D;uniform float G;uniform float MODE;uniform vec2 LSZ;
 uniform vec4 GA;uniform vec4 GB;uniform vec4 GC;
 float toneExp(float m){float ws=clamp(1.-m/.55,0.,1.);float wh=clamp((m-.45)/.55,0.,1.);return exp2(-(GC.x*ws*ws+GC.y*wh*wh));}
 float pw(float t,float e){return t>0.?pow(t,e):0.;}
@@ -654,7 +798,7 @@ void main(){
  if(D<=0.){d=vec3(v,1.);}else{float k2=dot(v,v)/((D+1.)*(D+1.));float c=(sqrt(1.+k2*(1.-D*D))-k2*D)/(1.+k2);d=vec3(v*((D+c)/(D+1.)),c);}
  vec3 q=normalize(M*d);
  vec2 uv=vec2(atan(q.x,q.z)/6.28318530718+.5,.5-asin(clamp(q.y,-1.,1.))/3.14159265359);
- vec3 col=texture2D(T,uv).rgb;
+ vec3 col=clamp(CF*texture2D(T,uv).rgb,0.,1.);
  float y=dot(col,vec3(.2126,.7152,.0722));
  if(MODE>.5){gl_FragColor=vec4(y,y,y,1.);return;}
  if(GC.w>.5){
@@ -724,7 +868,7 @@ function mkTargets() {
 }
 function initGL() {
   if (!gl) { say('WebGL is not available in this browser: no preview.', 60000); return; }
-  [prog, uni] = mkProg(FS, ['T', 'LOW', 'TON', 'M', 'HW', 'D', 'G', 'MODE', 'LSZ', 'GA', 'GB', 'GC']);
+  [prog, uni] = mkProg(FS, ['T', 'LOW', 'TON', 'M', 'CF', 'HW', 'D', 'G', 'MODE', 'LSZ', 'GA', 'GB', 'GC']);
   [progDn, uniDn] = mkProg(FS_DN, ['A', 'SSZ']);
   [progTone, uniTone] = mkProg(FS_TONE, ['LOW', 'WIDE', 'WSZ', 'P', 'SH']);
   const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -750,8 +894,10 @@ function draw() {
   const t = now();
   recTick(t);
   const sh = shot(), v = viewAt(t), d = sh ? sh.curve : 0;
-  if (video.readyState >= 2 && (!video.paused || video.seeking || needUpload > 0 || !haveFrame)) {
-    // a paused picture is uploaded once, not sixty times a second
+  wantStill();
+  const stillOn = pq !== 'std' && video.paused && !video.seeking && stillT >= 0 && Math.abs(video.currentTime - stillT) < 1e-4;
+  if (video.readyState >= 2 && !stillOn && (!video.paused || video.seeking || needUpload > 0 || !haveFrame)) {
+    // a paused picture is uploaded once, not sixty times a second (it matters with the sharp preview)
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
     try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video); haveFrame = true; if (needUpload > 0) needUpload--; } catch (e) { /* frame not ready */ }
   }
@@ -764,6 +910,7 @@ function draw() {
   gl.useProgram(prog); bindTex(0, tex);
   gl.uniformMatrix3fv(uni.M, false, new Float32Array([M[0], M[3], M[6], M[1], M[4], M[7], M[2], M[5], M[8]]));
   gl.uniform2f(uni.HW, hw, hw / S.aspect); gl.uniform1f(uni.D, d); gl.uniform1i(uni.T, 0); gl.uniform1i(uni.LOW, 1); gl.uniform1i(uni.TON, 2);
+  gl.uniformMatrix3fv(uni.CF, false, stillOn && stillLvl >= 2 ? CF_STILL : CF_NONE);
   if (lowOn) {
     // luma of the view at a fixed size -> low-pass -> wide low-pass -> tone mask (as look360.mctf does at 1/8 scale)
     gl.uniform1f(uni.MODE, 1); gl.uniform1f(uni.G, 0); gl.uniform4f(uni.GC, 0, 0, 0, 0); bindTex(1, null); bindTex(2, null); pass(tg.view);
@@ -788,7 +935,7 @@ function draw() {
   pass(null, cv.width, cv.height);
   const inShot = sh && t >= sh.start - 1e-3 && t <= sh.end + 1e-3;
   $('hud').textContent = `t ${t.toFixed(2)} s   frame ${f}` + (sh ? `   shot ${inShot ? (t - sh.start).toFixed(2) + ' s in' : 'outside'}` : '') +
-    `\nyaw ${v[0].toFixed(1)}   pitch ${v[1].toFixed(1)}   fov ${v[2].toFixed(1)}` + (sh ? `   look ${showBefore ? 'off (held)' : lookLabel(sh)}` : '') +
+    `\nyaw ${v[0].toFixed(1)}   pitch ${v[1].toFixed(1)}   fov ${v[2].toFixed(1)}` + (sh ? `   look ${showBefore ? 'off (held)' : lookLabel(sh)}` : '') + (video.paused && fullOK() ? (stillOn && stillLvl >= 2 ? '   full-resolution frame' : '   (full-resolution frame coming)') : '') +
     (haveFrame ? '' : '\nloading the preview video ...');
   if ($('loop').checked && sh && !video.paused && t > sh.end) { video.pause(); seek(sh.end); }
   drawTimeline(t);
@@ -1141,7 +1288,108 @@ async function save(name) {
 }
 $('save').onclick = () => save();
 $('saveas').onclick = () => { const n = prompt('Save the plan under which file name (in the same folder)?', S.plan_name.replace(/\.json$/, '') + '_edit.json'); if (n) save(n.endsWith('.json') ? n : n + '.json'); };
+// ---------------------------------------------------------------- preview picture: standard or sharp
+const SRC_STD = '/proxy.mp4', SRC_SHARP = '/proxy_sharp.mp4';
+function setSource(kind) {
+  const t = now(), playing = S && !video.paused && haveFrame, src = kind === 'sharp' ? SRC_SHARP : SRC_STD;
+  pq = kind; try { localStorage.setItem('look360.pq', kind); } catch (e) { /* private window */ }
+  $('pq').value = kind; stillT = -1; stillLvl = 0; midWant = fullWant = -1; needUpload = 3;
+  if (video.getAttribute('src') !== src) {
+    haveFrame = false; video.src = src;
+    video.addEventListener('loadedmetadata', () => { video.playbackRate = parseFloat($('rate').value); seek(t); if (playing) video.play(); }, {once: true});
+  }
+}
+// Paused frames.  Once the video has stood still for a moment the standard frame is replaced, first
+// by the same instant of the 3840 playback copy if the clip has one (a second video element: quick),
+// then by the frame at the camera's full resolution, which the server cuts or stitches for us.
+const midOK = () => pq === 'pause' && sharpAvail;
+const fullOK = () => pq !== 'std' && S.still.available && fullBad < 2;
+function wantStill() {
+  if (pq === 'std' || !haveFrame) return;
+  const t = video.currentTime;
+  if (!video.paused || video.seeking) { stillT = -1; stillLvl = 0; midWant = fullWant = -1; clearTimeout(stillTimer); stillTimer = null; return; }
+  if (stillT >= 0 && Math.abs(t - stillT) > 1e-4) { stillT = -1; stillLvl = 0; }
+  if (stillTimer) return;
+  const mid = midOK() && stillLvl < 1 && Math.abs(t - midWant) > 1e-4;
+  const full = fullOK() && stillLvl < 2 && !fullBusy && Math.abs(t - fullWant) > 1e-4;
+  if (!mid && !full) return;
+  stillTimer = setTimeout(() => {
+    stillTimer = null;
+    if (!video.paused || video.seeking || Math.abs(video.currentTime - t) > 1e-4) return;
+    if (mid) {
+      midWant = t; if (v2.getAttribute('src') !== SRC_SHARP) v2.src = SRC_SHARP;
+      if (v2.readyState >= 1) v2.currentTime = t; else v2.addEventListener('loadedmetadata', () => { if (midWant >= 0) v2.currentTime = midWant; }, {once: true});
+    }
+    if (full) { fullWant = t; loadFull(t); }
+  }, 250);
+}
+function putStill(source, t, lvl) {
+  if (pq === 'std' || !gl || !video.paused || video.seeking || Math.abs(video.currentTime - t) > 0.02 || stillLvl >= lvl) return;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
+  try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source); stillT = video.currentTime; stillLvl = lvl; } catch (e) { /* frame not ready */ }
+}
+v2.addEventListener('seeked', () => putStill(v2, v2.currentTime, 1));
+function loadFull(t) {
+  fullBusy = true; const img = new Image(), t0 = performance.now();
+  const done = ok => {
+    fullBusy = false;
+    if (!ok) { if (++fullBad >= 2) say('Full-resolution frames could not be made for this clip; the preview stays as it is.', 8000); return; }
+    fullBad = 0; putStill(img, t, 2);
+    if (!fullAvail && !fullSlowSaid && performance.now() - t0 > 5000) {
+      fullSlowSaid = true;
+      say('Full-resolution frames are stitched from the camera file one at a time for now. Choosing "sharp playback as well" in the preview menu prepares the clip once; after that they appear at once.', 12000);
+    }
+  };
+  img.onload = () => { if (img.decode) img.decode().then(() => done(true), () => done(true)); else done(true); };
+  img.onerror = () => done(false);
+  img.src = `/api/still?t=${t.toFixed(4)}&w=${Math.min(S.still.w, maxTex)}`;
+}
+function sharpNote(st) {
+  sharpAvail = st.available; fullAvail = st.full;
+  $('pq').options[2].textContent = 'preview: sharp playback as well' + (st.available ? '' : ' (prepare the clip first)');
+  $('pqstat').textContent = st.state === 'running' ? `preparing the sharp preview: ${st.stage}` + (st.progress ? ' ' + st.progress.replace(/^.*?(\d+%).*$/, '$1') : '') + ` (${Math.round(st.seconds / 60)} of about ${st.minutes} min)`
+    : (st.state === 'failed' ? 'sharp preview failed: ' + st.error : '');
+}
+function pollSharp() {
+  clearInterval(sharpPoll);
+  const tick = async () => {
+    try {
+      const st = await api('/api/sharp'); sharpNote(st);
+      if (st.available && st.full) { clearInterval(sharpPoll); if (pqWant) { setSource(pqWant); pqWant = null; say('The sharp preview is ready.'); } }
+      else if (st.state !== 'running') clearInterval(sharpPoll);
+    } catch (e) { /* server gone */ }
+  };
+  tick(); sharpPoll = setInterval(tick, 2000);
+}
+$('pq').onchange = async () => {
+  const kind = $('pq').value;
+  if (kind === 'pause' && !S.still.available) { $('pq').value = pq; say('Full-resolution frames are not available for this clip (dive-case footage).', 6000); return; }
+  if (kind !== 'sharp') { pqWant = null; setSource(kind); return; }
+  try {
+    const st = await api('/api/sharp');
+    if (st.available) { setSource(kind); return; }
+    $('pq').value = pq;
+    if (st.state !== 'running') {
+      if (!confirm(`Prepare this clip for a sharp preview?\n\nThe whole clip is stitched once from the camera file at full resolution (${S.still.w}x${S.still.h}) and a ${st.size[0]}x${st.size[1]} copy is made for playback: about ${st.minutes} minutes or more, and roughly 10 MB of disk per second of clip. You can keep editing meanwhile; afterwards paused frames appear at full resolution within a second or two.`)) return;
+      await api('/api/sharp', {});
+    }
+    pqWant = kind; pollSharp();
+  } catch (e) { $('pq').value = pq; say('Sharp preview: ' + e.message, 6000); }
+};
 ['seeked', 'loadeddata', 'canplay'].forEach(n => video.addEventListener(n, () => { needUpload = 3; }));
+// a browser that decodes the sharp picture in software may not keep up: say so once instead of stuttering silently
+let pbq = null, sharpWarned = false;
+setInterval(() => {
+  if (!S || pq !== 'sharp' || video.paused || video.seeking || sharpWarned) { pbq = null; return; }
+  const q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : {droppedVideoFrames: 0, totalVideoFrames: 0};
+  const cur = {d: q.droppedVideoFrames, n: q.totalVideoFrames, t: video.currentTime, w: performance.now()};
+  if (pbq && cur.w - pbq.w > 2000 && cur.t > pbq.t) {
+    const speed = (cur.t - pbq.t) / ((cur.w - pbq.w) / 1000) / (video.playbackRate || 1);
+    const dropped = cur.n > pbq.n ? (cur.d - pbq.d) / (cur.n - pbq.n) : 0;
+    if (speed < 0.7 || dropped > 0.3) { sharpWarned = true; say('The sharp picture is not playing in real time on this computer right now. Set "preview" to "full resolution when paused": it plays from the standard picture and shows the full-resolution frame whenever you stop.', 12000); }
+  }
+  pbq = cur;
+}, 3000);
 
 let polling = null;
 async function render(only) {
@@ -1175,7 +1423,14 @@ async function start() {
   buildGradeUI();
   const buf = await (await fetch('/api/rotations')).arrayBuffer(); rot = new Float32Array(buf);
   if (!S.has_gyro) say('This clip has no gyro track: the preview is in camera coordinates.', 6000);
-  video.src = '/proxy.mp4';
+  let want = null; try { want = localStorage.getItem('look360.pq'); } catch (e) { /* private window */ }
+  sharpNote(S.sharp); if (gl) maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+  pq = ['std', 'pause', 'sharp'].includes(want) ? want : 'pause';
+  if (pq === 'sharp' && !S.sharp.available) pq = 'pause';
+  if (pq === 'pause' && !S.still.available) pq = 'std';
+  $('pq').value = pq;
+  if (S.sharp.state === 'running') pollSharp();
+  video.src = pq === 'sharp' ? SRC_SHARP : SRC_STD;
   video.addEventListener('loadedmetadata', () => { const sh = shot(); seek(sh ? sh.start : 0); }, {once: true});
   fitCanvas(); refresh(); pollJob(); draw();
 }

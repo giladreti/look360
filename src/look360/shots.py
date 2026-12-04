@@ -62,8 +62,8 @@ from .media import MediaInfo, inspect
 from .fog import estimate_fog_tables
 from .mctf import Finish, mctf_graph
 from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC, DEFAULT_DIVE_WATER_FOV,
-                     DiveSpec, RollingShutter, dive_fill_taps, dive_filter_graph, encoder, flow_filter_graph,
-                     run_gpu_ffmpeg, stitch_one, v_fov, view_half_width)
+                     DiveSpec, RollingShutter, _color_range, dive_fill_taps, dive_filter_graph, encoder,
+                     flow_filter_graph, run_gpu_ffmpeg, stitch_one, v_fov, view_half_width)
 from .util import (
     VAAPI_DEV,
     LookError,
@@ -1224,6 +1224,56 @@ def reframe_direct(insv: Path, shot: Shot, out: Path, dive: DiveSpec | None = No
                                 crf=crf, chosen_enc=chosen_enc, audio=audio,
                                 temporal_fill=temporal_fill, finish=finish,
                                 show_progress=show_progress)
+
+
+def sphere_size(insv: Path) -> tuple[int, int]:
+    """Size of the stitched sphere at the lenses' own resolution (5760x2880 for a 5.7K X4 clip)."""
+    info = inspect(insv)
+    if info.kind == "dual2":
+        return even(info.width * 2), even(info.height)
+    return even(info.width), even(info.width // 2)
+
+
+def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, quality: int = 3,
+                 matrix: str = "bt601") -> Path:
+    """One frame of the stitched sphere (equirect) straight from a bare-lens camera file, as a
+    JPEG: the frame nearest ``t`` through the factory-calibrated seam-flow stitch of a direct
+    render, at the lenses' full resolution unless ``width`` asks for less.  Only that frame's
+    neighbourhood is decoded and seam-solved, so it takes seconds wherever it lies in the clip.
+    ``matrix="bt709"`` leaves the picture in the camera's own YCbCr matrix instead of converting
+    it to the one a JPEG is read with (for a reader that undoes that itself)."""
+    info = inspect(insv)
+    calib = parse_insv_calibration(insv)
+    if calib is None:
+        raise LookError(f"{insv.name}: no factory lens calibration (Record 0x0101)")
+    pts, kf_pts = video_frame_index(insv)
+    if len(pts) < 2:
+        raise LookError(f"{insv.name}: cannot read video frame timestamps")
+    f = min(len(pts) - 1, _nearest_frame(pts, t))
+    seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f, lead=0)
+    full_w, _ = sphere_size(insv)
+    w = full_w if not width else max(1024, min(full_w, even(width)))
+    h = even(w // 2)
+    # a JPEG is read as full-range BT.601; the lenses are BT.709 in their own range
+    rng = "full" if _color_range(insv) == "pc" else "limited"
+    out_matrix = "bt709" if matrix == "bt709" else "bt601"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as td:
+        def build(zero_copy: bool) -> list:
+            node, in_opts = flow_filter_graph(Path(td), insv, info, calib, w=w, h=h, n_frames=1, pts=pts,
+                                              frame_base=f, skip=skip, zero_copy=zero_copy, quiet=True)
+            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                   "-init_hw_device", f"vaapi=va:{VAAPI_DEV}", "-init_hw_device", "opencl=ocl@va",
+                   "-filter_hw_device", "ocl"] + in_opts
+            if seek_t > 0.0:
+                cmd += ["-ss", f"{seek_t:.6f}"]
+            return cmd + ["-i", str(insv), "-filter_complex",
+                          f"{node},hwdownload,format=nv12,scale=in_range={rng}:out_range=full:"
+                          f"in_color_matrix=bt709:out_color_matrix={out_matrix},format=yuvj420p[o]",
+                          "-map", "[o]", "-frames:v", "1", "-q:v", str(int(quality)), "-f", "image2", str(out)]
+
+        run_gpu_ffmpeg(build, stage="stitching one frame", n_frames=1, fps=info.fps or 30.0, show=False)
+    return out
 
 
 def join_clips(clips: list[Path], out: Path, fades: list[tuple[float, float]] | None = None) -> Path:
