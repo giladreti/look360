@@ -7,10 +7,11 @@ from pathlib import Path
 
 from . import __version__
 from .fog import FOG_STRENGTH
+from .mctf import Finish
 from .media import MediaInfo, inspect, paired_proxy, resolve_card_path
 from .plan import make_plan, summarise
 from .render import sheet_png, still_png, view_png
-from .shots import (Shot, ensure_plan_master, load_plan, parse_shot, plan_direct_insv, reframe,
+from .shots import (Shot, ensure_plan_master, join_clips, load_plan, parse_shot, plan_direct_insv, reframe,
                     render_plan, save_plan, verify_stability)
 from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC,
                      DEFAULT_DIVE_WATER_FOV, MASTER_SIZE,
@@ -228,6 +229,13 @@ def cmd_render(args):
               f"[dx={st['flow_dx']:.2f} dy={st['flow_dy']:.2f} dr={st['flow_dr']:.3f} "
               f"edge_div={st['edge_div']:.2f} black={st['black_borders']} "
               f"jerk={st['mean_jerk']:.2f}]")
+    if args.join and results:
+        raw = plan.get("shots", [])
+        fades = [(f.fade_in, f.fade_out) for f in
+                 (Finish.from_plan(plan, raw[i] if i < len(raw) and isinstance(raw[i], dict) else None)
+                  for i in range(len(results)))]
+        film = join_clips([p for p, _ in results], Path(args.join), fades)
+        print(f"joined {len(results)} shots -> {film}   (picture copied, not re-encoded)")
     if direct is not None:
         print(f"done: {len(results)} clips straight from {direct}")
     else:
@@ -435,6 +443,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "if missing, then reframe it (implies --from-master)")
     p.add_argument("--force-stitch", action="store_true",
                    help="force re-stitching plan['master'] before rendering (implies --from-master)")
+    p.add_argument("--join", metavar="FILM.mp4",
+                   help="also join the rendered shots into one film (picture stream-copied; sound faded "
+                        "like each shot's own \"fade\")")
     p.add_argument("--denoise", type=int, default=None, metavar="N",
                    help="direct renders: clean up the camera encoder's ripple / block / mush with a "
                         "motion-compensated filter over N frames on each side (2 is a good value, 0 = off); "

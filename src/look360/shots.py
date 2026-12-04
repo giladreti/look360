@@ -1226,6 +1226,51 @@ def reframe_direct(insv: Path, shot: Shot, out: Path, dive: DiveSpec | None = No
                                 show_progress=show_progress)
 
 
+def join_clips(clips: list[Path], out: Path, fades: list[tuple[float, float]] | None = None) -> Path:
+    """Join rendered shots into one film **without re-encoding the picture** (concat demuxer, stream
+    copy -- the shots must come from the same render settings).  Each shot's sound is cut to the
+    length of its picture and faded like the picture (``fades``: ``(in_s, out_s)`` per shot, as
+    rendered by the shots' own ``"fade"``), then encoded once; shots without sound give a silent film.
+    """
+    clips = [Path(c) for c in clips]
+    if not clips:
+        raise LookError("nothing to join")
+    fades = list(fades or []) + [(0.0, 0.0)] * len(clips)
+    durs, has_audio = [], []
+    for c in clips:
+        meta = ffprobe(c)
+        v = next((s for s in meta.get("streams", []) if s.get("codec_type") == "video"), None)
+        if v is None:
+            raise LookError(f"{c.name}: no video stream")
+        durs.append(float(v.get("duration") or meta.get("format", {}).get("duration") or 0.0))
+        has_audio.append(any(s.get("codec_type") == "audio" for s in meta.get("streams", [])))
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as td:
+        lst = Path(td) / "list.txt"
+        quote = "'\\''"                                    # a single quote inside a concat list entry
+        lst.write_text("".join("file '" + str(c.resolve()).replace("'", quote) + "'\n" for c in clips))
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst)]
+        if all(has_audio):
+            parts = []
+            for i, (c, d, (fi, fo)) in enumerate(zip(clips, durs, fades)):
+                cmd += ["-vn", "-i", str(c)]
+                chain = f"[{i + 1}:a]apad,atrim=end={d:.6f},asetpts=PTS-STARTPTS"
+                if fi > 0.0:
+                    chain += f",afade=t=in:st=0:d={fi:.3f}"
+                if fo > 0.0:
+                    chain += f",afade=t=out:st={max(0.0, d - fo):.6f}:d={fo:.3f}"
+                parts.append(chain + f"[a{i}]")
+            parts.append("".join(f"[a{i}]" for i in range(len(clips))) + f"concat=n={len(clips)}:v=0:a=1[a]")
+            cmd += ["-filter_complex", ";".join(parts), "-map", "0:v", "-c:v", "copy", "-map", "[a]",
+                    "-c:a", "aac", "-b:a", "192k"]
+        else:
+            cmd += ["-map", "0:v", "-c:v", "copy", "-an"]
+        cmd += ["-movflags", "+faststart", str(out)]
+        run(cmd)
+    return out
+
+
 def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int | None = None,
                 out_h: int | None = None, aspect: str | None = None,
                 crf: int = 18, preset: str = "medium",
