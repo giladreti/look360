@@ -33,7 +33,7 @@ from pathlib import Path
 
 from .fog import FOG_STRENGTH
 from .stitch import VIEW_DIR_CL
-from .util import even
+from .util import LookError, even
 
 MCTF_RADIUS = 2              # neighbour frames on each side
 MCTF_H_LUMA = 0.0165         # neighbourhood difference (luma, 0..1) at which a candidate's weight is 1/e
@@ -42,6 +42,115 @@ MCTF_H_CHROMA = 0.014        # the same for chroma
 MCTF_SHADOW = 1.0            # extra tolerance in the shadows: x (1 + SHADOW * (1 - luma)^2)
 MCTF_FALLOFF = 0.85          # weight of each further frame of temporal distance
 MCTF_WORK_SCALE = 2.0 / 3.0  # working picture relative to the delivery size
+
+# ---- the look: named colour filters ("look") and the hand controls ("grade")
+GRADE_NEUTRAL = {
+    "black": 0.0,        # input luma (0..1 of the legal range) mapped to black
+    "white": 1.0,        # input luma mapped to white
+    "gamma": 1.0,        # mid-tone gamma on the luma alone (>1 brightens; colours are left as they are)
+    "brightness": 0.0,   # mid-tone brightness, -1..1 (the curve of gamma 2^brightness, colour follows)
+    "contrast": 0.0,     # S-curve around mid grey, -1..1
+    "saturation": 1.0,
+    "warmth": 0.0,       # + warmer (towards orange), - cooler; in chroma units of 1/255
+    "tint": 0.0,         # + magenta, - green
+    "shadows": 0.0,      # + opens up dark areas, - deepens them (-1..1)
+    "highlights": 0.0,   # - pulls bright areas down (recovers sky and cloud), + lifts them (-1..1)
+    "clarity": 0.0,      # local contrast against the low-pass picture
+    "sharpen": 0.0,      # unsharp mask amount
+}
+GRADE_KEYS = tuple(GRADE_NEUTRAL)
+GRADE_LIMITS = {
+    "black": (0.0, 0.45), "white": (0.55, 1.0), "gamma": (0.2, 5.0), "brightness": (-2.0, 2.0),
+    "contrast": (-1.0, 1.0), "saturation": (0.0, 4.0), "warmth": (-60.0, 60.0), "tint": (-60.0, 60.0),
+    "shadows": (-1.0, 1.0), "highlights": (-1.0, 1.0), "clarity": (0.0, 2.0), "sharpen": (0.0, 3.0),
+}
+# Named looks: a complete set of grade values (whatever a look does not name is neutral).
+# "original" is the picture as the camera recorded it.
+LOOKS: dict[str, dict[str, float]] = {
+    "original": {},
+    "hdr": {"shadows": 0.6, "highlights": -0.5, "clarity": 0.3, "contrast": 0.1, "saturation": 1.2, "sharpen": 0.1},
+    "bw": {"saturation": 0.0, "contrast": 0.35, "clarity": 0.25, "sharpen": 0.2},
+}
+LOOK_TITLES = {"original": "Original", "hdr": "HDR", "bw": "B&W"}
+_LOOK_ALIASES = {"b&w": "bw", "b+w": "bw", "blackwhite": "bw", "black-and-white": "bw", "blackandwhite": "bw",
+                 "mono": "bw", "monochrome": "bw", "grey": "bw", "gray": "bw",
+                 "none": "original", "off": "original", "neutral": "original", "camera": "original"}
+TONE_WIDE_LEVELS = 3         # the tone mask is a low-pass this many halvings below the 1/8-scale picture
+TONE_RANGE = 0.12            # luma difference (0..1) at which the mask stops reaching across an edge
+TONE_CHROMA_FOLLOW = 0.7     # how far the colour follows a brightness change (1 = same factor as the luma)
+TONE_GAIN_SPAN = 4.0         # the chroma gain crosses the plane bridge as 128 + 255 * log2(gain) / SPAN
+LOW_TARGET = 480             # long side of the low-pass picture clarity and the tone mask work against
+
+
+def look_name(name) -> str:
+    """Canonical name of a look (``"hdr"``, ``"bw"``, ``"original"``); raises on an unknown one."""
+    key = str(name).strip().lower().replace(" ", "").replace("_", "-")
+    key = _LOOK_ALIASES.get(key, key)
+    if key not in LOOKS:
+        raise LookError(f"unknown look '{name}' (available: {', '.join(LOOKS)})")
+    return key
+
+
+def look_values(name=None) -> dict[str, float]:
+    """All grade values of a look (neutral when ``name`` is empty)."""
+    vals = dict(GRADE_NEUTRAL)
+    if name:
+        vals.update(LOOKS[look_name(name)])
+    return vals
+
+
+def grade_value(key: str, value) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise LookError(f"grade '{key}': not a number: {value!r}") from None
+    if v != v:
+        raise LookError(f"grade '{key}': not a number")
+    lo, hi = GRADE_LIMITS[key]
+    return min(hi, max(lo, v))
+
+
+def parse_grade(text) -> dict[str, float]:
+    """``"brightness=0.2,contrast=0.3"`` (or a list of such strings, or a dict) -> grade values."""
+    if isinstance(text, dict):
+        items = list(text.items())
+    else:
+        parts = [text] if isinstance(text, str) else list(text or [])
+        items = []
+        for part in parts:
+            for piece in str(part).replace(";", ",").split(","):
+                if not piece.strip():
+                    continue
+                if "=" not in piece:
+                    raise LookError(f"grade setting '{piece.strip()}': expected NAME=VALUE")
+                k, v = piece.split("=", 1)
+                items.append((k.strip().lower(), v.strip()))
+    out = {}
+    for k, v in items:
+        if k not in GRADE_NEUTRAL:
+            raise LookError(f"unknown grade setting '{k}' (available: {', '.join(GRADE_KEYS)})")
+        out[k] = grade_value(k, v)
+    return out
+
+
+def grade_values(plan: dict, shot_extra: dict | None = None, *, look=None, grade=None) -> tuple[str, dict[str, float]]:
+    """The look in force for a shot: ``(look name or "", all grade values)``.
+
+    Read in this order, later entries winning: the plan's ``"look"`` and ``"grade"``, the shot's,
+    then the overrides ``look`` / ``grade`` (the command line).  A ``"look"`` starts from that
+    look's values and drops everything set before it; a ``"grade"`` changes single values."""
+    name, vals = "", dict(GRADE_NEUTRAL)
+    for src in (plan or {}, shot_extra or {}, {"look": look, "grade": grade}):
+        lk = src.get("look")
+        if lk:
+            name = look_name(lk)
+            vals = look_values(name)
+        g = src.get("grade")
+        if isinstance(g, dict):
+            for k in GRADE_KEYS:
+                if k in g and g[k] is not None:
+                    vals[k] = grade_value(k, g[k])
+    return name, vals
 
 
 def _ring(radius: float, n: int, phase: float = 0.0) -> list[tuple[float, float]]:
@@ -63,10 +172,13 @@ class Finish:
     black: float = 0.0               # input luma (0..1 of the legal range) mapped to black
     white: float = 1.0               # input luma mapped to white
     gamma: float = 1.0               # mid-tone gamma (>1 brightens)
-    contrast: float = 0.0            # S-curve strength around mid grey (0..1)
+    brightness: float = 0.0          # mid-tone brightness (-1..1), colour follows
+    contrast: float = 0.0            # S-curve strength around mid grey (-1..1)
     saturation: float = 1.0
     warmth: float = 0.0              # + warmer (towards orange), - cooler; in chroma units of 1/255
     tint: float = 0.0                # + magenta, - green
+    shadows: float = 0.0             # + opens up dark areas (-1..1)
+    highlights: float = 0.0          # - pulls bright areas down (-1..1)
     clarity: float = 0.0             # local contrast against the 1/8-scale picture
     sharpen: float = 0.0             # unsharp mask amount
     fade_in: float = 0.0             # seconds
@@ -87,9 +199,13 @@ class Finish:
 
     @property
     def grades(self) -> bool:
-        return (self.black, self.white, self.gamma, self.contrast, self.saturation, self.warmth, self.tint,
-                self.clarity, self.sharpen, self.fade_in, self.fade_out) != (0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0,
-                                                                             0.0, 0.0, 0.0, 0.0)
+        return (any(getattr(self, k) != v for k, v in GRADE_NEUTRAL.items())
+                or (self.fade_in, self.fade_out) != (0.0, 0.0))
+
+    @property
+    def tone(self) -> bool:
+        """Whether the area-wise tone controls are in use (they need the tone mask and its chroma gain)."""
+        return (self.brightness, self.shadows, self.highlights) != (0.0, 0.0, 0.0)
 
     def work_size(self, w: int, h: int) -> tuple[int, int]:
         """Size the shot is stitched and cleaned at before the finishing kernel enlarges it."""
@@ -98,20 +214,16 @@ class Finish:
         return max(16, 16 * round(w * MCTF_WORK_SCALE / 16)), max(16, 16 * round(h * MCTF_WORK_SCALE / 16))
 
     @classmethod
-    def from_plan(cls, plan: dict, shot_extra: dict | None = None) -> "Finish":
-        cfg: dict = {}
+    def from_plan(cls, plan: dict, shot_extra: dict | None = None, *, look=None, grade=None) -> "Finish":
+        """Settings of a shot from the plan and the shot's own keys; ``look`` / ``grade`` override
+        both (see :func:`grade_values`)."""
+        cfg: dict = dict(grade_values(plan, shot_extra, look=look, grade=grade)[1])
         for src in (plan, shot_extra or {}):
             d = src.get("denoise")
             if d is not None:
                 cfg["denoise"] = MCTF_RADIUS if d is True else int(d or 0)
             if src.get("denoise_strength") is not None:
                 cfg["strength"] = float(src["denoise_strength"])
-            g = src.get("grade")
-            if isinstance(g, dict):
-                for k in ("black", "white", "gamma", "contrast", "saturation", "warmth", "tint", "clarity",
-                          "sharpen"):
-                    if k in g:
-                        cfg[k] = float(g[k])
             f = src.get("fade")
             if isinstance(f, (list, tuple)) and len(f) == 2:
                 cfg["fade_in"], cfg["fade_out"] = float(f[0]), float(f[1])
@@ -555,7 +667,8 @@ _FINISH = r"""
 #define FADE_OUT @FADE_OUT@
 #define Y_LO 0.06274510f
 #define Y_SPAN 0.85882353f
-
+#define TONE @TONE@
+@TONE_COMMON@
 inline float fade_gain(unsigned int index) {
     float g = 1.0f;
     if (FADE_IN > 0.5f) g = min(g, ((float)index + 1.0f) / FADE_IN);
@@ -594,9 +707,11 @@ inline float4 sample_cubic(__read_only image2d_t img, float2 uv, int2 ssz) {
 
 // Delivery pass on limited-range video: the working picture ``src`` enlarged to the output size
 // (Catmull-Rom), unsharp mask and local contrast on the luma, tone curve, saturation / white
-// balance on the chroma, fades.  ``low`` is the 1/8-scale working picture.
+// balance on the chroma, fades.  ``low`` is the 1/8-scale working picture; with the tone controls
+// in use ``tone`` is the image written by ``tone_map`` (brightness of the surroundings in the top
+// left quadrant of its luma plane, the chroma gain in its chroma planes).
 __kernel void finish(__write_only image2d_t dst, unsigned int index, __read_only image2d_t src,
-                     __read_only image2d_t low)
+                     __read_only image2d_t low@TONE_ARG@)
 {
     const sampler_t lin = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
     int2 loc = (int2)(get_global_id(0), get_global_id(1));
@@ -607,8 +722,14 @@ __kernel void finish(__write_only image2d_t dst, unsigned int index, __read_only
     float2 uv = ((float2)((float)loc.x, (float)loc.y) + 0.5f) / (float2)((float)dsz.x, (float)dsz.y);
     float4 c = clamp(sample_cubic(src, uv, ssz), 0.0f, 1.0f);
     if (dsz.x < OUT_W) {
-        float u = 0.50196078f + ((c.x - 0.50196078f) * SATURATION + OFF_U) * g;
-        float v = 0.50196078f + ((c.y - 0.50196078f) * SATURATION + OFF_V) * g;
+#if TONE
+        // the colour follows what the tone controls do to the brightness around this pixel
+        float sat = SATURATION * exp2((read_imagef(tone, lin, uv).x - 0.50196078f) * TONE_GAIN_SPAN);
+#else
+        const float sat = SATURATION;
+#endif
+        float u = 0.50196078f + ((c.x - 0.50196078f) * sat + OFF_U) * g;
+        float v = 0.50196078f + ((c.y - 0.50196078f) * sat + OFF_V) * g;
         write_imagef(dst, loc, (float4)(clamp(u, 0.0f, 1.0f), clamp(v, 0.0f, 1.0f), 0.0f, 1.0f));
         return;
     }
@@ -633,6 +754,21 @@ __kernel void finish(__write_only image2d_t dst, unsigned int index, __read_only
     }
     float t = clamp((y - Y_LO) / Y_SPAN, 0.0f, 1.0f);
     t = clamp((t - BLACK) / (WHITE - BLACK), 0.0f, 1.0f);
+#if TONE
+    {
+        // brightness of the surroundings, read smoothly (four bilinear taps half a texel apart)
+        int2 tsz = get_image_dim(tone);
+        float2 tt = 1.0f / (float2)((float)tsz.x, (float)tsz.y);
+        float2 q = uv * 0.5f;
+        float2 qlo = 0.5f * tt;
+        float2 qhi = (float2)(0.5f, 0.5f) - 0.5f * tt;
+        float m = 0.25f * (read_imagef(tone, lin, clamp(q + (float2)(-0.5f, -0.5f) * tt, qlo, qhi)).x
+                         + read_imagef(tone, lin, clamp(q + (float2)(0.5f, -0.5f) * tt, qlo, qhi)).x
+                         + read_imagef(tone, lin, clamp(q + (float2)(-0.5f, 0.5f) * tt, qlo, qhi)).x
+                         + read_imagef(tone, lin, clamp(q + (float2)(0.5f, 0.5f) * tt, qlo, qhi)).x);
+        t = pow(t, tone_exp(m));
+    }
+#endif
     t = pow(t, INV_GAMMA);
     // S-curve around mid grey, end points fixed
     float s = t * t * (3.0f - 2.0f * t);
@@ -640,6 +776,106 @@ __kernel void finish(__write_only image2d_t dst, unsigned int index, __read_only
     write_imagef(dst, loc, (float4)(Y_LO + Y_SPAN * t * g, 0.0f, 0.0f, 1.0f));
 }
 """
+
+_TONE_COMMON = r"""
+#define SHADOWS @SHADOWS@
+#define HIGHLIGHTS @HIGHLIGHTS@
+#define TONE_GAIN_SPAN @GAIN_SPAN@
+
+// Luma code -> 0..1 between the black and the white point
+inline float tone_norm(float y) {
+    float t = clamp((y - Y_LO) / Y_SPAN, 0.0f, 1.0f);
+    return clamp((t - BLACK) / (WHITE - BLACK), 0.0f, 1.0f);
+}
+
+// Exponent the shadow / highlight controls give a pixel whose surroundings have the brightness
+// ``m`` (0..1): below 1 in dark areas when the shadows are opened, above 1 in bright ones when
+// the highlights are pulled down.  Black and white themselves stay where they are.
+inline float tone_exp(float m) {
+    float ws = clamp(1.0f - m / 0.55f, 0.0f, 1.0f);
+    float wh = clamp((m - 0.45f) / 0.55f, 0.0f, 1.0f);
+    return exp2(-(SHADOWS * ws * ws + HIGHLIGHTS * wh * wh));
+}
+"""
+
+_TONE = r"""
+#define BLACK @BLACK@
+#define WHITE @WHITE@
+#define Y_LO 0.06274510f
+#define Y_SPAN 0.85882353f
+#define LW @LW@
+#define LH @LH@
+#define BRIGHT_EXP @BRIGHT_EXP@
+#define TONE_RANGE @RANGE@
+#define CHROMA_FOLLOW @FOLLOW@
+@TONE_COMMON@
+// Tone mask and chroma gain for the finishing kernel, at the scale of the low-pass picture ``low``
+// (LW x LH).  The output is 2 LW x 2 LH; its luma plane holds
+//   left half  (top):  m, the brightness of each pixel's surroundings -- the much wider low-pass
+//                      ``wide``, enlarged with weights that fall off across a brightness edge (joint
+//                      bilateral upsampling against ``low``), so a dark slope next to a bright sky
+//                      is judged by the slope and not by a mixture of both: no wide halo;
+//   right half (top):  how much the colour should follow, 128 + 255 * log2(gain) / TONE_GAIN_SPAN.
+// The chroma pass of ``finish`` cannot read a luma plane, so the right half is copied into the
+// chroma planes on the CPU (the image is tiny).
+__kernel void tone_map(__write_only image2d_t dst, unsigned int index, __read_only image2d_t low,
+                       __read_only image2d_t wide)
+{
+    const sampler_t nst = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;
+    int2 loc = (int2)(get_global_id(0), get_global_id(1));
+    int2 dsz = get_image_dim(dst);
+    if (loc.x >= dsz.x || loc.y >= dsz.y) return;
+    if (dsz.x < 2 * LW || loc.y >= LH) {
+        write_imagef(dst, loc, (float4)(0.50196078f, 0.50196078f, 0.0f, 1.0f));
+        return;
+    }
+    int2 p = (int2)(loc.x < LW ? loc.x : loc.x - LW, loc.y);
+    float t8 = tone_norm(read_imagef(low, nst, p).x);
+    int2 wsz = get_image_dim(wide);
+    float2 wp = ((float2)((float)p.x, (float)p.y) + 0.5f) / (float2)((float)LW, (float)LH)
+              * (float2)((float)wsz.x, (float)wsz.y) - 0.5f;
+    float2 fl = floor(wp);
+    float2 fr = wp - fl;
+    int2 b = (int2)((int)fl.x, (int)fl.y);
+    float bx[4], by[4];
+    bx[0] = (1.0f - fr.x) * (1.0f - fr.x) * (1.0f - fr.x) / 6.0f;
+    bx[1] = (3.0f * fr.x * fr.x * fr.x - 6.0f * fr.x * fr.x + 4.0f) / 6.0f;
+    bx[2] = (-3.0f * fr.x * fr.x * fr.x + 3.0f * fr.x * fr.x + 3.0f * fr.x + 1.0f) / 6.0f;
+    bx[3] = fr.x * fr.x * fr.x / 6.0f;
+    by[0] = (1.0f - fr.y) * (1.0f - fr.y) * (1.0f - fr.y) / 6.0f;
+    by[1] = (3.0f * fr.y * fr.y * fr.y - 6.0f * fr.y * fr.y + 4.0f) / 6.0f;
+    by[2] = (-3.0f * fr.y * fr.y * fr.y + 3.0f * fr.y * fr.y + 3.0f * fr.y + 1.0f) / 6.0f;
+    by[3] = fr.y * fr.y * fr.y / 6.0f;
+    float acc = 0.0f, wsum = 0.0f;
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            int2 q = clamp(b + (int2)(i - 1, j - 1), (int2)(0, 0), wsz - 1);
+            float v = tone_norm(read_imagef(wide, nst, q).x);
+            float d = (v - t8) / TONE_RANGE;
+            float w = bx[i] * by[j] * (exp(-d * d) + 0.02f);
+            acc += w * v;
+            wsum += w;
+        }
+    }
+    float m = acc / wsum;
+    if (loc.x < LW) {
+        write_imagef(dst, loc, (float4)(m, 0.0f, 0.0f, 1.0f));
+        return;
+    }
+    // luma goes t -> t^e (shadows / highlights, then brightness); the chroma follows part of the way
+    float e = tone_exp(m) * BRIGHT_EXP;
+    float lg = clamp(CHROMA_FOLLOW * (e - 1.0f) * log2(max(t8, 0.04f)), -1.6f, 1.6f);
+    write_imagef(dst, loc, (float4)(0.50196078f + lg / TONE_GAIN_SPAN, 0.0f, 0.0f, 1.0f));
+}
+"""
+
+
+def low_sizes(w: int, h: int) -> list[tuple[int, int]]:
+    """Sizes of the halvings that take a ``w`` x ``h`` picture to the low-pass picture clarity and
+    the tone mask work against (~``LOW_TARGET`` px on the long side: three halvings at 4K, two at
+    1080p), so that a look means the same at every delivery size."""
+    n = min(4, max(1, round(math.log2(max(w, h) / LOW_TARGET))))
+    return [(max(2, even(w >> k)), max(2, even(h >> k))) for k in range(1, n + 1)]
 
 
 def _world_rows(world_mats) -> str:
@@ -672,7 +908,7 @@ def mctf_graph(
     l1 = (even(w // 2), even(h // 2))
     l2 = (even(w // 4), even(h // 4))
     radius = max(0, int(fin.denoise))
-    need_low = fin.clarity > 0.0
+    need_low = fin.clarity > 0.0 or fin.tone
     cur = src
 
     def sub(text: str, table: dict[str, str]) -> str:
@@ -775,16 +1011,48 @@ def mctf_graph(
         low_label = "mc_low" if need_low else None
 
     if fin.grades or (out_w, out_h) != (w, h):
+        low_size = (gw, gh)
         if need_low and low_label is None:
             dn_path.write_text(_MCTF_DN)
+            sizes = low_sizes(w, h)
             lines.append(f"[{cur}]split=2[fi_c][fi_p]")
-            lines.append(f"[fi_p]{dn(l1)},{dn(l2)},{dn((gw, gh))}[fi_low]")
-            cur, low_label = "fi_c", "fi_low"
+            lines.append(f"[fi_p]{','.join(dn(sz) for sz in sizes)}[fi_low]")
+            cur, low_label, low_size = "fi_c", "fi_low", sizes[-1]
+        bright_exp = 2.0 ** (-fin.brightness)
+        inv_gamma = 1.0 / max(0.1, fin.gamma)
+        if fin.brightness != 0.0:
+            inv_gamma *= bright_exp
+        tone_common = sub(_TONE_COMMON, {
+            "SHADOWS": f"{fin.shadows:.6f}f", "HIGHLIGHTS": f"{fin.highlights:.6f}f",
+            "GAIN_SPAN": f"{TONE_GAIN_SPAN:.4f}f"})
+        tone_label = None
+        if fin.tone:
+            # tone mask + chroma gain at the low-pass scale; the gain reaches the chroma pass through
+            # the plane bridge (as the motion vectors of the clean-up do)
+            lw, lh = low_size
+            tone_path = td / "tone.cl"
+            tone_path.write_text(sub(_TONE, {
+                "TONE_COMMON": tone_common, "BLACK": f"{fin.black:.6f}f", "WHITE": f"{fin.white:.6f}f",
+                "LW": str(lw), "LH": str(lh), "BRIGHT_EXP": f"{bright_exp:.6f}f",
+                "RANGE": f"{TONE_RANGE:.4f}f", "FOLLOW": f"{TONE_CHROMA_FOLLOW:.4f}f"}))
+            wide, sz = [], low_size
+            for _ in range(TONE_WIDE_LEVELS):
+                sz = (max(2, even(sz[0] // 2)), max(2, even(sz[1] // 2)))
+                wide.append(dn(sz))
+            lines.append(f"[{low_label}]split=3[fi_la][fi_lb][fi_lc]")
+            lines.append(f"[fi_lc]{','.join(wide)}[fi_wide]")
+            lines.append(f"[fi_lb][fi_wide]program_opencl=source={tone_path}:kernel=tone_map:inputs=2"
+                         f":size={2 * lw}x{2 * lh},hwdownload,format=nv12,extractplanes=y,split=2[fi_ty][fi_tg]")
+            lines.append(f"[fi_tg]crop={lw}:{lh}:{lw}:0,split=2[fi_tu][fi_tv]")
+            lines.append("[fi_ty][fi_tu][fi_tv]mergeplanes=0x001020:yuv420p,format=nv12,hwupload[fi_tone]")
+            low_label, tone_label = "fi_la", "fi_tone"
         fin_path = td / "finish.cl"
         fin_path.write_text(sub(_FINISH, {
             "OUT_W": str(out_w), "N_FRAMES": str(n_frames),
+            "TONE": "1" if tone_label else "0", "TONE_COMMON": tone_common if tone_label else "",
+            "TONE_ARG": ", __read_only image2d_t tone" if tone_label else "",
             "BLACK": f"{fin.black:.6f}f", "WHITE": f"{fin.white:.6f}f",
-            "INV_GAMMA": f"{1.0 / max(0.1, fin.gamma):.6f}f", "CONTRAST": f"{fin.contrast:.6f}f",
+            "INV_GAMMA": f"{inv_gamma:.6f}f", "CONTRAST": f"{fin.contrast:.6f}f",
             "SATURATION": f"{fin.saturation:.6f}f",
             # warmer = less blue (U down), more red (V up); tint + = magenta (U and V up)
             "OFF_U": f"{(-fin.warmth + 0.5 * fin.tint) / 255.0:.6f}f",
@@ -796,7 +1064,8 @@ def mctf_graph(
             # the kernel signature wants a second image; feed it the picture itself (unused)
             lines.append(f"[{cur}]split=2[fi_a][fi_b]")
             cur, low_label = "fi_a", "fi_b"
-        lines.append(f"[{cur}][{low_label}]program_opencl=source={fin_path}:kernel=finish:inputs=2"
+        ins = f"[{cur}][{low_label}]" + (f"[{tone_label}]" if tone_label else "")
+        lines.append(f"{ins}program_opencl=source={fin_path}:kernel=finish:inputs={3 if tone_label else 2}"
                      f":size={out_w}x{out_h}[{out}]")
     elif lines:
         # hand the last stage's output over under the requested label (a pass-through filter here

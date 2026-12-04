@@ -1281,13 +1281,17 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
                 temporal_fill: bool = False,
                 denoise: int | None = None,
                 defog: float | None = None,
+                look: str | None = None,
+                grade: dict | None = None,
                 show_progress: bool = True) -> list[tuple[Path, Shot]]:
     """Render every shot in a plan (defaults to 4K UHD); returns [(path, shot)].
 
     ``direct`` renders straight from the plan's ``.insv`` (see :func:`plan_direct_insv`);
     otherwise ``info`` is the stitched equirect master / proxy the shots are reframed from.
     A direct render honours the plan's (and each shot's) ``"denoise"``, ``"grade"`` and ``"fade"``
-    (see :class:`look360.mctf.Finish`); ``denoise`` overrides the plan's setting.
+    (see :class:`look360.mctf.Finish`); ``denoise`` overrides the plan's setting.  ``look`` (a name
+    from :data:`look360.mctf.LOOKS`) replaces the look of every shot, ``grade`` changes single
+    values on top of whatever look is in force.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     shots = plan_shots(plan)
@@ -1306,7 +1310,8 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
         out = out_dir / f"{i:02d}_{sh.safe_name}.mp4"
         if direct:
             raw = plan.get("shots", [])
-            fin = Finish.from_plan(plan, raw[i - 1] if i - 1 < len(raw) and isinstance(raw[i - 1], dict) else None)
+            fin = Finish.from_plan(plan, raw[i - 1] if i - 1 < len(raw) and isinstance(raw[i - 1], dict) else None,
+                                   look=look, grade=grade)
             if denoise is not None:
                 fin = dataclasses.replace(fin, denoise=max(0, int(denoise)))
             if defog is not None:
@@ -1318,6 +1323,8 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
             if sh.curve > 0.0:
                 raise LookError(f"shot '{sh.name}': \"curve\" needs a direct render (a plan with 'insv', "
                                 "without --from-master)")
+            if look or grade:
+                raise LookError("a look / grade needs a direct render (a plan with 'insv', without --from-master)")
             reframe(info, sh, out, out_w=w, out_h=h, crf=crf,
                     preset=preset, interp=interp, audio=audio,
                     stabilize=stabilize, insv=insv_src,

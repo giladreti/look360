@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import __version__
 from .fog import FOG_STRENGTH
-from .mctf import Finish
+from .mctf import GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, look_name, look_values, parse_grade
 from .media import MediaInfo, inspect, paired_proxy, resolve_card_path
 from .plan import make_plan, summarise
 from .render import sheet_png, still_png, view_png
@@ -218,11 +218,17 @@ def cmd_render(args):
               f"--from-master reframes the stitched master instead)")
     out_dir = Path(args.out) if args.out else src.parent / "clips" / src.stem
     stab = False if args.no_stabilize else None
+    look = look_name(args.look) if args.look else None
+    grade = parse_grade(args.grade) if args.grade else None
+    if show and (look or grade):
+        print("look: " + ", ".join(([LOOK_TITLES[look]] if look else [])
+                                   + [f"{k} {v:g}" for k, v in (grade or {}).items()]) + "  (overrides the plan)")
     results = render_plan(m, plan, out_dir, out_w=args.w, out_h=args.h,
                           aspect=args.aspect, crf=args.crf, preset=args.preset,
                           interp=args.interp, audio=not args.no_audio,
                           stabilize=stab, insv=args.insv, direct=direct is not None,
-                          temporal_fill=args.temporal_fill, denoise=args.denoise, defog=args.defog, show_progress=show)
+                          temporal_fill=args.temporal_fill, denoise=args.denoise, defog=args.defog,
+                          look=look, grade=grade, show_progress=show)
     for p, sh in results:
         st = verify_stability(p, show_progress=show)
         print(f"wrote {p}   ({sh.label()})  "
@@ -282,6 +288,25 @@ def cmd_projections(args):
         print(f"{name:13s} {p.proj:12s} {p.aspect:6.2f}  {extra}")
     print("\naliases: " + ", ".join(sorted(PROJECTIONS)))
     print("use: look360 stitch CLIP -p NAME [--proj-fov DEG] [--proj-pitch DEG]")
+
+
+def cmd_looks(args):
+    print("looks (plan or shot \"look\": NAME, or `look360 render plan.json --look NAME`):")
+    for name, vals in LOOKS.items():
+        desc = ", ".join(f"{k} {v:g}" for k, v in vals.items()) or "the picture as the camera recorded it"
+        print(f"  {name:9s} {LOOK_TITLES.get(name, name):9s} {desc}")
+    print("\ncontrols (plan or shot \"grade\": {NAME: VALUE, ...}, or `--grade NAME=VALUE,...`), set on top of the look:")
+    notes = {
+        "brightness": "mid-tone brightness, colour follows", "contrast": "S-curve around mid grey",
+        "saturation": "0 = black and white, 1 = as shot", "warmth": "+ warmer, - cooler", "tint": "+ magenta, - green",
+        "shadows": "+ opens up dark areas", "highlights": "- pulls bright sky and cloud down",
+        "clarity": "local contrast", "sharpen": "unsharp mask", "black": "input level shown as black",
+        "white": "input level shown as white", "gamma": "mid-tone gamma on the luma alone",
+    }
+    neutral = look_values()
+    for k in GRADE_KEYS:
+        lo, hi = GRADE_LIMITS[k]
+        print(f"  {k:11s} {lo:g} .. {hi:g}   neutral {neutral[k]:g}   {notes.get(k, '')}")
 
 
 def cmd_viewer(args):
@@ -446,6 +471,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--join", metavar="FILM.mp4",
                    help="also join the rendered shots into one film (picture stream-copied; sound faded "
                         "like each shot's own \"fade\")")
+    p.add_argument("--look", default=None, metavar="NAME",
+                   help="direct renders: colour filter for every shot -- " + ", ".join(LOOKS) + " (original = as the "
+                        "camera recorded it). Replaces the plan's \"look\" and \"grade\"; see `look360 looks`")
+    p.add_argument("--grade", action="append", default=None, metavar="NAME=VALUE[,NAME=VALUE...]",
+                   help="direct renders: set single picture controls by hand on top of the look in force, e.g. "
+                        "--grade brightness=0.2,contrast=0.3 (names: " + ", ".join(GRADE_KEYS) + "; may be repeated)")
     p.add_argument("--denoise", type=int, default=None, metavar="N",
                    help="direct renders: clean up the camera encoder's ripple / block / mush with a "
                         "motion-compensated filter over N frames on each side (2 is a good value, 0 = off); "
@@ -487,6 +518,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("projections", help="list the flattening strategies")
     p.set_defaults(fn=cmd_projections)
+
+    p = sub.add_parser("looks", help="list the colour filters and the picture controls of a plan / render")
+    p.set_defaults(fn=cmd_looks)
 
     p = sub.add_parser("viewer", help="write an HTML 360 viewer next to a video")
     p.add_argument("file")
