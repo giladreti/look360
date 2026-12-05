@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -440,7 +441,9 @@ class Editor:
         """Run ``cmd``, keeping its last lines and its progress line in ``job``; returns the exit code."""
         env = dict(os.environ, PYTHONUNBUFFERED="1")
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+            # its own process group: cancelling has to stop the ffmpeg it starts as well
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                                    start_new_session=True)
         except OSError as exc:
             job.update(state="failed", error=str(exc))
             return None
@@ -463,6 +466,12 @@ class Editor:
     def _run_job(self, job: dict, cmd: list[str], plan: dict, join: bool) -> None:
         code = self._pump(job, cmd)
         if code is None or job.get("state") == "cancelled":
+            # the clip that was being written is incomplete; clips finished before it stay
+            i = int(job.get("shot", 0) or 0)
+            if job.get("phase") == "render" and 1 <= i <= len(plan["shots"]):
+                part = self.out_dir / f"{i:02d}_{Shot.from_dict(plan['shots'][i - 1]).safe_name}.mp4"
+                if part.is_file() and part.stat().st_mtime >= job["started"] - 1:
+                    part.unlink(missing_ok=True)
             return
         if code != 0:
             job.update(state="failed", error=f"look360 render exited with code {code}", ended=time.time())
@@ -489,7 +498,10 @@ class Editor:
             job = self.job
         if job and job.get("state") == "running" and job.get("proc") is not None:
             job.update(state="cancelled", ended=time.time())
-            job["proc"].terminate()
+            try:
+                os.killpg(job["proc"].pid, signal.SIGTERM)       # the render and the ffmpeg under it
+            except OSError:
+                job["proc"].terminate()
 
     # ---- paused frames at full resolution
     def prepare_stills(self) -> None:
@@ -871,6 +883,8 @@ def serve_editor(target: Path, *, port: int = 8124, out_dir: Path | None = None,
             httpd.serve_forever()
         except KeyboardInterrupt:
             print()
+        finally:
+            ed.cancel()                  # a render that is still running does not outlive the editor
 
 
 EDITOR_HTML = r"""<!doctype html>
