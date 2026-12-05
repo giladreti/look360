@@ -116,14 +116,30 @@ stitched at 2:1.
    `look360 render plan.json --look hdr --grade brightness=0.2,contrast=0.3`.
    `look360 looks` lists the filters and every control with its range.
 
+A fifth number in a keyframe, `[t, yaw, pitch, fov, curve]`, changes the flattening
+along the way -- flat into wide, or into a "small world" (`curve` 1, fov ~285, pitch -89).
+The editor's "Small world" button looks down, shows the ground as a planet with the filmed
+sky around it, and tilts the view towards whatever blocks the sky.
+
+`"transitions": ["spline", "linear", "hold", ...]` on a shot says how the camera gets from
+each keyframe to the next (`spline`, `smoothstep`, `linear`, `ease-in`, `ease-out`, `hold`),
+and `"speeds": [1, 4, 0.5, ...]` how fast each of those stretches plays (0.5 to 20;
+`"speed": 4` for a whole shot): a fast stretch skips frames, a slow one repeats them, and
+the sound plays at the same speed.  `"objects": [{"name": ..., "points": [[t, yaw, pitch],
+...]}]` on the plan are things to aim at and follow in the editor.
+
 `look360 edit plans/CLIP.json` opens the plan in a web editor (localhost): drag the
 picture to aim the camera -- also while the video plays, which records the view as you
-steer -- edit the keyframes on a timeline, pick a colour filter and move its sliders
-with a live preview, switch the corrections (fog removal, rolling shutter, seam,
-clean-up, fades) per shot, save the plan and render it from the page.  Whenever the
-video stands still the preview shows that frame at the camera's full resolution;
-`--sharp-preview` (or the "preview" menu of the page) prepares the clip once so that
-these frames appear at once and playback can use a 3840x1920 copy.
+steer -- edit the keyframes on a timeline (each with a thumbnail, the way to the next
+one and the speed of that stretch), choose the flattening per keyframe (flat, wide, small
+world), mark objects in the picture and let the camera follow them, pick a colour filter
+and move its sliders with a live preview, switch the corrections (fog removal, rolling
+shutter, seam, clean-up, fades) per shot, save the plan and render it from the page (the render controls and a progress bar
+stay visible below the tabs).  Whenever the
+video stands still the preview shows that frame at the camera's full resolution,
+stitched from the camera file in about two seconds with the shot's fog removal and
+seam setting; `--sharp-preview` (or the "preview" menu of the page) also stitches a
+3840x1920 copy of the clip for sharper playback.
 
 The plan file is the hand-off between looking and rendering, which is what
 makes the decision step cheap to repeat.
