@@ -64,20 +64,24 @@ class MediaInfo:
 
 
 def _corners_dark(path: Path) -> bool | None:
-    """True if the four frame corners are black (dual-fisheye packing).
+    """True if the frame is black where a packed dual fisheye has no picture.
 
-    A packed dual fisheye has two dark circles' corners at the frame corners;
-    an equirectangular export has picture content there.
+    Two lens circles side by side leave the four frame corners and the two places where the
+    circles' corners meet (top and bottom of the middle) black; an equirectangular export has
+    picture there.  The patches are small (1/40 of the width, 1/20 of the height): a lens circle
+    overflows its square (~1.1x its width on an X4), so a larger corner patch already contains
+    picture -- with bright sky at the rim a patch of 1/8 averaged above the threshold and the
+    camera's own preview file was taken for an equirect.
     """
     try:
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
             vals = []
-            for i, (x, y) in enumerate([(0, 0), (1, 0), (0, 1), (1, 1)]):
+            for i, (x, y) in enumerate([(0, 0), (1, 0), (0, 1), (1, 1), (0.5, 0), (0.5, 1)]):
                 v = subprocess.run(
                     ["ffmpeg", "-v", "error", "-i", str(path),
                      "-frames:v", "1", "-vf",
-                     f"crop=iw/8:ih/8:{x}*(iw-iw/8):{y}*(ih-ih/8),"
+                     f"crop=iw/40:ih/20:{x}*(iw-iw/40):{y}*(ih-ih/20),"
                      "scale=1:1,signalstats,"
                      f"metadata=print:key=lavfi.signalstats.YAVG:file={td}/c{i}.txt",
                      "-f", "null", "-"],
@@ -90,7 +94,7 @@ def _corners_dark(path: Path) -> bool | None:
                     if "YAVG" in line:
                         vals.append(float(line.split("=")[-1]))
                         break
-            if len(vals) != 4:
+            if len(vals) != 6:
                 return None
             return max(vals) < 26.0
     except Exception:
