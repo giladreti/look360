@@ -286,10 +286,6 @@ def wrap_deg(v: float) -> float:
     return (float(v) + 180.0) % 360.0 - 180.0
 
 
-def lerp(a: float, b: float, u: float) -> float:
-    return a + (b - a) * u
-
-
 def even(n: int) -> int:
     """Round down to an even number (encoders want even dimensions)."""
     n = int(n)
@@ -347,10 +343,6 @@ def human_size(n: float) -> str:
             return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
         n /= 1024.0
     return f"{n:.1f}TB"
-
-
-def has_ffmpeg() -> bool:
-    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 
 
 VAAPI_DEV = "/dev/dri/renderD128"

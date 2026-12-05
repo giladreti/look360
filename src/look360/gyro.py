@@ -839,11 +839,6 @@ def video_frame_index(path: Path) -> tuple[tuple[float, ...], tuple[float, ...]]
     return _video_frame_index_cached(str(p.resolve()), st.st_mtime_ns)
 
 
-def video_frame_pts(path: Path) -> tuple[float, ...]:
-    """Return sorted exact presentation timestamps (seconds) for every video frame."""
-    return video_frame_index(path)[0]
-
-
 def nearest_frame(pts: tuple[float, ...], t_sec: float) -> int:
     """Index of the frame whose presentation time is closest to ``t_sec``."""
     lo, hi = 0, len(pts) - 1

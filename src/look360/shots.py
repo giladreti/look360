@@ -759,18 +759,6 @@ def retime_filters(runs: list[tuple[int, int, int]], fps_q: Fraction) -> str:
             f"fps={fps_q.numerator}/{fps_q.denominator}")
 
 
-def retimed_duration(shot: Shot) -> float:
-    """Length of the shot as it plays, in seconds (keyframe times instead of frames: an estimate
-    good to a frame or two, for listings)."""
-    if not shot.retimed:
-        return shot.dur
-    if not (shot.speeds and shot.keyframes and len(shot.keyframes) > 1):
-        return shot.dur / max(SPEED_MIN, shot.speeds[0] if shot.speeds else shot.speed)
-    ts = [min(shot.end, max(shot.start, k[0])) for k in shot.keyframes]
-    ts[0], ts[-1] = shot.start, shot.end
-    return sum((ts[i + 1] - ts[i]) / max(SPEED_MIN, shot.speeds[i]) for i in range(len(ts) - 1))
-
-
 def _reframe_direct(
     insv: Path,
     shot: Shot,

@@ -26,7 +26,6 @@ from .util import LookError, ffprobe, fmt_ts, human_size, parse_fps
 # slightly so the active 90 deg hemisphere lies well inside the clean optics.
 DEFAULT_LENS_FOV = 190.0
 
-DFISHEYE_KINDS = ("dfisheye",)
 RAW_KINDS = ("dual2", "dfisheye")
 
 

@@ -62,7 +62,7 @@ from .fog import fog_graph
 from .gyro import Mat3, build_flowstate_rotations, keyframe_seek_plan, nearest_frame, video_frame_index
 from .media import MediaInfo, inspect, paired_proxy
 from .util import (VAAPI_DEV, LookError, even, has_opencl, has_vaapi,
-                   hwaccel_input_args, run, run_progress, stage_progress,
+                   hwaccel_input_args, run_progress, stage_progress,
                    wrap_deg)
 
 MASTER_SIZE = (5760, 2880)     # X4 stitched output

@@ -12,12 +12,12 @@ from .mctf import GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, look_nam
 from .media import MediaInfo, inspect, paired_proxy, resolve_card_path
 from .plan import make_plan, summarise
 from .render import sheet_png, still_png, view_png
-from .shots import (Shot, ensure_plan_master, join_clips, load_plan, parse_shot, plan_direct_insv, reframe,
+from .shots import (ensure_plan_master, join_clips, load_plan, parse_shot, plan_direct_insv, reframe,
                     render_plan, save_plan, verify_stability)
 from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC,
                      DEFAULT_DIVE_WATER_FOV, MASTER_SIZE,
                      PROXY_SIZE, PROJECTION_NAMES, PROJECTIONS, stitch_one)
-from .util import LookError, die, fmt_ts, parse_time, resolve_aspect_size, run
+from .util import LookError, die, fmt_ts, parse_time, resolve_aspect_size
 from .viewer import serve, write_viewer
 
 VIDEO_EXTS = {".insv", ".lrv", ".mp4", ".mov"}
