@@ -175,9 +175,15 @@ wide view (`"curve": 1`, fov 130 to 150) enlarges it about 1.5 times and stays c
 The tool was built so that a program can look at 360 footage before deciding where
 to point the camera: `sheet` writes labelled contact sheets of every direction over
 time, `view` checks one framing, the plan file carries the decision, and `render`
-executes it. [AGENTS.md](AGENTS.md) describes that loop, every plan key, and how the
-stitching, stabilisation and corrections work, including what was measured and what
-was tried and dropped.
+executes it.
+
+- [`.claude/skills/edit-clip/`](.claude/skills/edit-clip/SKILL.md) is a skill for
+  agents that **edit a clip**: the loop from probing a card to handing a plan over,
+  every plan key, and how to diagnose a soft, grainy or shaky picture. Claude Code
+  picks it up by itself in this repository; any other agent can read the files.
+- [AGENTS.md](AGENTS.md) is for agents and people who **change the code**: what
+  must not break, how the stitching, stabilisation and corrections work, what was
+  measured, and what was tried and dropped.
 
 ## Limits
 

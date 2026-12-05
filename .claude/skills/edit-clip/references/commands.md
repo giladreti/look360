@@ -1,0 +1,84 @@
+# Commands
+
+| command | purpose |
+| --- | --- |
+| `probe PATH` | list clips, their layout and length |
+| `sheet FILE -o OUT` | contact sheets: `--rows`, `--pages`, `--every SECONDS`, `--yaws`, `--pitch`, `--tfov` (tile field of view) |
+| `view FILE -o PNG` | one flat still: `--t`, `--yaw`, `--pitch`, `--fov`, `--aspect`. Camera coordinates, flat projection only |
+| `still FILE -o PNG` | one frame of the whole sphere: `--t`, `-p PROJECTION` |
+| `render PLAN.json -o OUT` | render every shot of a plan |
+| `edit PLAN.json` or `edit CLIP.insv` | the web editor (`references/editor.md`) |
+| `looks` | the colour filters and grade controls with their ranges |
+| `plan PROXY.mp4 -o PLAN.json` | propose shots by motion |
+| `stitch PATH` | a whole clip to 360 video |
+| `reframe FILE --shot ...` | one-off clips from a stitched video |
+| `projections` | the projections of `stitch` and `still` |
+| `viewer FILE` | an HTML 360 player next to a stitched video (`--serve`) |
+
+## `render`
+
+```
+look360 render PLAN.json -o OUT [--w W --h H | --aspect 9:16] [--join FILM.mp4]
+        [--look NAME] [--grade name=value,...] [--defog [STRENGTH]] [--denoise N]
+        [--no-audio] [-q]
+```
+
+- `--look` replaces the look of every shot for this run; `--grade` changes single
+  controls on top of whatever look is in force.
+- `--defog`, `--defog 1.4`, `--defog 0` switch fog removal on or off whatever the
+  plan says; measuring the map reads the shot's span once (25 to 45 s for a
+  one- or two-minute shot).
+- `--denoise 2` switches the clean-up on (about 2 frames a second at 4K), `--denoise
+  0` off.
+- `--join FILM.mp4` joins the rendered shots afterwards. The picture is copied, not
+  encoded again; the sound is cut to each shot and faded like its `"fade"`.
+- `--temporal-fill` (dive-case footage) fills the unseen band with objects from
+  neighbouring frames. It shows footage from other moments: off unless asked for.
+
+## Motion proposals
+
+`plan` scores every direction and time window by motion, and needs a stitched
+proxy to do it:
+
+```bash
+look360 stitch CLIP.insv --quality proxy -o processed/proxies
+look360 plan processed/proxies/CLIP.mp4 -o plans/CLIP_proposal.json --clip 5
+```
+
+The result is a plan in camera coordinates with one shot per window. It marks
+where things move, which is often not the subject. Add `"insv"` to it and drop
+`"source"` / `"master"` before rendering, or use it only as a list of moments.
+
+## The stitched-master route
+
+Older plans name a `"source"` and `"master"`: stitched 360 videos that shots are
+cut from (`stitch CLIP.insv --quality master`). A plan with `"insv"` is rendered
+straight from the camera file instead whenever no master has been stitched, with
+one resampling instead of two; `--from-master` forces the old route. `curve`,
+looks, speed and the corrections need the direct route.
+
+## Projections of `stitch` and `still`
+
+`-p NAME` picks how the whole sphere is laid out; `--proj-fov` and `--proj-pitch`
+adjust it.
+
+| `-p` | aliases | shape | what it is |
+| --- | --- | --- | --- |
+| `equirect` | `panorama` | 2:1 | the full sphere |
+| `littleplanet` | `smallworld`, `tinyplanet` | 1:1 | stereographic little planet, looking down |
+| `dewarp` | `rectilinear`, `gnomonic`, `perspective` | 16:9 | a flat view, fov 100 |
+| `pannini` | | 2:1 | wide architectural view, fov 120 |
+| `cylindrical` | | 2:1 | panoramic cylinder |
+| `mercator` | | 2:1 | Mercator map |
+| `fisheye` | | 1:1 | one 200-degree circle |
+| `hammer` | | 2:1 | equal-area globe |
+| `sinusoidal` | | 2:1 | equal-area |
+| `cubemap` | | 3:2 | 3x2 cube faces |
+| `eac` | | 4:3 | equi-angular cubemap |
+
+```bash
+look360 still CLIP.insv --t 3 -p smallworld -o smallworld.png
+look360 stitch CLIP.insv -p dewarp --proj-fov 95 --size 1920x1080 -o flat.mp4
+```
+
+For dive-case footage `stitch` takes `--dive-case on --water START-END`.

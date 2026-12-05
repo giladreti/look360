@@ -1,0 +1,174 @@
+# The plan file
+
+A plan is one JSON object. Keys at the top level apply to every shot; most can be
+set again on a single shot, which then wins.
+
+Contents: [Source](#source) · [Shots and keyframes](#shots-and-keyframes) ·
+[Moves between keyframes](#moves-between-keyframes) · [Flattening](#flattening) ·
+[Speed](#speed) · [Corrections](#corrections) · [Look](#look) ·
+[Dive-case footage](#dive-case-footage) · [Objects](#objects) · [A full example](#a-full-example)
+
+## Source
+
+| key | meaning |
+| --- | --- |
+| `insv` | full path of the camera file. With it the plan is rendered straight from the lenses in one GPU pass, which is the route to use. |
+| `coord_frame` | `"camera"` (default): yaw and pitch are what a sheet or `view` showed at that time. `"world"`: gravity-levelled world angles, as the web editor saves them. |
+| `aspect` | e.g. `"9:16"` or `"3:4"`; default 16:9 at 3840x2160. |
+| `source`, `master` | paths of a stitched proxy and master. Only for the older stitched-master route (`references/commands.md`); leave them out of new plans. |
+
+## Shots and keyframes
+
+```json
+{"name": "lookout", "start": 4.0, "end": 16.0,
+ "keyframes": [[4.0, 120, -8, 140], [10.0, 150, -10, 140], [16.0, 170, -12, 140]]}
+```
+
+- `start`, `end`: seconds in the clip. `name` becomes part of the file name.
+- `keyframes`: `[time, yaw, pitch, fov]`. Pitch is negative looking down, about -89
+  to 89. Before the first and after the last keyframe the view holds still.
+- Which way the camera turns: in a `camera` plan it takes the short way between two
+  keyframes unless their yaws differ by 180 or more, and then turns as written. In a
+  `world` plan the numbers are used as they stand, so 10 to 350 is a turn of 340
+  degrees; write -10 for the short way.
+- Without keyframes a shot can say `"yaw": [a, b]`, `"pitch": [p0, p1]`, `"fov": f`
+  for a plain move from start to end; `[a, a]` holds.
+
+## Moves between keyframes
+
+- `"ease": "spline"` (plan or shot): one continuous move through all keyframes. No
+  overshoot; the camera rests only at both ends and where the motion reverses. Use it
+  for long tracking shots.
+- `"ease": "smoothstep"` (the default): every pair of keyframes is its own move, and
+  the camera comes to rest at each keyframe.
+- `"transitions": ["spline", "linear", "hold", ...]` (shot): one entry per keyframe,
+  the way from it to the next. Besides the two above: `linear`, `ease-in` (starts
+  slowly), `ease-out` (arrives slowly), `hold` (stays, then cuts to the next
+  keyframe). The last entry is unused. A run of `spline` entries is one continuous
+  move through its keyframes.
+
+## Flattening
+
+`"curve"` (plan or shot) is the projection of the virtual camera:
+
+- `0`: flat (rectilinear), like a normal lens. Straight lines stay straight; a wide
+  view stretches towards its edges. Good up to a fov of about 100.
+- `1`: wide (stereographic). Nothing is stretched, so the view can be very wide;
+  straight lines away from the centre bend. Fov 130 to 150 is the action-camera
+  range. A horizon above the centre arcs, so keep the pitch moderate, about -10 to
+  -30, unless looking down is the point.
+- values in between blend the two.
+
+A fifth number in a keyframe, `[time, yaw, pitch, fov, curve]`, sets the projection
+at that keyframe; it is blended to the next like the other numbers. That is how a
+shot goes from flat (`0`, fov ~95) into wide (`1`, fov 140) into a **small world**
+(`1`, fov ~285, pitch -89: looking straight down with nearly the whole sphere in the
+frame, the ground a planet and the sky around it). Pitch +89 gives the tunnel, with
+the sky in the middle. Not together with `"denoise"`.
+
+A small world looks best with sky all round the planet. Where a wall or slope
+blocks the sky on one side, tilt the view towards it (pitch -85 to -40, yaw towards
+the obstacle) so that it becomes part of the planet; try a few tilts with
+half-second test renders and look. The web editor does this by itself.
+
+## Speed
+
+- `"speed": 4` (plan or shot): the whole shot plays four times faster.
+- `"speeds": [1, 4, 0.5]` (shot): per keyframe, the speed from it to the next. What
+  lies before the first keyframe plays like the first interval, what lies after the
+  last like the last.
+
+0.5 to 20, in steps of 0.1. A fast stretch skips frames and a slow one repeats
+them; nothing is blended or invented. The sound plays at the same speed with its
+pitch kept. `"fade"` times count in seconds of the clip as it plays.
+
+## Corrections
+
+All on the plan or on a shot.
+
+| key | what it does | when |
+| --- | --- | --- |
+| `"rolling_shutter": true` | stabilises every sensor row with the camera rotation of its own moment | anything shot in motion: it removes the wobble that shake leaves in a stabilised picture |
+| `"seam_steady": "static"` | holds the stitch seam still for the shot (a number is a smoothing time in seconds) | the seam lies inside a wide frame and something close, such as the carrier, sits on it |
+| `"defog": true` | measures a fogged or smeared patch on each lens over the shot and removes its grey veil (a number is the strength; `true` is 1.8) | haze that stays at the same place of the frame while the scene moves behind it |
+| `"defog_span": [t0, t1]` | measures the fog over a longer stretch than the shot | short or static shots, where the lens never looked at anything dark |
+| `"denoise": 2` | clean-up of compression grain; `"denoise_strength": 1.3` to tune | narrow views that must stay narrow. It softens fine texture; try a wider view first |
+| `"fade": [in, out]` | fade in and out, seconds | shots that will be joined |
+
+`look360 render` can switch three of them for one run: `--defog [STRENGTH]`,
+`--denoise N`, and `--look` / `--grade` below.
+
+## Look
+
+- `"look": "hdr" | "bw" | "original"`: a named colour filter. `original` is the
+  picture as the camera recorded it. `look360 looks` prints what each one sets.
+- `"grade": {...}`: single controls by hand: `brightness` (-1 to 1), `contrast`
+  (-1 to 1), `saturation`, `warmth`, `tint`, `shadows` (+ opens dark areas),
+  `highlights` (- pulls sky and cloud down), `clarity`, `sharpen`, `black`, `white`,
+  `gamma`.
+
+They are read in this order: plan `look`, plan `grade`, shot `look`, shot `grade`,
+then the command line. A `look` starts from that filter and drops everything set
+before it; a `grade` changes single values on top. So `"look": "hdr", "grade":
+{"brightness": 0.1}` is HDR made a little brighter, and a shot with
+`"look": "original"` ignores a plan-level grade.
+
+With a wide view keep `sharpen` at about 0.2 or below: the camera has sharpened
+already, and more only brings out its compression patterns.
+
+## Dive-case footage
+
+Footage shot in the Invisible Dive Case needs to be told where the camera was under
+water, because the lenses see differently there:
+
+```json
+{"dive_case": true, "water": [[12.0, 95.5], [130.0, 180.0]]}
+```
+
+`water` lists the time spans spent under water; a shot can say `"medium": "water"`
+instead. Under water the two lenses do not overlap: a band around the seam was seen
+by neither and is filled in from the tone and texture of the same frame. A subject
+crossing it fades out and reappears. Leave `air_fov`, `water_fov` and `water_cubic`
+out; the defaults are calibrated.
+
+## Objects
+
+```json
+"objects": [{"name": "Sea stacks", "note": "suggested by an agent",
+             "points": [[352.5, 153.5, -20.1], [356.0, 158.2, -19.4]]}]
+```
+
+Named directions over time, for the web editor: the person can aim at one or let
+the camera follow it. The renderer ignores them. The points are `[time, yaw, pitch]`
+in **world** coordinates whatever the plan's `coord_frame`, so a sheet reading will
+not do. `references/editor.md` says how to find them.
+
+## A full example
+
+```json
+{
+  "insv": "/media/card/DCIM/Camera01/VID_20240101_120000_00_001.insv",
+  "coord_frame": "camera",
+  "ease": "spline",
+  "curve": 1,
+  "rolling_shutter": true,
+  "look": "hdr",
+  "shots": [
+    {
+      "name": "approach",
+      "start": 12.0, "end": 40.0,
+      "keyframes": [[12.0, 20, -8, 140], [26.0, 40, -12, 140], [40.0, 55, -14, 140]],
+      "speeds": [4, 1],
+      "fade": [0.5, 0]
+    },
+    {
+      "name": "from_above",
+      "start": 40.0, "end": 52.0,
+      "keyframes": [[40.0, 55, -14, 140], [46.0, 60, -50, 200], [52.0, 60, -89, 285]],
+      "transitions": ["ease-in", "spline"],
+      "seam_steady": "static",
+      "fade": [0, 0.8]
+    }
+  ]
+}
+```
