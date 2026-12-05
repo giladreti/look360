@@ -1120,6 +1120,26 @@ function mul3(a, b) { const o = new Array(9); for (let r = 0; r < 3; r++) for (l
 const shot = () => shots[sel];
 const now = () => video.currentTime || 0;
 const frameOf = t => clamp(Math.round(t * S.fps), 0, S.n_frames - 1);
+// ---- which video frame is on screen
+// While the video runs, video.currentTime is a clock, not the time of the picture: most of the time
+// it is already past the frame that is shown.  Picking the gyro rotation by it gave every other
+// drawn picture the rotation of the next frame, so the preview shook with the camera although the
+// footage and the rotations were right (a render never did): measured on a hand-held clip, the
+// picture jumped between two drawn frames by up to several pixels, against none with the frame's
+// own time.  requestVideoFrameCallback tells the exact time of every frame as it is presented: the
+// texture is filled there, and that time picks the rotation and the place on the camera path.
+let frameT = -1;                         // media time of the video frame in the texture (-1: not known)
+let syncExact = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
+const stillShown = () => pq !== 'std' && video.paused && !video.seeking && stillT >= 0 && Math.abs(video.currentTime - stillT) < 1e-4;
+const shownT = () => (syncExact && frameT >= 0 && !stillShown() ? frameT : now());     // the time of the picture on screen
+function onVideoFrame(_ms, meta) {
+  video.requestVideoFrameCallback(onVideoFrame);
+  if (!syncExact) return;
+  frameT = meta.mediaTime;
+  if (!gl || !tex || stillShown()) return;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
+  try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video); haveFrame = true; } catch (e) { frameT = -1; }
+}
 function say(text, ms) { const m = $('msg'); m.textContent = text; m.style.display = 'block'; clearTimeout(say.t); say.t = setTimeout(() => m.style.display = 'none', ms || 2600); }
 function snapshot() { return JSON.stringify(shots); }
 function pushUndo() { undoStack.push(snapshot()); if (undoStack.length > 200) undoStack.shift(); redoStack = []; setDirty(true); }
@@ -1282,7 +1302,8 @@ function fitCanvas() {
 function draw() {
   requestAnimationFrame(draw);
   if (!S || !gl || !prog) return;
-  const t = now();
+  // the moment that is drawn: while the video runs, the time of the frame that is in the texture
+  const exact = syncExact && frameT >= 0, t = exact && !video.paused && !video.seeking ? frameT : now();
   applyRate(t);
   trackTick(t);
   recTick(t);
@@ -1290,13 +1311,15 @@ function draw() {
   drawOverlay(t, v);
   flatSync(v);
   wantStill();
-  const stillOn = pq !== 'std' && video.paused && !video.seeking && stillT >= 0 && Math.abs(video.currentTime - stillT) < 1e-4;
-  if (video.readyState >= 2 && !stillOn && (!video.paused || video.seeking || needUpload > 0 || !haveFrame)) {
-    // a paused picture is uploaded once, not sixty times a second (it matters with the sharp preview)
+  const stillOn = stillShown();
+  if (video.readyState >= 2 && !stillOn && ((!video.paused && !exact) || video.seeking || needUpload > 0 || !haveFrame)) {
+    // a paused picture is uploaded once, not sixty times a second (it matters with the sharp preview);
+    // a running one is uploaded frame by frame in onVideoFrame()
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
     try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video); haveFrame = true; if (needUpload > 0) needUpload--; } catch (e) { /* frame not ready */ }
   }
-  const f = frameOf(t), R = rot ? rot.subarray(f * 9, f * 9 + 9) : [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  // the gyro rotation of the frame that is shown (a full-resolution still is stitched for the frame nearest the playhead)
+  const f = exact && !stillOn ? frameOf(frameT) : frameOf(t), R = rot ? rot.subarray(f * 9, f * 9 + 9) : [1, 0, 0, 0, 1, 0, 0, 0, 1];
   const M = mul3(R, v360(v[0], v[1]));
   const hw = halfWidth(v[2], d);
   // the look: black, white, 1 / gamma, contrast | saturation, chroma offsets, clarity | shadows, highlights, tone, on
@@ -1707,7 +1730,7 @@ let flatBusy = false, flatShown = '';
 const SKY_AZ = 180, SKY_EL = 61, SKY_EL0 = -30;
 function skyMap() {
   if (!rot || video.readyState < 2 || !grabFrame()) return null;
-  const R = rotAt(now()), Y = new Float32Array(SKY_AZ * SKY_EL), raw = new Uint8Array(SKY_AZ * SKY_EL);
+  const R = rotAt(shownT()), Y = new Float32Array(SKY_AZ * SKY_EL), raw = new Uint8Array(SKY_AZ * SKY_EL);
   for (let j = 0; j < SKY_EL; j++) for (let i = 0; i < SKY_AZ; i++) {
     const az = (i * 2 + 1) * D2R, el = (SKY_EL0 + j * 2) * D2R, w = [Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el)];
     const q0 = R[0] * w[0] + R[1] * w[1] + R[2] * w[2], q1 = R[3] * w[0] + R[4] * w[1] + R[5] * w[2], q2 = R[6] * w[0] + R[7] * w[1] + R[8] * w[2];
@@ -2020,7 +2043,7 @@ async function suggestObjects() {
   const far = [4, 8].map(d => (t - d >= 0 ? t - d : t + d)).filter(x => x >= 0 && x <= S.duration - 0.1), prevs = [];
   for (const x of far) { const q = await frameBefore(x); if (q) prevs.push(q); }
   if (!grabFrame()) { $('ostat').textContent = 'no frame to look at yet'; return; }
-  const cur = fpx, R = rotAt(t), W = FW / 2, H = FH / 2, N = W * H;
+  const cur = fpx, R = rotAt(shownT()), W = FW / 2, H = FH / 2, N = W * H;
   const half = px => { const o = [new Float32Array(N), new Float32Array(N), new Float32Array(N)];
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { let r = 0, g = 0, b = 0;
       for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) { const k = 4 * ((2 * y + j) * FW + 2 * x + i); r += px[k]; g += px[k + 1]; b += px[k + 2]; }
@@ -2308,6 +2331,8 @@ $('pq').onchange = async () => {
   } catch (e) { $('pq').value = pq; say('Sharp preview: ' + e.message, 6000); }
 };
 ['seeked', 'loadeddata', 'canplay'].forEach(n => video.addEventListener(n, () => { needUpload = 3; }));
+['seeking', 'emptied', 'loadstart'].forEach(n => video.addEventListener(n, () => { frameT = -1; }));     // another picture is on its way
+if (syncExact) video.requestVideoFrameCallback(onVideoFrame);
 // a browser that decodes the sharp picture in software may not keep up: say so once instead of stuttering silently
 let pbq = null, sharpWarned = false;
 setInterval(() => {
