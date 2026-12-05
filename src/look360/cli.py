@@ -542,9 +542,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--proxy", help="equirect preview video to use instead of stitching / finding one")
     p.add_argument("--no-browser", action="store_true", help="do not open the page automatically")
     p.add_argument("--sharp-preview", action="store_true",
-                   help="also prepare the clip for a sharp preview: the sphere at full camera resolution (paused "
-                        "frames are cut from it at once) and a 3840x1920 copy for playback -- once per clip, about "
-                        "as long as a 4K render of the whole clip; it can also be started from the page")
+                   help="also stitch a 3840x1920 copy of the clip for sharper playback (once per clip, about as "
+                        "long as a 4K render of the whole clip; it can also be started from the page). Paused "
+                        "frames are shown at the camera's full resolution either way")
     p.set_defaults(fn=cmd_edit)
 
     p = sub.add_parser("viewer", help="write an HTML 360 viewer next to a video")
