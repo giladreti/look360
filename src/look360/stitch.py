@@ -31,9 +31,11 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 import re
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -489,6 +491,14 @@ inline float3 view_dir(float vx, float vy) {
     return (float3)(vx, vy, 1.0f);
 #endif
 }
+// The same for a view whose projection changes from frame to frame (``d`` per frame; d = 0 gives
+// the rectilinear direction up to its length).
+inline float3 view_dir_d(float vx, float vy, float d) {
+    float k2 = (vx * vx + vy * vy) / ((d + 1.0f) * (d + 1.0f));
+    float c = (sqrt(1.0f + k2 * (1.0f - d * d)) - k2 * d) / (1.0f + k2);
+    float s = (d + c) / (d + 1.0f);
+    return (float3)(vx * s, vy * s, c);
+}
 """
 
 
@@ -512,11 +522,13 @@ _OPENCL_STITCH_TEMPLATE = """\
 #define N_BINS {n_bins}
 #define KEY_STEP {key_step:.6f}f
 #define KEY_BASE {key_base:.6f}f       // frames between the first seam keyframe and output frame 0
+#define FLOW_IMG {flow_img}                 // 1: this frame's seam parameters arrive in a data image (single frames)
 #define VIEW_FLAT {view_flat}
 #define VIEW_CURVED {view_curved}
 #define VIEW_CURVE {view_curve:.6f}f
 #define OUT_LIMITED {out_limited}
 #define N_VIEW {n_view}
+#define MAT_N {mat_n}                    // floats per MATS row: 10; 11 with the projection (curve) per frame
 #define RS_N {rs_n}                    // rolling shutter: rotation samples across the readout per frame (0 = off)
 #define RS_AXIS {rs_axis}                 // 0: the sensor reads the lens image row by row, 1: column by column
 #define RS_REAR_FLIP {rs_rear_flip}            // 1: the rear lens image is read in the opposite order
@@ -548,11 +560,13 @@ __constant float WATER_PROBS[N_KEYS] = {{
 
 #if VIEW_FLAT
 // Per output frame: 3x3 view->camera rotation (row-major) + half the image-plane width
-__constant float MATS[N_VIEW * 10] = {{
+// (+ the projection parameter of that frame when it changes within the shot)
+__constant float MATS[N_VIEW * MAT_N] = {{
 {mat_rows}
 }};
 {view_dir}
 #endif
+
 
 // Full-range lens data -> limited-range delivery (flat renders only)
 inline float4 out_range(float4 c, int is_uv) {{
@@ -694,6 +708,49 @@ inline float2 lookup_seam_params(int k0, int k1, float kt, float az) {{
     return (float2)(s0 * (1.0f - kt) + s1 * kt, 1.5707963267948966f + (d0 * (1.0f - kt) + d1 * kt));
 }}
 
+#if FLOW_IMG
+// Single frames: the seam parameters of the frame come in as data instead of being compiled in, so
+// this program text is the same for every frame (the driver compiles it once and keeps it).  ``fl``
+// is an NV12 image of 2 N_BINS x 4: its luma plane holds a 16-bit code per azimuth bin as the high
+// byte at x = bin and the low byte at x = N_BINS + bin (row 0: parallax shift, row 1: seam offset),
+// its chroma plane (N_BINS x 2) the same two bytes as (U, V).  Codes span +-FLOW_IMG_RANGE rad.
+#define FLOW_IMG_RANGE 0.5f
+#define FL_ARG , __read_only image2d_t fl
+#define FL_PASS , fl
+inline float flow_img_val(__read_only image2d_t fl, int is_uv, int b, int row) {{
+    const sampler_t nst = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;
+    float hi, lo;
+    if (is_uv) {{
+        float4 t = read_imagef(fl, nst, (int2)(b, row));
+        hi = t.x;
+        lo = t.y;
+    }} else {{
+        hi = read_imagef(fl, nst, (int2)(b, row)).x;
+        lo = read_imagef(fl, nst, (int2)(N_BINS + b, row)).x;
+    }}
+    float code = round(hi * 255.0f) * 256.0f + round(lo * 255.0f);
+    return (code / 65535.0f * 2.0f - 1.0f) * FLOW_IMG_RANGE;
+}}
+inline float2 lookup_seam_img(__read_only image2d_t fl, int is_uv, float az) {{
+    float a = az;
+    if (a < 0.0f) a += 6.283185307179586f;
+    if (a >= 6.283185307179586f) a -= 6.283185307179586f;
+    float bf = a * ((float)N_BINS * 0.15915494309189535f) - 0.5f;
+    int bi = (int)floor(bf);
+    float bt = bf - (float)bi;
+    int b0 = bi % N_BINS; if (b0 < 0) b0 += N_BINS;
+    int b1 = (b0 + 1) % N_BINS;
+    float sh = flow_img_val(fl, is_uv, b0, 0) * (1.0f - bt) + flow_img_val(fl, is_uv, b1, 0) * bt;
+    float dl = flow_img_val(fl, is_uv, b0, 1) * (1.0f - bt) + flow_img_val(fl, is_uv, b1, 1) * bt;
+    return (float2)(sh, 1.5707963267948966f + dl);
+}}
+#define SEAM_PARAMS(az) lookup_seam_img(fl, is_uv, az)
+#else
+#define FL_ARG
+#define FL_PASS
+#define SEAM_PARAMS(az) lookup_seam_params(k0, k1, kt, az)
+#endif
+
 // Fast accurate Gaussian CDF Phi(x / sigma) matching gblur(step_mask, sigma) to ~0.0003
 inline float gauss_cdf(float x, float sigma) {{
     float z = x / sigma;
@@ -724,7 +781,7 @@ inline float edge_ok(float3 p, float rad_scale, float wp, int is_uv) {{
 __kernel void mb_belt(__write_only image2d_t dst,
                       unsigned int index,
                       __read_only image2d_t src0,
-                      __read_only image2d_t src1)
+                      __read_only image2d_t src1 FL_ARG)
 {{
     const sampler_t smp = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
     int2 loc = (int2)(get_global_id(0), get_global_id(1));
@@ -741,7 +798,7 @@ __kernel void mb_belt(__write_only image2d_t dst,
 
     float az  = (((float)loc.x + 0.5f) / (float)dsz.x) * 6.283185307179586f;
     float ang = BELT_ANG_MIN + (((float)loc.y + 0.5f) / (float)dsz.y) * BELT_ANG_SPAN;
-    float2 sp = lookup_seam_params(k0, k1, kt, az);
+    float2 sp = SEAM_PARAMS(az);
     float dist_s = fabs(ang - sp.y);
     float tw = clamp(1.0f - dist_s * 1.79049311f, 0.0f, 1.0f);
     float s_eff = sp.x * (tw * tw * (3.0f - 2.0f * tw));
@@ -778,7 +835,7 @@ __kernel void mb_compose(__write_only image2d_t dst,
                          __read_only image2d_t g1,
                          __read_only image2d_t g2,
                          __read_only image2d_t g3,
-                         __read_only image2d_t g4)
+                         __read_only image2d_t g4 FL_ARG)
 {{
     const sampler_t smp_rep = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_REPEAT | CLK_FILTER_LINEAR;
     int2 loc = (int2)(get_global_id(0), get_global_id(1));
@@ -797,7 +854,7 @@ __kernel void mb_compose(__write_only image2d_t dst,
     float v = ((float)loc.y + 0.5f) / (float)dsz.y;
     float az = u * 6.283185307179586f;
     float ang = BELT_ANG_MIN + v * BELT_ANG_SPAN;
-    float2 sp = lookup_seam_params(k0, k1, kt, az);
+    float2 sp = SEAM_PARAMS(az);
     float d_ang = ang - sp.y;
 
     float m0 = mask_m0(d_ang, feather);
@@ -826,7 +883,7 @@ __kernel void mb_compose(__write_only image2d_t dst,
 }}
 
 inline float4 stitch_base(int2 loc, int2 dsz, unsigned int index,
-                          __read_only image2d_t src0, __read_only image2d_t src1,
+                          __read_only image2d_t src0, __read_only image2d_t src1 FL_ARG,
                           float *ang_out, float *az_out)
 {{
     const sampler_t smp_lin = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
@@ -834,12 +891,16 @@ inline float4 stitch_base(int2 loc, int2 dsz, unsigned int index,
 
 #if VIEW_FLAT
     // Virtual camera looking straight at the two lenses (no intermediate sphere)
-    int mb = min((int)index, N_VIEW - 1) * 10;
+    int mb = min((int)index, N_VIEW - 1) * MAT_N;
     float tx = MATS[mb + 9];
     float ty = tx * ((float)dsz.y / (float)dsz.x);
     float vx = ((2.0f * ((float)loc.x + 0.5f) / (float)dsz.x) - 1.0f) * tx;
     float vy = (1.0f - (2.0f * ((float)loc.y + 0.5f) / (float)dsz.y)) * ty;
+#if MAT_N > 10
+    float3 vd = view_dir_d(vx, vy, MATS[mb + 10]);
+#else
     float3 vd = view_dir(vx, vy);
+#endif
     float3 dv = normalize((float3)(
         MATS[mb + 0] * vd.x + MATS[mb + 1] * vd.y + MATS[mb + 2] * vd.z,
         MATS[mb + 3] * vd.x + MATS[mb + 4] * vd.y + MATS[mb + 5] * vd.z,
@@ -869,7 +930,7 @@ inline float4 stitch_base(int2 loc, int2 dsz, unsigned int index,
     int k1 = min(k0 + 1, N_KEYS - 1);
     float kt = clamp(kf - (float)k0, 0.0f, 1.0f);
 
-    float2 sp = lookup_seam_params(k0, k1, kt, az);
+    float2 sp = SEAM_PARAMS(az);
     float s_az = sp.x;
     float ang_seam = sp.y;
 
@@ -919,7 +980,7 @@ __kernel void stitch_flow(__write_only image2d_t dst,
                           unsigned int index,
                           __read_only image2d_t src0,
                           __read_only image2d_t src1,
-                          __read_only image2d_t mb_corr)
+                          __read_only image2d_t mb_corr FL_ARG)
 {{
     const sampler_t smp_rep = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_REPEAT | CLK_FILTER_LINEAR;
     int2 loc = (int2)(get_global_id(0), get_global_id(1));
@@ -928,7 +989,7 @@ __kernel void stitch_flow(__write_only image2d_t dst,
     int is_uv = (dsz.x < OUT_W) ? 1 : 0;
 
     float ang = 0.0f, az = 0.0f;
-    float4 out_px = stitch_base(loc, dsz, index, src0, src1, &ang, &az);
+    float4 out_px = stitch_base(loc, dsz, index, src0, src1 FL_PASS, &ang, &az);
 
     if (ang > BELT_ANG_MIN && ang < (BELT_ANG_MIN + BELT_ANG_SPAN)) {{
         float bu = az * 0.15915494309189535f;
@@ -947,13 +1008,14 @@ __kernel void stitch_flow(__write_only image2d_t dst,
 __kernel void stitch_flow_plain(__write_only image2d_t dst,
                                 unsigned int index,
                                 __read_only image2d_t src0,
-                                __read_only image2d_t src1)
+                                __read_only image2d_t src1 FL_ARG)
 {{
     int2 loc = (int2)(get_global_id(0), get_global_id(1));
     int2 dsz = get_image_dim(dst);
     if (loc.x >= dsz.x || loc.y >= dsz.y) return;
     float ang = 0.0f, az = 0.0f;
-    write_imagef(dst, loc, out_range(stitch_base(loc, dsz, index, src0, src1, &ang, &az), (dsz.x < OUT_W) ? 1 : 0));
+    int is_uv = (dsz.x < OUT_W) ? 1 : 0;
+    write_imagef(dst, loc, out_range(stitch_base(loc, dsz, index, src0, src1 FL_PASS, &ang, &az), is_uv));
 }}
 """
 
@@ -1053,7 +1115,8 @@ __constant float QROT[N_FRAMES * 4] = {
 
 #if VIEW_FLAT
 // Per output frame: 3x3 view->camera rotation (row-major) + half the image-plane width
-__constant float MATS[N_VIEW * 10] = {
+#define MAT_N @MAT_N@
+__constant float MATS[N_VIEW * MAT_N] = {
 @MATS@
 };
 @VIEW_DIR@
@@ -1537,12 +1600,16 @@ __kernel void stitch_dive(__write_only image2d_t dst,
 
 #if VIEW_FLAT
     // Virtual camera looking straight at the two lenses (no intermediate sphere)
-    int b = min((int)index, N_VIEW - 1) * 10;
+    int b = min((int)index, N_VIEW - 1) * MAT_N;
     float tx = MATS[b + 9];
     float ty = tx * ((float)dsz.y / (float)dsz.x);
     float vx = ((2.0f * ((float)loc.x + 0.5f) / (float)dsz.x) - 1.0f) * tx;
     float vy = (1.0f - (2.0f * ((float)loc.y + 0.5f) / (float)dsz.y)) * ty;
+#if MAT_N > 10
+    float3 vd = view_dir_d(vx, vy, MATS[b + 10]);
+#else
     float3 vd = view_dir(vx, vy);
+#endif
     float3 d = normalize((float3)(
         MATS[b + 0] * vd.x + MATS[b + 1] * vd.y + MATS[b + 2] * vd.z,
         MATS[b + 3] * vd.x + MATS[b + 4] * vd.y + MATS[b + 5] * vd.z,
@@ -1738,12 +1805,14 @@ class RollingShutter:
 def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ratio: float, *,
                     key_base: float = 0.0, view_mats: list[tuple[float, ...]] | None = None,
                     view_curve: float = 0.0, limited_out: bool = False,
-                    rolling: "RollingShutter | None" = None) -> str:
+                    rolling: "RollingShutter | None" = None, flow_img: bool = False) -> str:
     """Instantiate ``_OPENCL_STITCH_TEMPLATE`` (seam flow + multi-band belt kernels) for one clip.
 
     ``key_base`` is the number of frames between the first seam keyframe and output frame 0 (a
     windowed solve); ``view_mats`` renders a virtual camera (projection ``view_curve``, see
-    ``VIEW_DIR_CL``) instead of the sphere.
+    ``VIEW_DIR_CL``) instead of the sphere.  With ``flow_img`` the kernels take the seam
+    parameters from an extra data image (:func:`seam_row_image`) and ``flow`` only gives the table
+    sizes: the text then does not depend on the frame.
     """
     s_rows = []
     d_rows = []
@@ -1766,6 +1835,7 @@ def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ra
         n_bins=flow.n_bins,
         key_step=flow.key_step_frames,
         key_base=key_base,
+        flow_img=1 if flow_img else 0,
         view_flat=1 if view_mats else 0,
         rs_n=rolling.n if rolling and view_mats else 0,
         rs_axis=rolling.axis if rolling else 0,
@@ -1777,6 +1847,7 @@ def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ra
         view_dir=VIEW_DIR_CL,
         out_limited=1 if limited_out else 0,
         n_view=len(view_mats) if view_mats else 0,
+        mat_n=len(view_mats[0]) if view_mats else 10,
         mat_rows=",\n".join("  " + ", ".join(f"{v:.8f}f" for v in m) for m in (view_mats or [])),
         feather_rad=math.radians(2.6),
         feather_water=math.radians(3.0),
@@ -1915,6 +1986,7 @@ def _stitch_opencl_flow(
     return out
 
 
+@functools.lru_cache(maxsize=64)
 def _color_range(path: Path) -> str:
     """``"pc"`` (full) or ``"tv"`` (limited) range of the first video stream."""
     try:
@@ -2187,6 +2259,7 @@ def dive_filter_graph(
         # The kernels work on full-range lens data; a flat delivery is squeezed to limited range at the end
         "@OUT_LIMITED@": "1" if (limited_out and rng_main == "pc") else "0",
         "@N_VIEW@": str(len(view_mats) if view_mats else 0),
+        "@MAT_N@": str(len(view_mats[0]) if view_mats else 10),
         "@MATS@": ",\n".join("  " + ", ".join(f"{v:.8f}f" for v in m) for m in (view_mats or [])),
         "@TAP_ARGS@": "".join(
             f",\n                          __read_only image2d_t tap{i}f"
@@ -2300,6 +2373,30 @@ def run_gpu_ffmpeg(build, *, stage: str, n_frames: int, fps: float, show: bool) 
         run_progress(build(False), stage=stage, total_frames=n_frames, total_s=n_frames / fps, show=show)
 
 
+FLOW_IMG_RANGE = 0.5              # rad covered by the 16-bit codes of a seam data image (kernel: FLOW_IMG_RANGE)
+
+
+def seam_row_image(shifts: list[float], seams: list[float]) -> tuple[bytes, int, int]:
+    """One frame's seam parameters (per azimuth bin: parallax shift and seam offset, rad) as the raw
+    NV12 data image the ``FLOW_IMG`` kernels read; returns ``(bytes, width, height)``."""
+    n = len(shifts)
+
+    def code(v: float) -> tuple[int, int]:
+        c = max(0, min(65535, round((v / FLOW_IMG_RANGE + 1.0) * 0.5 * 65535.0)))
+        return c >> 8, c & 255
+
+    cs, cd = [code(v) for v in shifts], [code(v) for v in seams]
+    luma = bytearray(2 * n * 4)
+    chroma = bytearray(2 * n * 2)
+    for row, codes in enumerate((cs, cd)):
+        for b, (hi, lo) in enumerate(codes):
+            luma[row * 2 * n + b] = hi
+            luma[row * 2 * n + n + b] = lo
+            chroma[row * 2 * n + 2 * b] = hi
+            chroma[row * 2 * n + 2 * b + 1] = lo
+    return bytes(luma) + bytes(chroma), 2 * n, 4
+
+
 def flow_filter_graph(
     td: Path,
     src: Path,
@@ -2321,6 +2418,8 @@ def flow_filter_graph(
     limited_out: bool = False,
     zero_copy: bool = True,
     quiet: bool = False,
+    seam_row: tuple[list[float], list[float]] | None = None,
+    extra_inputs: list[str] | None = None,
 ) -> tuple[str, list[str]]:
     """Bare-lens counterpart of :func:`dive_filter_graph`: the factory-calibrated seam-flow stitch
     (1D epipolar parallax, optimal seam, multi-band seam belt) for exactly ``n_frames`` frames
@@ -2331,18 +2430,41 @@ def flow_filter_graph(
     before anything else sees it.  ``seam_steady`` (seconds, ``math.inf`` = frozen) holds the seam
     geometry steady instead of letting it follow the scene key by key
     (:func:`look360.calib.steady_seam_flow`).  Returns ``(graph, input_options)`` like :func:`dive_filter_graph`.
+
+    ``seam_row = (shifts, seam_offsets)`` gives the seam parameters of the (single) frame instead
+    of solving them here: they are fed to the kernels as a data image, which is a second ffmpeg
+    input -- its arguments are appended to ``extra_inputs`` and belong after the camera file's
+    ``-i``.  The kernel text then is the same for every frame, so the driver's kernel cache makes
+    every frame after the first start at once.
     """
     if info.kind != "dual2":
         zero_copy = False            # the two lenses have to be cropped out of one frame first
     fps_f = info.fps or 30.0
     f_k0 = max(0, frame_base - 6)                       # first seam keyframe: a few frames of lead
-    with stage_progress(f"solving optical-flow seam ({src.name})", show=not quiet):
-        flow = solve_clip_seam_flow(
-            info, calib, swap=swap, color_match=True,
-            window=(max(0.0, pts[f_k0] - 0.0005), (frame_base - f_k0 + n_frames + 12) / fps_f),
-        )
-        if seam_steady > 0.0:
-            flow = steady_seam_flow(flow, fps_f, seam_steady)
+    fps = Fraction(fps_f).limit_denominator(1001)
+    fl_lines: list[str] = []
+    if seam_row is not None:
+        # the frame's seam parameters as data: nothing frame-specific in the kernel text
+        n_bins = len(seam_row[0])
+        flow = SeamFlowSolution(n_keys=1, n_bins=n_bins, key_step_frames=1.0, shifts_rad=[0.0] * n_bins,
+                                seam_delta_rad=[0.0] * n_bins, color_gains=[], rad_scales=[1.0], water_probs=[0.0])
+        data, dw, dh = seam_row_image(seam_row[0], seam_row[1])
+        row_path = td / f"seam_row_{os.getpid()}_{threading.get_ident()}.nv12"       # data, not kernel text
+        row_path.write_bytes(data)
+        if extra_inputs is None:
+            raise LookError("seam_row needs extra_inputs for the data image's ffmpeg input")
+        extra_inputs += ["-f", "rawvideo", "-pixel_format", "nv12", "-video_size", f"{dw}x{dh}",
+                         "-framerate", f"{fps.numerator}/{fps.denominator}", "-i", str(row_path)]
+        fl_lines.append(f"[1:v]settb=expr={fps.denominator}/{fps.numerator},setpts=N,hwupload,split=3[fl0][fl1][fl2]")
+        f_k0 = frame_base
+    else:
+        with stage_progress(f"solving optical-flow seam ({src.name})", show=not quiet):
+            flow = solve_clip_seam_flow(
+                info, calib, swap=swap, color_match=True,
+                window=(max(0.0, pts[f_k0] - 0.0005), (frame_base - f_k0 + n_frames + 12) / fps_f),
+            )
+            if seam_steady > 0.0:
+                flow = steady_seam_flow(flow, fps_f, seam_steady)
     front_cal = calib.rear if swap else calib.front
     rear_cal = calib.front if swap else calib.rear
     rng_main = _color_range(src)
@@ -2350,20 +2472,21 @@ def flow_filter_graph(
     cl_path.write_text(_format_flow_cl(
         flow, w, front_cal, rear_cal, calib.crop_ratio,
         key_base=float(frame_base - f_k0), view_mats=view_mats, view_curve=view_curve,
-        limited_out=limited_out and rng_main == "pc", rolling=rolling))
+        limited_out=limited_out and rng_main == "pc", rolling=rolling, flow_img=seam_row is not None))
     down_path = td / "mb_down.cl"
     down_path.write_text(_OPENCL_MB_DOWN_SRC)
     util_path = td / "gpu_util.cl"
     util_path.write_text(_OPENCL_DIVE_PYR_DOWN_SRC)
 
-    fps = Fraction(fps_f).limit_denominator(1001)
     window = (f"trim=start_frame={skip}:end_frame={skip + n_frames},"
               f"settb=expr={fps.denominator}/{fps.numerator},setpts=N")
     if zero_copy:
         up = f"hwmap=derive_device=opencl,program_opencl=source={util_path}:kernel=dive_copy:inputs=1"
     else:
         up = f"scale=in_range={rng_main}:out_range={rng_main},format=nv12,hwupload=derive_device=opencl"
-    lines: list[str] = []
+    lines: list[str] = list(fl_lines)
+    fl = ("[fl0]", "[fl1]", "[fl2]") if fl_lines else ("", "", "")
+    extra = 1 if fl_lines else 0
     if info.kind == "dual2":
         front_s, rear_s = ("1", "0") if swap else ("0", "1")
         for lens, stream in enumerate((front_s, rear_s)):
@@ -2383,14 +2506,14 @@ def flow_filter_graph(
         lines.append(f"[pb]{rl},{up},split=2[s1a][s1b]")
     # Exact GPU 5-level Burt-Adelson multi-band Laplacian pyramid on the pole-free seam belt
     lines.append(
-        f"[s0a][s1a]program_opencl=source={cl_path}:kernel=mb_belt:inputs=2:size=720x240[mb0];"
+        f"[s0a][s1a]{fl[0]}program_opencl=source={cl_path}:kernel=mb_belt:inputs={2 + extra}:size=720x240[mb0];"
         f"[mb0]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=360x120,split=2[m1a][m1b];"
         f"[m1a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=180x60,split=2[m2a][m2b];"
         f"[m2a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=90x30,split=2[m3a][m3b];"
         f"[m3a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=46x16[m4];"
-        f"[m1b][m2b][m3b][m4]program_opencl=source={cl_path}:kernel=mb_compose:inputs=4:size=720x240[mbc]"
+        f"[m1b][m2b][m3b][m4]{fl[1]}program_opencl=source={cl_path}:kernel=mb_compose:inputs={4 + extra}:size=720x240[mbc]"
     )
-    lines.append(f"[s0b][s1b][mbc]program_opencl=source={cl_path}:kernel=stitch_flow:inputs=3:size={w}x{h}")
+    lines.append(f"[s0b][s1b][mbc]{fl[2]}program_opencl=source={cl_path}:kernel=stitch_flow:inputs={3 + extra}:size={w}x{h}")
     in_opts = ["-hwaccel", "vaapi", "-hwaccel_device", "va"]
     if zero_copy:
         in_opts += ["-hwaccel_output_format", "vaapi", "-extra_hw_frames", "16"]

@@ -97,7 +97,7 @@ def _clean_table(floor: list[float], strength: float) -> list[float] | None:
     return out if max(out) >= 0.02 else None
 
 
-@functools.lru_cache(maxsize=8)          # shots that share a measuring span share the map
+@functools.lru_cache(maxsize=32)
 def estimate_fog_tables(
     src: Path,
     n_streams: int,
@@ -110,7 +110,19 @@ def estimate_fog_tables(
     """Fog map of each lens stream of ``src`` (one table per video stream, ``None`` where a lens
     is clean or could not be measured), from the key frames between ``t0`` and ``t1`` -- widened
     to at least ``FOG_MIN_SPAN`` seconds, because the map needs every part of the lens to have
-    looked at something dark at some point."""
+    looked at something dark at some point.  The measurement itself does not depend on
+    ``strength`` and is kept per span, so trying another strength costs nothing."""
+    floors = _fog_floors(src, n_streams, t0, t1, duration)
+    if floors is None:
+        return [None] * n_streams
+    return [_clean_table(list(floor), strength) for floor in floors]
+
+
+@functools.lru_cache(maxsize=8)          # shots that share a measuring span share the measurement
+def _fog_floors(src: Path, n_streams: int, t0: float, t1: float,
+                duration: float | None) -> tuple[tuple[float, ...], ...] | None:
+    """Per lens stream and map cell, the low percentile over the span of darkest colour channel /
+    surrounding light (``None`` when the span holds too few key frames)."""
     span = t1 - t0
     if span < FOG_MIN_SPAN:
         t0 -= 0.5 * (FOG_MIN_SPAN - span)
@@ -143,10 +155,10 @@ def estimate_fog_tables(
     row_w = 2 * n_streams * g
     n = len(raw) // (row_w * g)
     if n < FOG_MIN_FRAMES:
-        return [None] * n_streams
+        return None
     lin = [(v / 255.0) ** 2.2 for v in range(256)]
     k = max(1, round(FOG_PERCENTILE * (n - 1)))
-    tables: list[list[float] | None] = []
+    floors: list[tuple[float, ...]] = []
     for s in range(n_streams):
         floor = [0.0] * (g * g)
         for y in range(g):
@@ -156,8 +168,8 @@ def estimate_fog_tables(
                     lin[raw[f * row_w * g + d_off]] / max(raw[f * row_w * g + d_off + g] / 255.0, 1.0e-3)
                     for f in range(n))
                 floor[y * g + x] = vals[k]
-        tables.append(_clean_table(floor, strength))
-    return tables
+        floors.append(tuple(floor))
+    return tuple(floors)
 
 
 _FOG_CL = r"""

@@ -81,6 +81,41 @@ from .util import (
 )
 
 
+# How the camera gets from one keyframe to the next:
+TRANSITIONS = ("spline",        # one continuous move through the keyframes (monotone cubic, no overshoot)
+               "smoothstep",    # ease out of this keyframe and into the next (at rest at both)
+               "linear",        # constant speed
+               "ease-in",       # start slowly, arrive at full speed
+               "ease-out",      # leave at full speed, arrive slowly
+               "hold")          # stay here, then cut to the next keyframe
+_TRANSITION_ALIASES = {"smooth": "smoothstep", "ease": "smoothstep", "ease-in-out": "smoothstep", "easeinout": "smoothstep",
+                       "in": "ease-in", "easein": "ease-in", "out": "ease-out", "easeout": "ease-out",
+                       "step": "hold", "cut": "hold", "line": "linear"}
+
+
+def transition_name(name) -> str:
+    key = str(name).strip().lower().replace("_", "-").replace(" ", "-")
+    key = _TRANSITION_ALIASES.get(key, key)
+    if key not in TRANSITIONS:
+        raise LookError(f"unknown transition '{name}' (available: {', '.join(TRANSITIONS)})")
+    return key
+
+
+SPEED_MIN, SPEED_MAX = 0.5, 20.0         # playback speed of a shot or of one keyframe interval
+
+
+def speed_value(value) -> float:
+    """A playback speed from a plan (``1`` = as shot, ``4`` = four times faster, ``0.5`` = half speed),
+    kept in steps of 0.1."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise LookError(f"invalid speed {value!r} (expected {SPEED_MIN:g} ... {SPEED_MAX:g})") from None
+    if not SPEED_MIN - 1e-9 <= v <= SPEED_MAX + 1e-9:
+        raise LookError(f"invalid speed {v:g} (expected {SPEED_MIN:g} ... {SPEED_MAX:g})")
+    return round(v, 1)
+
+
 @dataclass
 class Shot:
     start: float
@@ -100,15 +135,29 @@ class Shot:
     coord_frame: str = "camera"  # "camera" | "world" (gravity-leveled FlowState world)
     horizon_lock: bool = True
     ease: str = "smoothstep"     # "smoothstep" (ease to rest at every keyframe) | "spline" (one continuous move)
+    transitions: list[str] | None = None     # per keyframe, how the camera gets from it to the next (TRANSITIONS)
     curve: float = 0.0           # view projection: 0 rectilinear ... 1 stereographic (direct renders only)
+    curves: list[float] | None = None    # the projection per keyframe, when it changes within the shot
+    speed: float = 1.0                   # playback speed of the whole shot (direct renders only)
+    speeds: list[float] | None = None    # per keyframe: the speed from it to the next, where it changes
 
     @property
     def fov(self) -> float:
         return self.fov0
 
     @property
+    def easing(self):
+        """What the keyframe evaluator takes: the shot's one easing, or the transition of every segment."""
+        return tuple(self.transitions) if self.transitions else self.ease
+
+    @property
     def dur(self) -> float:
         return max(0.1, self.end - self.start)
+
+    @property
+    def retimed(self) -> bool:
+        """Whether any part of the shot plays faster or slower than it was shot."""
+        return any(abs(v - 1.0) > 1e-6 for v in (self.speeds or [self.speed]))
 
     @property
     def pans(self) -> bool:
@@ -137,14 +186,22 @@ class Shot:
         if self.keyframes:
             d["keyframes"] = [[round(t, 3), round(y, 2), round(p, 2), round(f, 2)]
                               for t, y, p, f in self.keyframes]
+            if self.curves:
+                d["keyframes"] = [k + [round(c, 3)] for k, c in zip(d["keyframes"], self.curves)]
         if self.coord_frame != "camera":
             d["coord_frame"] = self.coord_frame
         if not self.horizon_lock:
             d["horizon_lock"] = False
         if self.ease != "smoothstep":
             d["ease"] = self.ease
+        if self.transitions:
+            d["transitions"] = list(self.transitions)
         if self.curve > 0.0:
             d["curve"] = round(self.curve, 3)
+        if self.speeds:
+            d["speeds"] = [round(v, 1) for v in self.speeds]
+        elif abs(self.speed - 1.0) > 1e-6:
+            d["speed"] = round(self.speed, 1)
         if self.note:
             d["note"] = self.note
         if self.score is not None:
@@ -155,7 +212,8 @@ class Shot:
 
     @classmethod
     def from_dict(cls, d: dict, *, default_coord_frame: str = "camera",
-                  default_ease: str = "smoothstep", default_curve: float = 0.0) -> "Shot":
+                  default_ease: str = "smoothstep", default_curve: float = 0.0,
+                  default_speed: float = 1.0) -> "Shot":
         def pair(v, default=0.0):
             if isinstance(v, (list, tuple)):
                 return (float(v[0]), float(v[-1])) if v else (default, default)
@@ -179,9 +237,32 @@ class Shot:
         ease = str(d.get("ease", default_ease)).lower()
         if ease not in ("smoothstep", "spline"):
             raise LookError(f"invalid ease '{ease}' (expected 'smoothstep' or 'spline')")
+        # "transitions": how the camera gets from each keyframe to the next, where that differs within the shot
+        transitions = None
+        if kfs and isinstance(d.get("transitions"), (list, tuple)):
+            transitions = [transition_name(x) if x else ease for x in d["transitions"]][:len(kfs)]
+            transitions += [ease] * (len(kfs) - len(transitions))
+            if len(set(transitions[:-1] or transitions)) == 1 and transitions[0] in ("smoothstep", "spline"):
+                ease, transitions = transitions[0], None        # the same everywhere: a plain shot easing
         curve = float(d.get("curve", default_curve) or 0.0)
         if not 0.0 <= curve <= 1.0:
             raise LookError(f"invalid curve {curve:g} (expected 0 = rectilinear ... 1 = stereographic)")
+        # a fifth number in a keyframe is the projection at that keyframe; it is blended in between
+        curves = None
+        if d.get("keyframes") and any(len(k) > 4 for k in d["keyframes"]):
+            curves = [float(k[4]) if len(k) > 4 else curve for k in d["keyframes"]]
+            if any(not 0.0 <= c <= 1.0 for c in curves):
+                raise LookError("invalid keyframe curve (expected 0 = rectilinear ... 1 = stereographic)")
+            if max(curves) - min(curves) < 1e-6:
+                curve, curves = curves[0], None                 # the same everywhere: a plain shot curve
+        # "speed": how fast the shot plays; "speeds": the same per keyframe interval
+        speed = speed_value(d.get("speed", default_speed) or 1.0)
+        speeds = None
+        if kfs and isinstance(d.get("speeds"), (list, tuple)):
+            speeds = [speed_value(x) if x else speed for x in d["speeds"]][:len(kfs)]
+            speeds += [speeds[-1] if speeds else speed] * (len(kfs) - len(speeds))
+            if len(set(speeds[:-1] or speeds)) == 1:
+                speed, speeds = speeds[0], None                 # the same everywhere: a plain shot speed
         return cls(start=float(d["start"]), end=float(d["end"]),
                    yaw0=y0, yaw1=y1, pitch0=p0, pitch1=p1, fov0=f0, fov1=f1,
                    name=str(d.get("name", "")), note=str(d.get("note", "")),
@@ -190,7 +271,8 @@ class Shot:
                    smoothing=int(d.get("smoothing", 25)),
                    coord_frame=coord,
                    horizon_lock=bool(d.get("horizon_lock", True)),
-                   ease=ease, curve=curve)
+                   ease=ease, transitions=transitions, curve=curve, curves=curves,
+                   speed=speed, speeds=speeds)
 
     @property
     def safe_name(self) -> str:
@@ -253,7 +335,8 @@ def plan_shots(plan: dict) -> list[Shot]:
     default_cf = str(plan.get("coord_frame", "camera")).lower()
     default_ease = str(plan.get("ease", "smoothstep")).lower()
     return [Shot.from_dict(d, default_coord_frame=default_cf, default_ease=default_ease,
-                           default_curve=float(plan.get("curve", 0.0) or 0.0))
+                           default_curve=float(plan.get("curve", 0.0) or 0.0),
+                           default_speed=speed_value(plan.get("speed", 1.0) or 1.0))
             for d in plan["shots"]]
 
 
@@ -285,19 +368,54 @@ def _spline_tangents(kfs: tuple[tuple[float, float, float, float], ...]) -> tupl
     return tuple(_pchip_tangents(ts, [k[c] for k in kfs]) for c in (1, 2, 3))
 
 
+def _segment_u(kind: str, x: float) -> float:
+    """Progress 0..1 along a segment of the given transition at time fraction ``x``."""
+    x = max(0.0, min(1.0, x))
+    if kind == "linear":
+        return x
+    if kind == "ease-in":
+        return x * x
+    if kind == "ease-out":
+        return 1.0 - (1.0 - x) * (1.0 - x)
+    if kind == "hold":
+        return 1.0 if x >= 1.0 else 0.0
+    return _smoothstep(x)
+
+
 def _eval_keyframes(
     kfs: list[tuple[float, float, float, float]],
     t_abs: float,
-    ease: str = "smoothstep",
+    ease="smoothstep",
 ) -> tuple[float, float, float]:
     """Evaluate ``(yaw, pitch, fov)`` along keyframes.
 
     ``smoothstep`` eases to rest at every keyframe (a sequence of separate moves); ``spline`` runs
     one continuous monotone-cubic move through all of them (velocity never drops to zero between
-    keyframes unless the motion reverses there).
+    keyframes unless the motion reverses there).  ``ease`` may also be a sequence with one
+    transition per keyframe (``TRANSITIONS``): entry ``i`` is how the camera gets from keyframe
+    ``i`` to the next.
     """
     if t_abs <= kfs[0][0]:
         return kfs[0][1], kfs[0][2], kfs[0][3]
+    if not isinstance(ease, str):
+        kinds = list(ease)
+        tangents = (_spline_tangents(tuple(tuple(k) for k in kfs))
+                    if len(kfs) >= 3 and any(k == "spline" for k in kinds) else None)
+        for i in range(len(kfs) - 1):
+            t0, y0, p0, f0 = kfs[i]
+            t1, y1, p1, f1 = kfs[i + 1]
+            if t_abs <= t1:
+                kind = kinds[i] if i < len(kinds) and kinds[i] else "smoothstep"
+                h = max(0.001, t1 - t0)
+                x = (t_abs - t0) / h
+                if kind == "spline" and tangents is not None:
+                    x2, x3 = x * x, x * x * x
+                    h00, h10, h01, h11 = 2 * x3 - 3 * x2 + 1, x3 - 2 * x2 + x, 3 * x2 - 2 * x3, x3 - x2
+                    return tuple(h00 * a + h10 * h * m[i] + h01 * b + h11 * h * m[i + 1]
+                                 for a, b, m in ((y0, y1, tangents[0]), (p0, p1, tangents[1]), (f0, f1, tangents[2])))
+                u = _segment_u("smoothstep" if kind == "spline" else kind, x)
+                return y0 + (y1 - y0) * u, p0 + (p1 - p0) * u, f0 + (f1 - f0) * u
+        return kfs[-1][1], kfs[-1][2], kfs[-1][3]
     spline = ease == "spline" and len(kfs) >= 3
     tangents = _spline_tangents(tuple(tuple(k) for k in kfs)) if spline else None
     for i in range(len(kfs) - 1):
@@ -329,7 +447,7 @@ def _shot_keyframes(shot: Shot) -> list[tuple[float, float, float, float]]:
 
 def _eval_shot(shot: Shot, t_abs: float) -> tuple[float, float, float]:
     """Evaluate (yaw, pitch, fov) at absolute clip time `t_abs` with smooth easing."""
-    return _eval_keyframes(_shot_keyframes(shot), t_abs, shot.ease)
+    return _eval_keyframes(_shot_keyframes(shot), t_abs, shot.easing)
 
 
 def _to_world_keyframes(
@@ -520,6 +638,13 @@ __kernel void eq2flat_cubic(__write_only image2d_t dst,
 """
 
 
+def _eval_curve(world_kfs: list[tuple[float, float, float, float]], curves: list[float], t_abs: float,
+                ease: str = "smoothstep") -> float:
+    """The projection parameter at ``t_abs``: per-keyframe values blended with the path's easing."""
+    c = _eval_keyframes([(k[0], cv, 0.0, 0.0) for k, cv in zip(world_kfs, curves)], t_abs, ease)[0]
+    return min(1.0, max(0.0, c))
+
+
 def _view_matrices(
     world_kfs: list[tuple[float, float, float, float]],
     pts: tuple[float, ...],
@@ -528,20 +653,24 @@ def _view_matrices(
     f_end: int,
     ease: str = "smoothstep",
     curve: float = 0.0,
+    curves: list[float] | None = None,
 ) -> list[tuple[float, ...]]:
     """Per output frame: row-major 3x3 view->camera rotation followed by half the image-plane
-    width (``tan(hfov / 2)`` for a rectilinear view, see :func:`look360.stitch.view_half_width`)."""
+    width (``tan(hfov / 2)`` for a rectilinear view, see :func:`look360.stitch.view_half_width`).
+    With ``curves`` (the projection per keyframe) each row ends with that frame's projection."""
     rows: list[tuple[float, ...]] = []
     for f in range(f_start, f_end):
         wy, wp, fov = _eval_keyframes(world_kfs, pts[f], ease)
         fi = max(0, min(len(rotations) - 1, f))
         m = matmul(rotations[fi], v360_matrix(wy, wp, 0.0))
+        d = _eval_curve(world_kfs, curves, pts[f], ease) if curves else curve
+        tail: tuple[float, ...] = (d,) if curves else ()
         rows.append((
             m[0][0], m[0][1], m[0][2],
             m[1][0], m[1][1], m[1][2],
             m[2][0], m[2][1], m[2][2],
-            view_half_width(fov, curve),
-        ))
+            view_half_width(fov, d),
+        ) + tail)
     return rows
 
 
@@ -566,6 +695,80 @@ def _world_matrices(
             view_half_width(fov, curve),
         ))
     return rows
+
+
+def speed_runs(shot: Shot, pts, f_start: int, f_end: int) -> list[tuple[int, int, int]] | None:
+    """The shot's frames as runs of one playback speed: ``[(a, b, tenths)]`` -- frames ``a .. b-1``
+    (counted from the shot's first frame) play at ``tenths / 10`` times the speed they were shot at.
+    ``None`` when the whole shot plays as shot.  With ``"speeds"`` the speed of keyframe ``i`` holds
+    from that keyframe to the next; what lies before the first keyframe plays like the first
+    interval, what lies after the last like the last interval."""
+    n = f_end - f_start
+
+    def tenths(v) -> int:
+        return max(int(round(SPEED_MIN * 10)), min(int(round(SPEED_MAX * 10)), int(round(float(v) * 10))))
+
+    runs: list[tuple[int, int, int]] = []
+    if shot.speeds and shot.keyframes and len(shot.keyframes) > 1:
+        cuts = [min(n, max(0, _nearest_frame(pts, k[0]) - f_start)) for k in shot.keyframes]
+        a = 0
+        for i in range(len(cuts) - 1):
+            b = n if i == len(cuts) - 2 else cuts[i + 1]
+            if b <= a:
+                continue
+            p = tenths(shot.speeds[i])
+            if runs and runs[-1][2] == p:
+                runs[-1] = (runs[-1][0], b, p)
+            else:
+                runs.append((a, b, p))
+            a = b
+    if not runs:
+        runs = [(0, n, tenths(shot.speeds[0] if shot.speeds else shot.speed))]
+    return None if all(p == 10 for _a, _b, p in runs) else runs
+
+
+def retime_frames(runs: list[tuple[int, int, int]]) -> tuple[list[int], list[int]]:
+    """Which frame of the shot each frame of the retimed clip shows, and at which output frame each
+    run starts.  Output frame ``j`` of a run shows its frame ``floor(j * tenths / 10)``: a fast run
+    skips frames, a slow one shows frames twice.  All in whole numbers, so ffmpeg's ``select`` /
+    ``setpts`` expressions (:func:`retime_filters`) pick exactly these frames."""
+    src: list[int] = []
+    starts: list[int] = []
+    for i, (a, b, p) in enumerate(runs):
+        starts.append(len(src))
+        n_i = -(-(b - a) * 10 // p)
+        if i == len(runs) - 1 and p < 10:
+            n_i = -(-(b - a - 1) * 10 // p) + 1         # nothing repeats the last frame after the end
+        src += [a + (j * p) // 10 for j in range(n_i)]
+    return src, starts
+
+
+def retime_filters(runs: list[tuple[int, int, int]], fps_q: Fraction) -> str:
+    """The filter chain that turns the shot's frames into the retimed clip (appended after the
+    last GPU stage: frames are dropped / repeated by reference, the picture is not resampled).
+    ``setpts`` numbers every frame with the output frame it is first shown at, ``select`` drops
+    those a fast run skips, ``fps`` repeats a frame over the gaps a slow run leaves."""
+    src, starts = retime_frames(runs)
+    n = runs[-1][1]
+    sel = "+".join(f"between(n,{a},{b - 1})*eq(floor(ceil((n-{a})*10/{p})*{p}/10),n-{a})" for a, b, p in runs)
+    num = "+".join(f"between(N,{a},{b - 1})*({j}+ceil((N-{a})*10/{p}))" for (a, b, p), j in zip(runs, starts))
+    # The fps filter only lets a frame go when it has seen the next one, and keeps the very last to
+    # itself: one copy of the last frame is added behind the end and numbered one past the clip.
+    return (f",tpad=stop=1:stop_mode=clone,settb=expr={fps_q.denominator}/{fps_q.numerator},"
+            f"setpts='{num}+eq(N,{n})*{len(src)}',select='{sel}+eq(n,{n})',"
+            f"fps={fps_q.numerator}/{fps_q.denominator}")
+
+
+def retimed_duration(shot: Shot) -> float:
+    """Length of the shot as it plays, in seconds (keyframe times instead of frames: an estimate
+    good to a frame or two, for listings)."""
+    if not shot.retimed:
+        return shot.dur
+    if not (shot.speeds and shot.keyframes and len(shot.keyframes) > 1):
+        return shot.dur / max(SPEED_MIN, shot.speeds[0] if shot.speeds else shot.speed)
+    ts = [min(shot.end, max(shot.start, k[0])) for k in shot.keyframes]
+    ts[0], ts[-1] = shot.start, shot.end
+    return sum((ts[i + 1] - ts[i]) / max(SPEED_MIN, shot.speeds[i]) for i in range(len(ts) - 1))
 
 
 def _reframe_direct(
@@ -604,8 +807,11 @@ def _reframe_direct(
     # decode from the keyframe that still leaves the earliest temporal tap decodable
     seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f_start, lead=-min(taps + (0,)))
     tail, codec = encoder(chosen_enc, crf)
-    mats = _view_matrices(world_kfs, pts, rotations, f_start, f_end, shot.ease, shot.curve)
+    mats = _view_matrices(world_kfs, pts, rotations, f_start, f_end, shot.easing, shot.curve, shot.curves)
     fin = finish if finish is not None and finish.picture else None
+    if shot.curves and fin is not None and fin.denoise > 0:
+        raise LookError(f"shot '{shot.name}': the clean-up pass (\"denoise\") needs one plain projection for the "
+                        "whole shot; this shot changes its flattening between keyframes")
     # with a clean-up pass the shot is stitched at the lens' native scale and enlarged afterwards
     ww, wh = fin.work_size(w, h) if fin else (w, h)
     rolling = None
@@ -639,6 +845,22 @@ def _reframe_direct(
         if not any(t is not None for t in fog):
             fog = None
     fps_q = Fraction(info.fps or 30.0).limit_denominator(1001)
+    # speed: every frame of the shot is stitched and finished as usual (so the clean-up pass still sees
+    # true neighbours in time); frames are skipped / repeated after the last GPU stage, by reference
+    runs = speed_runs(shot, pts, f_start, f_end)
+    retime = retime_filters(runs, fps_q) if runs else ""
+    n_play = len(retime_frames(runs)[0]) if runs else n_out
+    if runs and fin is not None and (fin.fade_in > 0.0 or fin.fade_out > 0.0):
+        # fades are given in seconds of the clip as it plays; the kernel counts the shot's own frames
+        played = retime_frames(runs)[0]
+        k_in = min(n_play - 1, int(round(fin.fade_in * float(fps_q))))
+        k_out = min(n_play - 1, int(round(fin.fade_out * float(fps_q))))
+        fin = dataclasses.replace(
+            fin, fade_in=played[k_in] / float(fps_q) if fin.fade_in > 0.0 else 0.0,
+            fade_out=(n_out - played[n_play - 1 - k_out]) / float(fps_q) if fin.fade_out > 0.0 else 0.0)
+    if runs and show_progress:
+        print("  speed: " + ", ".join(f"{p / 10:g}x for {(b - a) / float(fps_q):.1f} s" for a, b, p in runs)
+              + f"  ->  {n_play / float(fps_q):.1f} s")
 
     with tempfile.TemporaryDirectory() as td:
         def build(zero_copy: bool) -> list:
@@ -660,15 +882,15 @@ def _reframe_direct(
                 node = ";".join([f"{node}[st]"] + mctf_graph(
                     Path(td), w=ww, h=wh, out_w=w, out_h=h, n_frames=n_out,
                     norm_ts=f"settb=expr={fps_q.denominator}/{fps_q.numerator},setpts=N",
-                    world_mats=_world_matrices(world_kfs, pts, f_start, f_end, shot.ease, shot.curve),
+                    world_mats=_world_matrices(world_kfs, pts, f_start, f_end, shot.easing, shot.curve),
                     curve=shot.curve, fin=fin, fps=float(fps_q)))
                 # the last stage hands its frames straight to the mapping / download below
                 assert node.endswith("[fin]")
                 node = node[: -len("[fin]")]
             if chosen_enc in ("vaapi", "h264_vaapi"):
-                v_chain = f"{node},hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=16[o]"
+                v_chain = f"{node},hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=16{retime}[o]"
             else:
-                v_chain = f"{node},hwdownload,format=nv12{tail}[o]"
+                v_chain = f"{node},hwdownload,format=nv12{tail}{retime}[o]"
             cmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-init_hw_device", f"vaapi=va:{VAAPI_DEV}",
@@ -678,13 +900,28 @@ def _reframe_direct(
             if seek_t > 0.0:
                 cmd += ["-ss", f"{seek_t:.6f}"]
             cmd += ["-i", str(insv)]
-            maps = ["-map", "[o]", "-frames:v", str(n_out)]
+            maps = ["-map", "[o]", "-frames:v", str(n_play)]
             if audio and info.audio:
                 frame_dur = 1.0 / (info.fps or 30.0)
                 # Separate audio-only input guarantees 0.000s A/V sync independent of video keyframe seek
                 cmd += ["-vn", "-i", str(insv)]
-                v_chain += (f";[1:a:0]atrim=start={pts[f_start]:.6f}:end={pts[f_end - 1] + frame_dur:.6f},"
-                            f"asetpts=PTS-STARTPTS[ao]")
+                if runs:
+                    # the sound of every run at the speed of its picture (same pitch), cut to the
+                    # exact length of that run's frames so that the two cannot drift apart
+                    played, starts = retime_frames(runs)
+                    ends = starts[1:] + [len(played)]
+                    v_chain += f";[1:a:0]asplit={len(runs)}" + "".join(f"[as{i}]" for i in range(len(runs)))
+                    for i, ((a, b, p), j0, j1) in enumerate(zip(runs, starts, ends)):
+                        t_a = pts[f_start + a]
+                        t_b = pts[f_start + b] if f_start + b < len(pts) else pts[f_end - 1] + frame_dur
+                        tempo = f",atempo={p / 10:g}" if p != 10 else ""
+                        v_chain += (f";[as{i}]atrim=start={t_a:.6f}:end={t_b:.6f},asetpts=PTS-STARTPTS{tempo},"
+                                    f"apad,atrim=end={(j1 - j0) / float(fps_q):.6f},asetpts=PTS-STARTPTS[ar{i}]")
+                    v_chain += (";" + "".join(f"[ar{i}]" for i in range(len(runs)))
+                                + f"concat=n={len(runs)}:v=0:a=1[ao]")
+                else:
+                    v_chain += (f";[1:a:0]atrim=start={pts[f_start]:.6f}:end={pts[f_end - 1] + frame_dur:.6f},"
+                                f"asetpts=PTS-STARTPTS[ao]")
                 maps += ["-map", "[ao]", "-c:a", "aac", "-b:a", "192k"]
             else:
                 maps += ["-an"]
@@ -693,7 +930,7 @@ def _reframe_direct(
 
         stage = (f"stitching + stabilizing + cleaning 3D GPU ({ww}x{wh} -> {w}x{h})" if fin and fin.denoise
                  else f"stitching + stabilizing 3D GPU ({w}x{h})")
-        run_gpu_ffmpeg(build, stage=stage, n_frames=n_out, fps=info.fps or 30.0, show=show_progress)
+        run_gpu_ffmpeg(build, stage=stage, n_frames=n_play, fps=info.fps or 30.0, show=show_progress)
     return out
 
 
@@ -817,7 +1054,7 @@ def _reframe_flowstate(
         return _reframe_flowstate_opencl(
             info, world_kfs, pts, kf_pts, rotations, f_start, f_end, out,
             w=w, h=h, crf=crf, chosen_enc=chosen_enc, interp=interp,
-            audio=audio, ease=shot.ease, show_progress=show_progress,
+            audio=audio, ease=shot.easing, show_progress=show_progress,
         )
 
     seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f_start)
@@ -832,7 +1069,7 @@ def _reframe_flowstate(
         cmds_path, (y0, p0, r0) = _sendcmd_flowstate(
             world_kfs, pts, rotations, f_start, f_end,
             cmd_dir / f"cmds_{safe_name(out.stem)}.txt",
-            ease=shot.ease,
+            ease=shot.easing,
         )
         v_chain = (
             f"[0:v]trim=start_frame={skip}:end_frame={skip + n_out},"
@@ -1235,13 +1472,25 @@ def sphere_size(insv: Path) -> tuple[int, int]:
 
 
 def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, quality: int = 3,
-                 matrix: str = "bt601") -> Path:
+                 matrix: str = "bt601", seam_row: tuple[list[float], list[float]] | None = None,
+                 fog: list | None = None, gpu_jpeg: bool = False, kernel_dir: Path | None = None) -> Path:
     """One frame of the stitched sphere (equirect) straight from a bare-lens camera file, as a
     JPEG: the frame nearest ``t`` through the factory-calibrated seam-flow stitch of a direct
-    render, at the lenses' full resolution unless ``width`` asks for less.  Only that frame's
-    neighbourhood is decoded and seam-solved, so it takes seconds wherever it lies in the clip.
+    render, at the lenses' full resolution unless ``width`` asks for less.
+
+    By default the seam is solved for that frame's neighbourhood and compiled into the kernels
+    (~13 s per frame, half of it compilation).  ``seam_row`` -- the frame's seam parameters from a
+    solution made earlier (:func:`look360.calib.seam_row`) -- is fed in as data instead: nothing is
+    solved, and the kernel text is the same for every frame -- provided the kernel files also keep
+    their place: ffmpeg stamps a kernel file's path into the program, so give a ``kernel_dir`` that
+    stays (one call at a time per directory); the GPU driver's kernel cache then makes each frame
+    after the first take about a second and a half.  ``fog`` (lens-fog tables,
+    :func:`look360.fog.estimate_fog_tables`) takes the veil off the lenses first, as a render with
+    ``"defog"`` does.
+
     ``matrix="bt709"`` leaves the picture in the camera's own YCbCr matrix instead of converting
-    it to the one a JPEG is read with (for a reader that undoes that itself)."""
+    it to the one a JPEG is read with (for a reader that undoes that itself).  ``gpu_jpeg`` also
+    encodes the JPEG on the GPU (VAAPI; full-range lenses only), which always leaves that matrix."""
     info = inspect(insv)
     calib = parse_insv_calibration(insv)
     if calib is None:
@@ -1257,22 +1506,42 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
     # a JPEG is read as full-range BT.601; the lenses are BT.709 in their own range
     rng = "full" if _color_range(insv) == "pc" else "limited"
     out_matrix = "bt709" if matrix == "bt709" else "bt601"
+    on_gpu = gpu_jpeg and rng == "full" and has_vaapi()
     out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as td:
+    rows: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        if kernel_dir is not None:
+            td = Path(kernel_dir)
+            td.mkdir(parents=True, exist_ok=True)
+
         def build(zero_copy: bool) -> list:
-            node, in_opts = flow_filter_graph(Path(td), insv, info, calib, w=w, h=h, n_frames=1, pts=pts,
-                                              frame_base=f, skip=skip, zero_copy=zero_copy, quiet=True)
+            extra: list[str] = []
+            node, in_opts = flow_filter_graph(td, insv, info, calib, w=w, h=h, n_frames=1, pts=pts,
+                                              frame_base=f, skip=skip, fog=fog, zero_copy=zero_copy, quiet=True,
+                                              seam_row=seam_row, extra_inputs=extra if seam_row is not None else None)
             cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                    "-init_hw_device", f"vaapi=va:{VAAPI_DEV}", "-init_hw_device", "opencl=ocl@va",
                    "-filter_hw_device", "ocl"] + in_opts
             if seek_t > 0.0:
                 cmd += ["-ss", f"{seek_t:.6f}"]
-            return cmd + ["-i", str(insv), "-filter_complex",
+            cmd += ["-i", str(insv)] + extra
+            if extra:
+                rows.append(Path(extra[-1]))
+            if on_gpu:
+                return cmd + ["-filter_complex", f"{node},hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=4[o]",
+                              "-map", "[o]", "-frames:v", "1", "-c:v", "mjpeg_vaapi", "-global_quality", "90",
+                              "-f", "image2", str(out)]
+            return cmd + ["-filter_complex",
                           f"{node},hwdownload,format=nv12,scale=in_range={rng}:out_range=full:"
                           f"in_color_matrix=bt709:out_color_matrix={out_matrix},format=yuvj420p[o]",
                           "-map", "[o]", "-frames:v", "1", "-q:v", str(int(quality)), "-f", "image2", str(out)]
 
-        run_gpu_ffmpeg(build, stage="stitching one frame", n_frames=1, fps=info.fps or 30.0, show=False)
+        try:
+            run_gpu_ffmpeg(build, stage="stitching one frame", n_frames=1, fps=info.fps or 30.0, show=False)
+        finally:
+            for row in rows:
+                row.unlink(missing_ok=True)
     return out
 
 
@@ -1370,11 +1639,14 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
                          audio=audio, stabilize=stabilize, temporal_fill=temporal_fill,
                          finish=fin, show_progress=show_progress)
         else:
-            if sh.curve > 0.0:
+            if sh.curve > 0.0 or sh.curves:
                 raise LookError(f"shot '{sh.name}': \"curve\" needs a direct render (a plan with 'insv', "
                                 "without --from-master)")
             if look or grade:
                 raise LookError("a look / grade needs a direct render (a plan with 'insv', without --from-master)")
+            if sh.retimed:
+                raise LookError(f"shot '{sh.name}': \"speed\" needs a direct render (a plan with 'insv', "
+                                "without --from-master)")
             reframe(info, sh, out, out_w=w, out_h=h, crf=crf,
                     preset=preset, interp=interp, audio=audio,
                     stabilize=stabilize, insv=insv_src,

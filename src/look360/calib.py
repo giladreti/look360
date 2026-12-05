@@ -24,6 +24,7 @@ For each video clip, solves:
 from __future__ import annotations
 
 import functools
+import json
 import math
 import re
 import struct
@@ -249,6 +250,62 @@ class SeamFlowSolution:
     water_probs: list[float] = field(default_factory=list)
     dive_case_active: bool = False
     submerged_frac: float = 0.0
+
+
+def seam_row(flow: SeamFlowSolution, key_pos: float) -> tuple[list[float], list[float]]:
+    """The seam parameters at key position ``key_pos`` (in keys, fractional) of a solution: parallax
+    shift and seam offset per azimuth bin, interpolated between the two keys as the kernels do."""
+    n = flow.n_bins
+    kf = min(max(float(key_pos), 0.0), flow.n_keys - 1.0)
+    k0 = int(kf)
+    k1 = min(k0 + 1, flow.n_keys - 1)
+    t = kf - k0
+    a, b = k0 * n, k1 * n
+    return ([flow.shifts_rad[a + i] * (1.0 - t) + flow.shifts_rad[b + i] * t for i in range(n)],
+            [flow.seam_delta_rad[a + i] * (1.0 - t) + flow.seam_delta_rad[b + i] * t for i in range(n)])
+
+
+def seam_flow_slice(flow: SeamFlowSolution, k0: int, k1: int) -> SeamFlowSolution:
+    """Keys ``k0`` .. ``k1`` (exclusive) of a solution as a solution of their own (seam geometry only)."""
+    k0 = max(0, min(flow.n_keys - 1, int(k0)))
+    k1 = max(k0 + 1, min(flow.n_keys, int(k1)))
+    n = flow.n_bins
+    return SeamFlowSolution(
+        n_keys=k1 - k0, n_bins=n, key_step_frames=flow.key_step_frames,
+        shifts_rad=flow.shifts_rad[k0 * n:k1 * n], seam_delta_rad=flow.seam_delta_rad[k0 * n:k1 * n],
+        color_gains=[], n_col_bins=flow.n_col_bins,
+        rad_scales=flow.rad_scales[k0:k1] or [1.0] * (k1 - k0), water_probs=flow.water_probs[k0:k1] or [0.0] * (k1 - k0))
+
+
+def save_seam_flow(flow: SeamFlowSolution, path: Path, src: Path) -> None:
+    """Keep the seam geometry of a whole-clip solution next to the proxies, to stitch single frames
+    of that clip later without solving again (:func:`load_seam_flow`)."""
+    st = src.stat()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_text(json.dumps({
+        "version": 1, "source": src.name, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+        "n_keys": flow.n_keys, "n_bins": flow.n_bins, "key_step_frames": flow.key_step_frames,
+        "shifts_rad": [round(v, 6) for v in flow.shifts_rad],
+        "seam_delta_rad": [round(v, 6) for v in flow.seam_delta_rad]}, separators=(",", ":")))
+    tmp.replace(path)
+
+
+def load_seam_flow(path: Path, src: Path) -> SeamFlowSolution | None:
+    """The solution saved by :func:`save_seam_flow`, or ``None`` when there is none for this file."""
+    try:
+        d = json.loads(path.read_text())
+        st = src.stat()
+        if d.get("version") != 1 or d.get("size") != st.st_size or d.get("mtime_ns") != st.st_mtime_ns:
+            return None
+        n_keys, n_bins = int(d["n_keys"]), int(d["n_bins"])
+        if len(d["shifts_rad"]) != n_keys * n_bins or len(d["seam_delta_rad"]) != n_keys * n_bins:
+            return None
+        return SeamFlowSolution(n_keys=n_keys, n_bins=n_bins, key_step_frames=float(d["key_step_frames"]),
+                                shifts_rad=d["shifts_rad"], seam_delta_rad=d["seam_delta_rad"], color_gains=[],
+                                rad_scales=[1.0] * n_keys, water_probs=[0.0] * n_keys)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def steady_seam_flow(flow: SeamFlowSolution, fps: float, seconds: float) -> SeamFlowSolution:
