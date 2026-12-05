@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "look360"
-version = "0.2.0"
+version = "1.0.0"
 description = "Stitch, stabilise and reframe Insta360 X4 footage with a virtual camera: a web editor and a plan-file CLI on top of ffmpeg."
 readme = "README.md"
 requires-python = ">=3.9"
