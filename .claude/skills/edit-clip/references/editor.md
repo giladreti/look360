@@ -16,14 +16,17 @@ the address; you cannot see the page.
 
 - **Aim.** Paused, dragging the picture aims the camera at the playhead and adds a
   keyframe; the wheel changes the field of view. While the video plays, dragging
-  steers, and the path is written as keyframes when they let go.
+  steers, and the path is written as keyframes when they let go. With "dragging
+  sets keyframes" unchecked the mouse only looks around and nothing is edited.
 - **Timeline tab.** Shots, and per keyframe a thumbnail, its numbers, the way to the
   next keyframe and the speed of that stretch.
 - **Flattening tab.** Flat, Wide, Small world or Tunnel at the playhead, blended
   between keyframes. Small world turns and tilts itself to where the most sky
   surrounds the planet.
-- **Objects tab.** Mark a thing by clicking it, then go to it, aim at it, or follow
-  it: the camera stays on it while the video plays and keyframes are written.
+- **Objects tab.** Mark a thing by clicking it, then go to it, aim at it, follow it
+  (the camera stays on it while the video plays and keyframes are written) or track
+  it through the whole shot at once. "Suggest in this frame" and "Suggest across
+  shot" find people, animals and vehicles.
 - **Color & effects, Corrections.** The look and its sliders; fog removal, rolling
   shutter, seam, clean-up and fades per shot.
 - **Save** and **Render** are always visible. A render shows a progress bar and
@@ -59,9 +62,10 @@ A point is `[time, yaw, pitch]` in world coordinates, so a sheet reading is not
 enough. To find one: make a half-second test shot with `"coord_frame": "world"`,
 `"curve": 0`, fov 60, aimed where you think the thing is at that time; render it
 small, look, and adjust until the thing is in the centre. One point is enough; the
-person's "follow" tracks it from there.
+person's "follow" or "track shot" takes it from there.
 
 Following holds things that are compact and have a shape of their own. It slides
-along roads and hops between identical things, so suggest landmarks, not lines.
-The page's own "Suggest" button only finds colour contrasts, and on a body-worn
-camera many of its picks are the carrier; named objects from you are worth more.
+along roads, hops between identical things and gives up on faint things in mist,
+so suggest landmarks, not lines. The page's own "Suggest" buttons recognise people,
+animals and vehicles; for a sea stack, a lighthouse or a house they only have a
+contrast finder, so named objects from you are what points those out.

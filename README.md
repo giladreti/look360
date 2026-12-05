@@ -88,9 +88,12 @@ and turns and tilts itself to where the most sky surrounds the planet.
 ![Small world, aimed at the sky](docs/small-world.jpg)
 
 **Objects.** Click a thing in the picture to mark it, then let the camera aim at it
-or follow it: the editor finds the same patch again in every frame and writes the
-keyframes. "Suggest" proposes places that stand out by colour; it does not recognise
-what they are.
+or follow it: the editor finds it again in every frame and writes the keyframes,
+while the video plays ("follow") or for the whole shot at once ("track shot"),
+through a few seconds behind a rock or a tree. "Suggest" finds people, animals and
+vehicles in the paused frame, or all along a shot, with an object detector that runs
+in your browser (the editor downloads it the first time, 22 MB; nothing of your
+footage leaves the machine). On a selfie stick that includes you, as "Camera holder".
 
 ![Objects marked in the picture](docs/objects.jpg)
 
@@ -190,10 +193,12 @@ executes it.
 - Tested on one camera model, one recording mode and one GPU (see Requirements).
 - The preview shows framing, motion and the look. Sharpening, rolling-shutter
   correction, clean-up and fades only appear in a render.
-- Object suggestions are a colour-contrast finder. On a body-worn camera many of them
-  are the person carrying it.
+- Object suggestions know people, animals and vehicles. For anything else there is
+  only a contrast finder, which offers a few places that stand out; on a body-worn
+  camera some of those are the person carrying it. A detector's guess is a guess.
 - Following an object needs something compact with a shape of its own; it slides
-  along roads and hops between identical things.
+  along roads, hops between identical things and gives up on faint things in mist.
+  It stops when it is no longer sure, sometimes while the thing is still in view.
 - A stitched 360 file carries no spherical metadata, so an ordinary player shows it
   as a flat 2:1 picture; `look360 viewer` plays it as a sphere.
 - `plan` scores motion, not interest.
