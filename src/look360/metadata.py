@@ -416,10 +416,7 @@ def info_sections(path: Path) -> list[dict]:
     file = [["Name", path.name], ["Folder", str(path.parent)], ["Size", f"{size / unit[0]:.{0 if unit[0] <= 1e3 else 1}f} {unit[1]}"]]
     if got["name"] and Path(got["name"]).name != path.name:
         file.append(["Name the camera gave it", Path(got["name"]).name])
-    return [{"title": "Recording", "rows": rec}, {"title": "File", "rows": file},
-            {"title": "Where the date is stored", "rows": [[where, text] for where, text in got["places"]],
-             "note": "The day shown above is the one in the metadata record. A wrong camera clock is corrected with "
-                     "`look360 metadata set date 2026 FILE` (or a day, a time, a shift like +3h); the file keeps its name."}]
+    return [{"title": "Recording", "rows": rec}, {"title": "File", "rows": file}]
 
 
 # ---------------------------------------------------------------------------------------- the list of changes

@@ -289,7 +289,7 @@ class PhotoEditor:
         secs[0]["rows"].insert(2, ["Level by", "the photo's own motion sensor" if self.meta.get("up") is not None
                                    else "nothing: the photo has no motion-sensor record"])
         sphere = Path(self.sphere)
-        secs.insert(2, {"title": "In this project", "rows": [
+        secs.append({"title": "In this project", "rows": [
             ["Plan", str(self.plan_path) + ("" if self.plan_path.is_file() else "  (not saved yet)")],
             ["Views", str(len(clean_views(self.plan.get("views")) or [1]))],
             ["Stitched photo", str(sphere) if sphere.is_file() else "not stitched yet"],
@@ -650,7 +650,6 @@ $('infobox').ontoggle = async () => {
         b.textContent = value; b.style.cssText = 'overflow-wrap:anywhere;user-select:text'; g.append(a, b);
       }
       box.append(h, g);
-      if (sec.note) { const n = document.createElement('div'); n.className = 'dim'; n.style.cssText = 'font-size:12px;margin-top:6px'; n.textContent = sec.note; box.append(n); }
     }
   } catch (e) { box.className = 'dim'; box.textContent = 'Could not read the file: ' + e.message; }
 };

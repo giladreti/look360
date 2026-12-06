@@ -310,7 +310,7 @@ class Editor:
         if self.can_still:
             proj.append(["Seam for paused frames", seam.get(self.seam_state["state"], self.seam_state["state"])])
         proj.append(["Renders go to", str(self.out_dir)])
-        secs.insert(2, {"title": "In this project", "rows": proj})
+        secs.append({"title": "In this project", "rows": proj})
         return {"sections": secs}
 
     def merged_plan(self, shots: list[dict]) -> dict:
@@ -1161,7 +1161,6 @@ h3{margin:14px 0 6px;font-size:11px;letter-spacing:.06em;text-transform:uppercas
 .inf{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:3px 12px;font-size:12px}
 .inf span{color:var(--dim)}
 .inf b{font-weight:normal;overflow-wrap:anywhere;user-select:text}
-.infnote{font-size:12px;color:var(--dim);margin-top:6px}
 h3:first-child{margin-top:0}
 button,select,input{font:inherit;color:var(--text);background:#2a2e36;border:1px solid var(--line);border-radius:5px;padding:4px 8px}
 button{cursor:pointer}
@@ -2043,7 +2042,6 @@ async function loadInfo() {
         const a = document.createElement('span'), b = document.createElement('b'); a.textContent = label; b.textContent = value; g.append(a, b);
       }
       box.append(h, g);
-      if (sec.note) { const n = document.createElement('div'); n.className = 'infnote'; n.textContent = sec.note; box.append(n); }
     }
   } catch (e) { box.className = 'dim'; box.textContent = 'Could not read the file: ' + e.message; }
 }
