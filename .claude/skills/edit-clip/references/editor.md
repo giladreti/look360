@@ -4,10 +4,13 @@
 look360 edit plans/CLIP.json        # an existing plan
 look360 edit /path/to/CLIP.insv     # starts a new plan for that clip
 look360 edit plans/CLIP.json --port 8125 --no-browser
+look360 edit /path/to/DCIM/Camera01 # a folder or the SD card: every clip and photo on one page
+look360 edit /path/to/IMG_..._003.insp  # a photo: views instead of shots, each saved as a picture
 ```
 
 It serves one page on `http://127.0.0.1:8124/`, reachable from this computer only,
-and keeps running until stopped. A second clip needs another `--port`. The first
+and keeps running until stopped. A second clip needs another `--port`, unless a folder is open: then the person
+switches between its clips on one page, and each keeps its unsaved state meanwhile. The first
 start on a clip stitches a preview from the camera's `.lrv`: about a minute for a
 short clip, longer for a long one. Start it in the background and tell the person
 the address; you cannot see the page.
@@ -18,8 +21,10 @@ the address; you cannot see the page.
   keyframe; the wheel changes the field of view. While the video plays, dragging
   steers, and the path is written as keyframes when they let go. With "dragging
   sets keyframes" unchecked the mouse only looks around and nothing is edited.
-- **Timeline tab.** Shots, and per keyframe a thumbnail, its numbers, the way to the
-  next keyframe and the speed of that stretch.
+- **Timeline tab.** Shots, and per keyframe a thumbnail and its numbers; between two
+  keyframes a short line for the stretch from one to the next (the move, its speed,
+  its length). A click on that line marks the stretch on the timeline and a click
+  between two keyframes on the timeline marks the line.
 - **Flattening tab.** Flat, Wide, Small world or Tunnel at the playhead, blended
   between keyframes. Small world turns and tilts itself to where the most sky
   surrounds the planet.
@@ -29,8 +34,11 @@ the address; you cannot see the page.
   shot" find people, animals and vehicles.
 - **Color & effects, Corrections.** The look and its sliders; fog removal, rolling
   shutter, seam, clean-up and fades per shot.
-- **Save** and **Render** are always visible. A render shows a progress bar and
-  lands in `clips/<plan name>/editor/`, never over clips you rendered.
+- **Save**, **Output size** and **Render** are always visible. The output size sets
+  the shape of the picture (landscape, portrait, square; the preview shows it and
+  the plan keeps it as `"aspect"`) and how large it is rendered. A render shows a
+  progress bar and lands in `clips/<plan name>/editor/`, never over clips you
+  rendered; "Picture of this frame" puts the frame on screen there as a JPEG.
 
 A paused frame is shown at the camera's full resolution with the shot's fog removal
 and seam setting. Sharpening, rolling-shutter correction, clean-up and fades only

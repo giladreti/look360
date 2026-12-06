@@ -158,19 +158,34 @@ def _parse_calib_cached(resolved_path: str, mtime_ns: int) -> DualCalib | None:
             f.seek(sz - 78)
             rec_id, rec_len = struct.unpack("<HI", f.read(6))
             if rec_id != 0 or rec_len < 10 or rec_len > extra_size - 78:
-                return None
-            f.seek(sz - 78 - rec_len)
-            tbl = f.read(rec_len)
-            r101 = None
-            for off in range(0, len(tbl) - 9, 10):
-                rid, rlen, roff = struct.unpack("<HII", tbl[off:off + 10])
-                if rid == 0x0101 and 0 < rlen <= extra_size:
-                    r101 = (rlen, roff)
-                    break
-            if r101 is None:
-                return None
-            f.seek(start_meta + r101[1])
-            data = f.read(r101[0])
+                # No record directory: a photo (.insp) chains its records backwards from the footer,
+                # each followed by its id and length.  Record 0x0101 is the same there.
+                data, pos = b"", sz - 72
+                while pos - 6 > start_meta:
+                    f.seek(pos - 6)
+                    rid, rlen = struct.unpack("<HI", f.read(6))
+                    if rlen <= 0 or pos - 6 - rlen < start_meta:
+                        break
+                    if rid == 0x0101:
+                        f.seek(pos - 6 - rlen)
+                        data = f.read(rlen)
+                        break
+                    pos -= 6 + rlen
+                if not data:
+                    return None
+            else:
+                f.seek(sz - 78 - rec_len)
+                tbl = f.read(rec_len)
+                r101 = None
+                for off in range(0, len(tbl) - 9, 10):
+                    rid, rlen, roff = struct.unpack("<HII", tbl[off:off + 10])
+                    if rid == 0x0101 and 0 < rlen <= extra_size:
+                        r101 = (rlen, roff)
+                        break
+                if r101 is None:
+                    return None
+                f.seek(start_meta + r101[1])
+                data = f.read(r101[0])
     except OSError:
         return None
 

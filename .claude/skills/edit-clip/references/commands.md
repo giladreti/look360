@@ -7,6 +7,7 @@
 | `view FILE -o PNG` | one flat still: `--t`, `--yaw`, `--pitch`, `--fov`, `--aspect`. Camera coordinates, flat projection only |
 | `still FILE -o PNG` | one frame of the whole sphere: `--t`, `-p PROJECTION` |
 | `render PLAN.json -o OUT` | render every shot of a plan |
+| `frame PLAN.json --t T -o PIC.jpg` | one frame of a plan as a picture, exactly as a render shows it |
 | `edit PLAN.json` or `edit CLIP.insv` | the web editor (`references/editor.md`) |
 | `looks` | the colour filters and grade controls with their ranges |
 | `plan PROXY.mp4 -o PLAN.json` | propose shots by motion |
@@ -34,6 +35,18 @@ look360 render PLAN.json -o OUT [--w W --h H | --aspect 9:16] [--join FILM.mp4]
   encoded again; the sound is cut to each shot and faded like its `"fade"`.
 - `--temporal-fill` (dive-case footage) fills the unseen band with objects from
   neighbouring frames. It shows footage from other moments: off unless asked for.
+
+## `frame`
+
+```
+look360 frame PLAN.json --t 12.3 [--shot N] [-o PIC.jpg|PIC.png]
+        [--w W --h H | --aspect 9:16] [--look NAME] [--grade name=value,...]
+```
+
+One frame as a picture: the view the shot's keyframes give at that time, with the
+shot's look and corrections, without its fades. It takes about ten seconds, and is
+also the quickest way to check a framing or a look at full quality: a picture is
+one frame of the film, not an approximation of it.
 
 ## Motion proposals
 

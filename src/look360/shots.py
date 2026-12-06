@@ -319,6 +319,9 @@ def load_plan(path: Path) -> dict:
         plan = json.loads(Path(path).read_text())
     except (OSError, json.JSONDecodeError) as e:
         raise LookError(f"cannot read plan {path}: {e}") from e
+    if isinstance(plan, dict) and plan.get("photo") and "shots" not in plan:
+        raise LookError(f"{path} is the plan of a photo: its pictures are drawn by the editor's photo page "
+                        f"(look360 edit {plan['photo']}), not rendered")
     if "shots" not in plan or not isinstance(plan["shots"], list):
         raise LookError(f"plan {path} has no 'shots' list")
     return plan
@@ -1461,7 +1464,8 @@ def sphere_size(insv: Path) -> tuple[int, int]:
 
 def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, quality: int = 3,
                  matrix: str = "bt601", seam_row: tuple[list[float], list[float]] | None = None,
-                 fog: list | None = None, gpu_jpeg: bool = False, kernel_dir: Path | None = None) -> Path:
+                 fog: list | None = None, gpu_jpeg: bool = False, kernel_dir: Path | None = None,
+                 calib=None) -> Path:
     """One frame of the stitched sphere (equirect) straight from a bare-lens camera file, as a
     JPEG: the frame nearest ``t`` through the factory-calibrated seam-flow stitch of a direct
     render, at the lenses' full resolution unless ``width`` asks for less.
@@ -1480,7 +1484,8 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
     it to the one a JPEG is read with (for a reader that undoes that itself).  ``gpu_jpeg`` also
     encodes the JPEG on the GPU (VAAPI; full-range lenses only), which always leaves that matrix."""
     info = inspect(insv)
-    calib = parse_insv_calibration(insv)
+    if calib is None:                       # given for lens frames that do not carry it themselves (a photo's, see photo.py)
+        calib = parse_insv_calibration(insv)
     if calib is None:
         raise LookError(f"{insv.name}: no factory lens calibration (Record 0x0101)")
     pts, kf_pts = video_frame_index(insv)
@@ -1530,6 +1535,61 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
         finally:
             for row in rows:
                 row.unlink(missing_ok=True)
+    return out
+
+
+def frame_picture(plan: dict, t: float, out: Path, *, shot: int | None = None, out_w: int | None = None,
+                  out_h: int | None = None, aspect: str | None = None, look: str | None = None,
+                  grade: dict | None = None, quality: int = 2, show_progress: bool = True) -> Path:
+    """One frame of a plan as a picture (a JPEG, or a PNG if ``out`` is named so): the frame nearest
+    ``t`` as a render of the plan shows it -- the view the shot's keyframes give at that moment,
+    its look and its corrections -- but without the shot's fades and at the footage's own speed.
+
+    Nothing is built into the kernels for this.  The quarter second on either side of the frame
+    is rendered the usual way into a temporary clip, at a quantiser the eye cannot tell from the
+    kernel's output (QP 6), and the one frame is taken out of it: the picture is the film's frame
+    (the clean-up pass even sees its true neighbours), at the price of fifteen frames for one.
+    The fog map is still measured over the whole shot, as for the film."""
+    insv = Path(str(plan.get("insv") or ""))
+    if not insv.is_file() or parse_insv_calibration(insv) is None or not has_opencl():
+        raise LookError("a picture of a frame needs a plan whose 'insv' can be rendered directly "
+                        "(camera file with lens calibration, OpenCL)")
+    raws = plan.get("shots") or []
+    pts, _ = video_frame_index(insv)
+    if len(pts) < 2:
+        raise LookError(f"{insv.name}: cannot read video frame timestamps")
+    f = _nearest_frame(pts, float(t))
+    inside = [i for i, r in enumerate(raws) if isinstance(r, dict)
+              and float(parse_time(r.get("start", 0))) - 0.02 <= pts[f] <= float(parse_time(r.get("end", 0))) + 0.02]
+    if shot is None:
+        if not inside:
+            raise LookError(f"no shot of the plan holds {pts[f]:.2f} s")
+        shot = inside[0]
+    if not 0 <= shot < len(raws) or not isinstance(raws[shot], dict):
+        raise LookError("no such shot")
+    raw = raws[shot]
+    s0, s1 = float(parse_time(raw.get("start", 0))), float(parse_time(raw.get("end", 0)))
+    fs, fe = _nearest_frame(pts, s0), min(len(pts) - 1, _nearest_frame(pts, s1))
+    if not fs <= f <= fe:
+        raise LookError(f"{pts[f]:.2f} s is outside shot {shot + 1} ({s0:.2f}-{s1:.2f} s)")
+    f0, f1 = max(fs, f - 7), min(fe, f + 7)
+    if f1 - f0 < 1:                                     # a shot of one frame: the renderer wants two
+        f0, f1 = max(0, min(f0, len(pts) - 2)), max(1, min(f0, len(pts) - 2)) + 1
+    mini = {k: v for k, v in raw.items() if k not in ("speeds",)}
+    mini.update(name="frame", start=pts[f0], end=pts[f1], fade=[0.0, 0.0], speed=1.0)
+    mini.setdefault("defog_span", [s0, s1])            # the lens fog of the shot, not of half a second
+    one = {k: v for k, v in plan.items() if k not in ("objects", "master", "source")}
+    one["shots"] = [mini]
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="look360_frame_") as td:
+        clip, _ = render_plan(None, one, Path(td), out_w=out_w, out_h=out_h, aspect=aspect, crf=6, audio=False,
+                              direct=True, look=look, grade=grade, show_progress=show_progress)[0]
+        # the clip is BT.709, limited range; a JPEG is BT.601, full range; a PNG is RGB
+        conv = ("scale=in_color_matrix=bt709:in_range=tv:out_color_matrix=bt601:out_range=pc,format=yuvj444p"
+                if out.suffix.lower() in (".jpg", ".jpeg") else "scale=in_color_matrix=bt709:in_range=tv,format=rgb24")
+        run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", clip,
+             "-vf", f"select=eq(n\\,{f - f0}),{conv}", "-frames:v", "1", "-q:v", str(int(quality)), out])
     return out
 
 

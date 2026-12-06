@@ -6,7 +6,7 @@ set again on a single shot, which then wins.
 Contents: [Source](#source) · [Shots and keyframes](#shots-and-keyframes) ·
 [Moves between keyframes](#moves-between-keyframes) · [Flattening](#flattening) ·
 [Speed](#speed) · [Corrections](#corrections) · [Look](#look) ·
-[Dive-case footage](#dive-case-footage) · [Objects](#objects) · [A full example](#a-full-example)
+[Dive-case footage](#dive-case-footage) · [Objects](#objects) · [The plan of a photo](#the-plan-of-a-photo) · [A full example](#a-full-example)
 
 ## Source
 
@@ -14,7 +14,7 @@ Contents: [Source](#source) · [Shots and keyframes](#shots-and-keyframes) ·
 | --- | --- |
 | `insv` | full path of the camera file. With it the plan is rendered straight from the lenses in one GPU pass, which is the route to use. |
 | `coord_frame` | `"camera"` (default): yaw and pitch are what a sheet or `view` showed at that time. `"world"`: gravity-levelled world angles, as the web editor saves them. |
-| `aspect` | e.g. `"9:16"` or `"3:4"`; default 16:9 at 3840x2160. |
+| `aspect` | e.g. `"9:16"` or `"3:4"`; default 16:9 at 3840x2160. The editor's "Output size" writes it and its preview shows it. |
 | `source`, `master` | paths of a stitched proxy and master. Only for the older stitched-master route (`references/commands.md`); leave them out of new plans. |
 
 ## Shots and keyframes
@@ -142,6 +142,23 @@ Named directions over time, for the web editor: the person can aim at one or let
 the camera follow it. The renderer ignores them. The points are `[time, yaw, pitch]`
 in **world** coordinates whatever the plan's `coord_frame`, so a sheet reading will
 not do. `references/editor.md` says how to find them.
+
+## The plan of a photo
+
+```json
+{"photo": "/path/to/IMG_20181006_155924_00_003.insp", "aspect": "3:4",
+ "views": [{"name": "Group", "yaw": 180, "pitch": -8, "fov": 105, "curve": 0,
+            "roll": 0, "look": "hdr", "grade": {"shadows": 0.4}}]}
+```
+
+A photo (`.insp`) has views instead of shots: each is one picture. `yaw` / `pitch`
+are world angles in the photo's own level frame (yaw 0 is where the front lens
+points, laid flat), `fov` and `curve` as for a shot, `roll` turns the picture about
+its centre, `look` / `grade` as for a shot (no `sharpen`). The pictures are drawn
+by the editor's photo page (`look360 edit PHOTO.insp`): `look360 render` and `frame`
+refuse this plan. To place a view without the page, read directions off the
+stitched photo the editor keeps in `processed/proxies/photos/NAME.jpg` (an equirect
+in camera coordinates) or write a guess and let the person adjust it.
 
 ## A full example
 

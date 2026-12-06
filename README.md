@@ -25,6 +25,8 @@ Python with no dependencies; ffmpeg does the pixel work, on the GPU.
   in narrow views, a seam that twitches next to something close.
 - **Grades the picture:** HDR, black-and-white or the picture as recorded, plus
   brightness, contrast, shadows, highlights, clarity and the rest by hand.
+- **Edits photos too:** a `.insp` is stitched like a video frame, levelled, and reframed
+  into as many pictures as you like, from a flat view to a small world.
 - **Handles dive-case footage:** the refraction of the Invisible Dive Case under
   water, and the band neither lens sees there.
 
@@ -55,6 +57,8 @@ python3 -m venv .venv && .venv/bin/pip install -e .
 ```bash
 look360 probe /path/to/sdcard                  # what is on the card
 look360 edit /path/to/DCIM/Camera01/VID_..._00_026.insv
+look360 edit /path/to/DCIM/Camera01          # or the whole folder: pick a clip or a photo from its pictures
+look360 edit /path/to/DCIM/Camera01/IMG_..._00_003.insp    # a photo
 ```
 
 `edit` opens the editor at `http://127.0.0.1:8124/` (this computer only). The first
@@ -104,7 +108,8 @@ footage leaves the machine). On a selfie stick that includes you, as "Camera hol
 **Corrections.** Per shot: lens-fog removal, rolling shutter, a steady seam,
 clean-up, fades.
 
-**Render.** This shot or all shots at 540p, 1080p or 4K, optionally joined into one
+**Render.** This shot or all shots, as landscape, portrait or square from 540p to
+4K (the preview takes the shape at once), optionally joined into one
 film. A bar shows how far the render is, what it is doing, and roughly how long it
 still takes.
 
@@ -162,8 +167,9 @@ wide view (`"curve": 1`, fov 130 to 150) enlarges it about 1.5 times and stays c
 | command | purpose |
 | --- | --- |
 | `probe PATH` | list clips, their layout and length |
-| `edit PLAN.json` or `edit CLIP.insv` | the web editor |
+| `edit PLAN.json`, `edit CLIP.insv`, `edit PHOTO.insp` or `edit FOLDER` | the web editor: a clip, a photo, or everything in a folder |
 | `render PLAN.json` | render every shot of a plan (`--join`, `--look`, `--grade`, `--defog`, `--denoise`, `--aspect 9:16`) |
+| `frame PLAN.json --t 12.3 -o PIC.jpg` | one frame of a plan as a picture, as a render shows it (JPEG or PNG) |
 | `sheet FILE -o OUT` | contact sheets: times down, directions across, labelled |
 | `view FILE -o PNG` | one flat still at a time, yaw, pitch and fov |
 | `still FILE -o PNG` | one frame of the whole sphere, in any projection |
@@ -191,6 +197,9 @@ executes it.
 ## Limits
 
 - Tested on one camera model, one recording mode and one GPU (see Requirements).
+- Photos: the 5888x2944 `.insp` of the X4. Their pictures are drawn by the editor page
+  (what you see is what is saved); they get the look, not sharpening or the video
+  corrections, and `look360 render` does not take a photo's plan.
 - The preview shows framing, motion and the look. Sharpening, rolling-shutter
   correction, clean-up and fades only appear in a render.
 - Object suggestions know people, animals and vehicles. For anything else there is

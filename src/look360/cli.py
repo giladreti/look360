@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from .mctf import GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, look_nam
 from .media import MediaInfo, inspect, paired_proxy, resolve_card_path
 from .plan import make_plan, summarise
 from .render import sheet_png, still_png, view_png
-from .shots import (ensure_plan_master, join_clips, load_plan, parse_shot, plan_direct_insv, reframe,
+from .shots import (ensure_plan_master, frame_picture, join_clips, load_plan, parse_shot, plan_direct_insv, reframe,
                     render_plan, save_plan, verify_stability)
 from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC,
                      DEFAULT_DIVE_WATER_FOV, MASTER_SIZE,
@@ -192,6 +193,19 @@ def cmd_plan(args):
               f"yaw {s['yaw'][0]:g}  score {s['score']:.2f}  {s.get('note', '')}")
 
 
+def cmd_frame(args):
+    plan = load_plan(Path(args.plan))
+    if args.insv:
+        plan = {**plan, "insv": args.insv}
+    t = parse_time(args.t)
+    out = Path(args.out) if args.out else Path(args.plan).with_name(f"{Path(args.plan).stem}_{t:07.2f}s.jpg")
+    look = look_name(args.look) if args.look else None
+    grade = parse_grade(args.grade) if args.grade else None
+    p = frame_picture(plan, t, out, shot=None if args.shot is None else args.shot - 1, out_w=args.w, out_h=args.h,
+                      aspect=args.aspect, look=look, grade=grade, show_progress=not args.quiet)
+    print(f"wrote {p}")
+
+
 def cmd_render(args):
     plan = load_plan(Path(args.plan))
     if args.insv:
@@ -312,6 +326,23 @@ def cmd_looks(args):
 
 def cmd_edit(args):
     target, _ = resolve_card_path(Path(args.target))
+    if target.is_dir():                       # a folder of camera files: every clip on one page
+        from .library import serve_library
+        return serve_library(target, port=args.port, open_browser=not args.no_browser)
+    photo_plan = None
+    if target.suffix.lower() == ".json":      # the plan of a photo leads to the photo
+        try:
+            photo = json.loads(target.read_text()).get("photo")
+        except (OSError, ValueError, AttributeError):
+            photo = None
+        if photo:
+            photo_plan, target = target, Path(photo)
+            if not target.is_file():
+                raise LookError(f"{photo_plan} is the plan of the photo {target}, which is not there")
+    if target.suffix.lower() == ".insp":      # a photo: its folder, with this photo open
+        from .library import serve_library
+        return serve_library(target.parent, port=args.port, open_browser=not args.no_browser, first=target.stem,
+                             first_plan=photo_plan)
     serve_editor(target, port=args.port, out_dir=Path(args.out) if args.out else None,
                  proxy=Path(args.proxy) if args.proxy else None, open_browser=not args.no_browser,
                  sharp=args.sharp_preview)
@@ -457,6 +488,21 @@ def build_parser() -> argparse.ArgumentParser:
     kind_opt(p)
     p.set_defaults(fn=cmd_plan)
 
+    p = sub.add_parser("frame", help="one frame of a plan as a picture (JPEG / PNG), as a render shows it")
+    p.add_argument("plan")
+    p.add_argument("--t", required=True, help="time of the frame in the clip (seconds or m:ss)")
+    p.add_argument("--shot", type=int, default=None, help="number of the shot (1 = first; default: the shot that holds the time)")
+    p.add_argument("-o", "--out", help="picture to write (.jpg or .png; default next to the plan)")
+    p.add_argument("--w", type=int, default=None, help="width (default 3840 or derived from --aspect / the plan)")
+    p.add_argument("--h", type=int, default=None, help="height (default 2160 or derived from --aspect / the plan)")
+    p.add_argument("--aspect", default=None, help="shape of the picture, e.g. 16:9, 9:16, 1:1 (default: the plan's)")
+    p.add_argument("--look", default=None, metavar="NAME", help="colour filter instead of the plan's (see `look360 looks`)")
+    p.add_argument("--grade", action="append", default=None, metavar="NAME=VALUE[,NAME=VALUE...]",
+                   help="single picture controls on top of the look")
+    p.add_argument("--insv", default=None, help="camera file to render from instead of the plan's")
+    p.add_argument("-q", "--quiet", action="store_true", help="hide progress bars")
+    p.set_defaults(fn=cmd_frame)
+
     p = sub.add_parser("render", help="render a plan JSON to flat clips (default 4K)")
     p.add_argument("plan")
     p.add_argument("-o", "--out", help="output directory")
@@ -536,7 +582,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_looks)
 
     p = sub.add_parser("edit", help="web editor: aim the camera, edit keyframes, save the plan, render")
-    p.add_argument("target", help="an edit plan (.json), or a camera file (.insv) to start a new plan for")
+    p.add_argument("target", help="an edit plan (.json), a camera file (.insv) to start a new plan for, or a folder "
+                                  "of camera files (an SD card): its clips on one page, each opened with a click")
     p.add_argument("-o", "--out", help="folder the editor's renders go to (default clips/<plan>/editor)")
     p.add_argument("--port", type=int, default=8124)
     p.add_argument("--proxy", help="equirect preview video to use instead of stitching / finding one")

@@ -44,14 +44,14 @@ from .media import inspect, paired_proxy
 from .shots import (SPEED_MAX, SPEED_MIN, TRANSITIONS, Shot, _nearest_frame, _to_world_keyframes, join_clips, load_plan,
                     speed_value, sphere_size, sphere_still, transition_name)
 from .stitch import _color_range, stitch_one
-from .util import VAAPI_DEV, LookError, has_vaapi, hwaccel_input_args, resolve_aspect_size, run
+from .util import VAAPI_DEV, LookError, has_vaapi, hwaccel_input_args, parse_aspect, resolve_aspect_size, run
 
 SHARP_SIZE = (3840, 1920)         # sharp playback: the largest sphere a browser plays (H.264 stops at 4096 px)
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.json$")
 _SHOT_LINE = re.compile(r"^\[(\d+)/(\d+)\]\s")     # "[2/5] name ..." of look360 render
 _PERCENT = re.compile(r"(\d+(?:\.\d+)?)%")
 _DONE_SECONDS = re.compile(r"\((\d+(?:\.\d+)?)s\)\s*$")
-_CLIP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.mp4$")
+_CLIP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.(mp4|jpg|png)$")       # what a render leaves in the output folder
 # The page's object detector: MediaPipe's vision runtime (npm @mediapipe/tasks-vision 0.10.18) and Google's
 # EfficientDet-Lite2 model, both Apache-2.0.  Nothing of it ships with look360 or is a Python package: the
 # editor fetches the files the first time "Suggest" is pressed, keeps them in ~/.cache/look360/models and
@@ -122,6 +122,11 @@ def _apply_fx(raw: dict, fx: dict, had: dict) -> None:
     fi, fo = num("fade_in", 0.0, 30.0), num("fade_out", 0.0, 30.0)
     if abs(fi - had["fade_in"]) > 1e-6 or abs(fo - had["fade_out"]) > 1e-6:
         raw["fade"] = [round(fi, 2), round(fo, 2)]
+
+
+# Solving a clip's seam and stitching its first full-resolution frames is GPU work of minutes: with a folder
+# open, the clips somebody clicks through take their turn at it instead of all starting at once.
+_HEAVY = threading.Lock()
 
 
 def clean_objects(value) -> list[dict]:
@@ -219,6 +224,8 @@ class Editor:
         self.calib = None if plan.get("dive_case") else parse_insv_calibration(insv)
         self.can_still = self.calib is not None
         self._backed_up = False
+        self.library = False                     # opened from a folder (look360 edit DIR): the page offers the way back
+        self.draft: dict | None = None           # the page's state when it last left: unsaved shots, playhead ...
         info = inspect(insv)
         self.info = info
         self.fps = float(info.fps or 30.0)
@@ -261,6 +268,7 @@ class Editor:
         return {
             "plan_path": str(self.plan_path), "plan_name": self.plan_path.name, "insv": self.insv.name,
             "fps": self.fps, "n_frames": len(self.pts), "duration": self.duration, "aspect": w / h,
+            "aspect_name": str(self.plan.get("aspect") or "16:9"),
             "out_w": w, "out_h": h, "out_dir": str(self.out_dir), "has_gyro": self.has_gyro,
             "shots": self.client_shots(),
             "objects": clean_objects(self.plan.get("objects")),
@@ -272,6 +280,7 @@ class Editor:
                       "seam": self.seam_state["state"]},
             "fog_strength": FOG_STRENGTH, "fx_default": shot_fx(self.plan, None),
             "grade_limits": GRADE_LIMITS,
+            "library": self.library, "draft": self.draft if self.library else None,
         }
 
     def merged_plan(self, shots: list[dict]) -> dict:
@@ -353,8 +362,12 @@ class Editor:
         plan["shots"] = new
         return plan
 
-    def save(self, shots: list[dict], name: str | None = None, objects=None) -> Path:
+    def save(self, shots: list[dict], name: str | None = None, objects=None, aspect: str | None = None) -> Path:
         plan = self.merged_plan(shots)
+        if aspect:                              # the shape of the picture, as chosen under "Output size"
+            parse_aspect(aspect)                # raises on nonsense
+            if "aspect" in plan or str(aspect).replace(" ", "") != "16:9":      # 16:9 is what a plan without the key means
+                plan["aspect"] = str(aspect).replace(" ", "")
         if objects is not None:                 # a page that knows about objects sends its list
             plan.pop("objects", None)
             objs = clean_objects(objects)
@@ -522,6 +535,41 @@ class Editor:
                 job["log"] = (job["log"] + [f"join failed: {exc}"])[-200:]
         job.update(state="done", outputs=[p.name for p in outs], progress="", ended=time.time())
 
+    def start_frame(self, shots: list[dict], only: int, t: float, w: int, h: int) -> None:
+        """A picture of the frame at ``t`` of one shot (``look360 frame``), as a job like a render:
+        the same bar, the same Cancel, the picture among the outputs."""
+        with self.lock:
+            if self.job and self.job.get("state") == "running":
+                raise LookError("a render is already running")
+        plan = self.merged_plan(shots)
+        if not isinstance(only, int) or not 0 <= only < len(plan["shots"]):
+            raise LookError("no such shot")
+        w, h = max(160, int(w) // 2 * 2), max(90, int(h) // 2 * 2)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.out_dir / "_editor_plan.json"
+        tmp.write_text(json.dumps(plan, indent=1))
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", self.plan_path.stem).strip("._-") or "frame"
+        out = self.out_dir / f"{stem}_{float(t):07.2f}s_{w}x{h}.jpg"
+        cmd = [sys.executable, "-m", "look360.cli", "frame", str(tmp), "--shot", str(only + 1),
+               "--t", f"{float(t):.4f}", "-o", str(out), "--w", str(w), "--h", str(h)]
+        job = {"state": "running", "log": [], "progress": "", "outputs": [], "started": time.time(),
+               "what": f"a picture of the frame at {float(t):.2f} s, {w}x{h}", "proc": None, "error": "",
+               "n": 1, "shot": 0, "phase": "render", "pct": 0.0, "stage": "starting", "checked": 0}
+        with self.lock:
+            self.job = job
+        threading.Thread(target=self._run_frame, args=(job, cmd, out), daemon=True).start()
+
+    def _run_frame(self, job: dict, cmd: list[str], out: Path) -> None:
+        code = self._pump(job, cmd)
+        if code is None or job.get("state") == "cancelled":
+            return
+        if code != 0 or not out.is_file():
+            why = next((ln for ln in reversed(job.get("log", [])) if ln.startswith("error")),
+                       f"look360 frame exited with code {code}")
+            job.update(state="failed", error=why, ended=time.time())
+            return
+        job.update(state="done", outputs=[out.name], progress="", ended=time.time())
+
     def cancel(self) -> None:
         with self.lock:
             job = self.job
@@ -558,22 +606,23 @@ class Editor:
                 shots.append((fx, start, end, (float(span[0]), float(span[1])) if fx["defog"] > 0.0 else (start, end)))
             except Exception:                                           # noqa: BLE001  (a frame will try again)
                 pass
-        if self.seam_flow is None:
-            try:
-                self.seam_state.update(state="running", started=time.time())
-                flow = solve_clip_seam_flow(self.info, self.calib, swap=False, color_match=True)
-                save_seam_flow(flow, self.seam_path, self.insv)
-                self.seam_flow = flow
-                self.seam_state["state"] = "ready"
-            except Exception as exc:                                    # noqa: BLE001
-                self.seam_state.update(state="failed", error=str(exc))
-        # one frame per shot now, so that the kernels (the stitch, each shot's fog map) are compiled
-        # and cached by the time somebody pauses
-        for fx, start, end, span in shots or [({"defog": 0.0, "seam_steady": 0.0}, 0.0, 0.0, None)]:
-            try:
-                self.still(0.5 * (start + end), None, defog=fx["defog"], span=span, seam=fx["seam_steady"])
-            except Exception:                                           # noqa: BLE001
-                pass
+        with _HEAVY:
+            if self.seam_flow is None:
+                try:
+                    self.seam_state.update(state="running", started=time.time())
+                    flow = solve_clip_seam_flow(self.info, self.calib, swap=False, color_match=True)
+                    save_seam_flow(flow, self.seam_path, self.insv)
+                    self.seam_flow = flow
+                    self.seam_state["state"] = "ready"
+                except Exception as exc:                                # noqa: BLE001
+                    self.seam_state.update(state="failed", error=str(exc))
+            # one frame per shot now, so that the kernels (the stitch, each shot's fog map) are compiled
+            # and cached by the time somebody pauses
+            for fx, start, end, span in shots or [({"defog": 0.0, "seam_steady": 0.0}, 0.0, 0.0, None)]:
+                try:
+                    self.still(0.5 * (start + end), None, defog=fx["defog"], span=span, seam=fx["seam_steady"])
+                except Exception:                                       # noqa: BLE001
+                    pass
 
     def _fog(self, strength: float, t0: float, t1: float):
         """Lens-fog tables of a time span (measured once per span and strength), or None if clean."""
@@ -841,7 +890,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if self.command != "HEAD":
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):             # the page did not wait for the answer
+                pass
 
     def _json(self, obj, code: int = 200) -> None:
         self._send(code, json.dumps(obj).encode())
@@ -957,7 +1009,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith("/out/"):
             name = path[5:]
             if _CLIP_NAME.match(name) and (ed.out_dir / name).is_file():
-                return self._file(ed.out_dir / name, "video/mp4")
+                kind = {"mp4": "video/mp4", "jpg": "image/jpeg", "png": "image/png"}[name.rsplit(".", 1)[1]]
+                return self._file(ed.out_dir / name, kind)
         self._json({"error": "not found"}, 404)
 
     def do_POST(self):
@@ -971,11 +1024,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         ed = self.ed
         try:
             if self.path == "/api/save":
-                path = ed.save(body.get("shots", []), body.get("name") or None, body.get("objects"))
+                path = ed.save(body.get("shots", []), body.get("name") or None, body.get("objects"), body.get("aspect"))
                 return self._json({"saved": str(path), "plan_name": path.name, "shots": ed.client_shots()})
             if self.path == "/api/render":
                 ed.start_render(body.get("shots", []), body.get("only"), int(body.get("w", 3840)),
                                 int(body.get("h", 2160)), bool(body.get("join")))
+                return self._json({"started": True})
+            if self.path == "/api/draft":            # the page is leaving for another clip: keep what it had
+                ed.draft = body if isinstance(body.get("shots"), list) else None
+                return self._json({"kept": ed.draft is not None})
+            if self.path == "/api/frame":
+                ed.start_frame(body.get("shots", []), body.get("only"), float(body.get("t", 0.0)),
+                               int(body.get("w", 3840)), int(body.get("h", 2160)))
                 return self._json({"started": True})
             if self.path == "/api/cancel":
                 ed.cancel()
@@ -988,10 +1048,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
 
-def serve_editor(target: Path, *, port: int = 8124, out_dir: Path | None = None, proxy: Path | None = None,
-                 open_browser: bool = True, sharp: bool = False) -> None:
-    """Open the editor on a plan (``.json``) or start a new plan for a clip (``.insv``); ``sharp``
-    also starts stitching the copy of the sphere sharp playback needs."""
+def open_target(target: Path) -> tuple[Path, dict, Path]:
+    """The plan file, the plan and the camera file an editor works on: a plan (``.json``) as it is,
+    or for a camera file the plan of its name under ``plans/`` -- a new one-shot plan if there is none."""
     target = Path(target)
     if target.suffix.lower() == ".json":
         plan_path = target
@@ -1005,6 +1064,14 @@ def serve_editor(target: Path, *, port: int = 8124, out_dir: Path | None = None,
         plan = load_plan(plan_path) if plan_path.is_file() else starter_plan(insv)
     if not insv.is_file():
         raise LookError(f"camera file not found: {insv}")
+    return plan_path, plan, insv
+
+
+def serve_editor(target: Path, *, port: int = 8124, out_dir: Path | None = None, proxy: Path | None = None,
+                 open_browser: bool = True, sharp: bool = False) -> None:
+    """Open the editor on a plan (``.json``) or start a new plan for a clip (``.insv``); ``sharp``
+    also starts stitching the copy of the sphere sharp playback needs."""
+    plan_path, plan, insv = open_target(target)
     proxy = Path(proxy) if proxy else editor_proxy(plan, insv)
     out_dir = Path(out_dir) if out_dir else Path.cwd() / "clips" / plan_path.stem / "editor"
     print(f"preparing the editor for {plan_path.name} (gyro, frame index) ...")
@@ -1074,7 +1141,14 @@ input[type=text]{width:100%}
 .shot small{color:var(--dim)}
 .kf{display:grid;grid-template-columns:92px minmax(0,1fr);gap:6px;padding:4px;border:1px solid transparent;border-radius:5px;margin:2px 0}
 .kf.sel{background:#22324a;border-color:var(--line)}
+.tr{display:flex;gap:4px;align-items:center;margin:0 0 0 34px;padding:2px 4px 2px 10px;border-left:2px solid var(--line);border-radius:0 5px 5px 0;cursor:pointer;font-size:12px}
+.tr:hover{border-left-color:var(--dim)}
+.tr.sel{background:#3a3320;border-left-color:#ffd166}
+.tr select{padding:1px 4px;flex:1;min-width:0}
+.tr input.ksp{width:46px;padding:1px 3px}
+.tr .len{margin-left:auto;white-space:nowrap}
 .kth{width:92px;height:52px;object-fit:cover;background:#101216;border-radius:3px;cursor:pointer;display:block}
+body.tall .kth{object-fit:contain}
 .kl{display:flex;gap:3px;align-items:center;margin-bottom:3px}
 .kl input[type=number]{width:54px;padding:2px 3px}
 .kl input.ksp{width:46px}
@@ -1130,6 +1204,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
  </div>
  <div id="right">
   <div id="rtop">
+  <div class="row" id="librow" style="display:none"><button id="lib" title="Back to the clips of the folder. This clip stays as you leave it -- unsaved changes, the playhead -- until you come back.">&#9664; All clips</button></div>
   <h3 id="title">Plan</h3>
   <div class="row"><button id="save" class="pri" title="Ctrl+S">Save plan</button><button id="saveas">Save as...</button><span id="dirty" class="dim"></span></div>
   <div id="tabs"><button data-tab="timeline">Timeline</button><button data-tab="flat">Flattening</button><button data-tab="objects">Objects</button><button data-tab="color">Color &amp; effects</button><button data-tab="fix">Corrections</button><button data-tab="help">Help</button></div>
@@ -1146,7 +1221,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <div class="row"><label title="How the camera gets from one keyframe to the next. Set it here for the whole shot, or per keyframe in the list below.">move</label><select id="sease"><option value="spline">smooth through every keyframe</option><option value="smoothstep">ease out and in (rest at every keyframe)</option><option value="linear">linear (constant speed)</option><option value="ease-in">ease in (start slowly)</option><option value="ease-out">ease out (arrive slowly)</option><option value="hold">hold, then cut</option><option value="" disabled>mixed: set per keyframe below</option></select></div>
   <div class="row"><label title="How fast the shot plays: 1 = as shot, 4 = four times faster, 0.5 = half speed. Set it here for the whole shot, or per keyframe in the list below (from that keyframe to the next).">speed</label><input type="number" id="sspeed" min="0.5" max="20" step="0.1" placeholder="mixed" style="width:70px"><span class="dim">x</span><span id="splays" class="dim"></span></div>
   <div class="row"><label>zoom</label><button id="zshot" class="on">shot</button><button id="zclip">whole clip</button></div>
-  <h3>Keyframes <span class="dim" style="text-transform:none;letter-spacing:0">(time s, yaw, pitch, field of view; then the way to the next)</span></h3>
+  <h3>Keyframes <span class="dim" style="text-transform:none;letter-spacing:0">(time s, yaw, pitch, field of view; between two: the way from one to the next)</span></h3>
   <div id="kt"></div>
   </div>
   <div class="tab" id="tab-flat">
@@ -1164,7 +1239,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <div id="olist"></div>
   <div class="row"><button id="ostop" style="display:none">Stop</button><label title="While following, glide the object to the middle of the frame. Unchecked: it stays where it is in the frame now."><input type="checkbox" id="ocentre" checked> bring it to the middle</label><button id="oclear" title="Remove the suggestions that were not renamed or followed">Clear suggestions</button><button id="oforget" style="display:none" title="Suggestions removed with x are left out of later suggestions at the same place of the camera's own picture"></button></div>
   <div id="ostat" class="dim" style="margin:6px 0"></div>
-  <div class="dim" style="margin-top:8px"><b>go</b> moves the playhead to where an object was marked, <b>aim</b> points the camera at it at the playhead (one keyframe), <b>follow</b> plays the video and keeps the camera on it, writing keyframes until you stop, the object is lost or the shot ends; <b>track shot</b> does the same for the whole shot at once, without playing it: forward and backward from where the object is marked, as far as it can be seen, bridging a few seconds behind something. <b>Suggest in this frame</b> looks for people, animals and vehicles with an object detector (it runs in this browser; the editor downloads it once, 22 MB) and adds at most a few places that merely stand out; whoever carries the camera is left out. <b>Suggest across shot</b> runs the detector on frames all along the shot and proposes who can be followed over a stretch of it. A detector's guess is a guess: remove what is wrong with <b>x</b> and rename what is worth keeping. Objects are saved with the plan.</div>
+  <div class="dim" style="margin-top:8px"><b>go</b> moves the playhead to where an object was marked, <b>aim</b> points the camera at it at the playhead (one keyframe), <b>follow</b> plays the video and keeps the camera on it, writing keyframes until you stop, the object is lost or the shot ends; <b>track shot</b> does the same for the whole shot at once, without playing it: forward and backward from where the object is marked, as far as it can be seen, bridging a few seconds behind something. <b>Suggest in this frame</b> looks for people, animals and vehicles with an object detector (it runs in this browser; the editor downloads it once, 22 MB) and adds at most a few places that merely stand out; whoever holds the camera on a stick is offered as "Camera holder", a camera worn on the body leaves its wearer out. <b>Suggest across shot</b> runs the detector on frames all along the shot and proposes who can be followed over a stretch of it. A detector's guess is a guess: remove what is wrong with <b>x</b> and rename what is worth keeping. Objects are saved with the plan.</div>
   </div>
   <div class="tab" id="tab-color">
   <h3>Look <span id="lookstate" class="dim" style="text-transform:none;letter-spacing:0"></span></h3>
@@ -1195,16 +1270,17 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
    <kbd>Space</kbd> play, <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> frame (with Shift: 1 s), <kbd>[</kbd>/<kbd>]</kbd> keyframes, <kbd>K</kbd> add, <kbd>Del</kbd> remove.
    Look: pick a filter, then move any control by hand (double-click its name to put it back); hold <kbd>B</kbd> to see the picture without the look.
    Flattening: pick Flat, Wide, Small world or Tunnel at the playhead; different choices on different keyframes blend into each other. Small world shows the ground as a planet with the filmed sky around it and aims itself where the most sky surrounds the planet.
-   Speed: every keyframe has the speed of the stretch up to the next one (0.5x to 20x; the shot's own field sets all of them). The preview plays each stretch at its speed (a browser plays 16x at most); a render skips or repeats frames and plays the sound at the same speed.
+   Between two keyframes of the list stands the stretch from one to the next: how the camera moves and how fast it plays. A click on that line marks the stretch on the timeline, a click between two diamonds on the timeline marks the line.
+   Speed: every stretch has its own (0.5x to 20x; the shot's own field sets all of them). The preview plays each stretch at its speed (a browser plays 16x at most); a render skips or repeats frames and plays the sound at the same speed.
    The preview shows framing, motion and the look; a paused frame is shown at the camera's full resolution, with the shot's fog removal and seam setting.
    Sharpening, rolling-shutter correction, clean-up and fades only appear in a render.
-   Render, at the bottom of this panel, is always there: this shot or all shots, at 540p, 1080p or 4K, with a bar that shows how far it is.</div>
+   Output size, at the bottom of this panel, sets the shape of the picture (landscape, portrait, square: the preview takes it at once and the plan keeps it) and how large it is rendered. Render is always there: this shot or all shots, with a bar that shows how far it is; "Picture of this frame" saves the frame on screen as a JPEG, as a render shows it.</div>
   </div>
   </div>
   <div id="rbot">
-  <div class="row"><b style="font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim);min-width:52px">Render</b><select id="size" title="size of the rendered picture"><option value="3840x2160">4K (3840x2160)</option><option value="1920x1080" selected>1080p</option><option value="960x540">540p (same speed, small file)</option></select>
+  <div class="row"><b style="font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim);min-width:52px" title="The shape of the picture belongs to the plan and the preview shows it; how large it is rendered is chosen here each time.">Output size</b><select id="size" title="Shape and size of the rendered picture. Choosing another shape (portrait, square ...) changes the preview and is saved with the plan."></select>
    <label title="After rendering all shots, join them into one film (the picture is copied, not encoded again)"><input type="checkbox" id="join" checked> one film</label></div>
-  <div class="row"><button id="rshot" class="pri">Render this shot</button><button id="rall">Render all shots</button><button id="cancel" style="display:none">Cancel</button></div>
+  <div class="row"><button id="rshot" class="pri">Render this shot</button><button id="rall">Render all shots</button><button id="rframe" title="The frame on screen as a picture (JPEG), exactly as a render shows it -- this view, the look, the corrections -- at the output size chosen above. Without the shot's fades.">Picture of this frame</button><button id="cancel" style="display:none">Cancel</button></div>
   <div id="pbar"><div id="pfill"></div><span id="ptext"></span></div>
   <div id="jstat" class="dim"></div><div id="outs"></div>
   <details id="logbox" style="display:none"><summary>what the render says</summary><div id="log"></div></details>
@@ -1220,6 +1296,7 @@ const $ = id => document.getElementById(id);
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const D2R = Math.PI / 180;
 let S = null, shots = [], rot = null, sel = 0, selK = -1;
+let selT = -1, selTShot = -1;           // the stretch between keyframe selT and the next one (of shot selTShot), when that is what is selected
 let undoStack = [], redoStack = [], dirty = false;
 let freeLook = false, look = {yaw: 0, pitch: 0, fov: 0};
 let zoomShot = true, lastWheelUndo = 0;
@@ -1672,6 +1749,11 @@ function drawTimeline(t) {
     g.fillStyle = v > 1 ? 'rgba(255,159,67,.30)' : 'rgba(90,170,255,.30)'; g.fillRect(x0, 30 * dpr, x1 - x0, 16 * dpr);
     const label = +v.toFixed(1) + 'x'; if (x1 - x0 > g.measureText(label).width + 16 * dpr) { g.fillStyle = v > 1 ? '#ffb86b' : '#8cc4ff'; g.fillText(label, (x0 + x1) / 2 - g.measureText(label).width / 2, 55 * dpr); }
   }
+  if (sh && selT >= 0 && selTShot === sel && selT < sh.keyframes.length - 1 && selK < 0) {       // the stretch that is selected in the list
+    const x0 = tlX(sh.keyframes[selT][0], w), x1 = tlX(sh.keyframes[selT + 1][0], w);
+    g.fillStyle = 'rgba(255,209,102,.20)'; g.fillRect(x0, 28 * dpr, x1 - x0, 20 * dpr);
+    g.fillStyle = '#ffd166'; g.fillRect(x0, 47 * dpr, x1 - x0, 2 * dpr);
+  }
   if (sh) sh.keyframes.forEach((k, i) => {
     const x = tlX(k[0], w), y = 38 * dpr, r = 6 * dpr;
     g.beginPath(); g.moveTo(x, y - r); g.lineTo(x + r, y); g.lineTo(x, y + r); g.lineTo(x - r, y); g.closePath();
@@ -1684,8 +1766,11 @@ function tlPos(e) { const c = $('tl'), r = c.getBoundingClientRect(); return {x:
 $('tl').addEventListener('pointerdown', e => {
   if (!S) return; const p = tlPos(e), sh = shot(); $('tl').setPointerCapture(e.pointerId);
   if (sh && p.y > 28 * p.dpr && p.y < 50 * p.dpr) {
-    const i = sh.keyframes.findIndex(k => Math.abs(tlX(k[0], p.w) - p.x) < 8 * p.dpr);
+    let i = -1, near = 8 * p.dpr;             // the nearest keyframe within 8 px (the first one within reach was taken before: of two close ones always the earlier)
+    sh.keyframes.forEach((k, n) => { const d = Math.abs(tlX(k[0], p.w) - p.x); if (d < near) { near = d; i = n; } });
     if (i >= 0) { selK = i; tlDrag = {k: i, before: snapshot(), moved: false}; seek(sh.keyframes[i][0]); buildKeyTable(); return; }
+    const tc = tlT(p.x, p.w), j = sh.keyframes.findIndex((k, n) => n < sh.keyframes.length - 1 && tc >= k[0] && tc < sh.keyframes[n + 1][0]);
+    if (j >= 0) selectStretch(j, true);          // between two keyframes: that stretch (the playhead goes there as well)
   }
   const t = tlT(p.x, p.w);
   if (p.y < 26 * p.dpr) { const i = shots.findIndex(s => t >= s.start && t <= s.end); if (i >= 0 && i !== sel) { sel = i; selK = -1; refresh(); } }
@@ -1723,13 +1808,21 @@ function buildShotForm() {
   $('splays').textContent = retimed(sh) ? `plays ${playLength(sh).toFixed(1)} s (shot: ${(sh.end - sh.start).toFixed(1)} s)` : '';
 }
 function updateKeyRow(i) {
-  const row = $('kt').children[i], k = shot().keyframes[i]; if (!row || !k) return;
+  const row = $('kt').querySelectorAll('.kf')[i], k = shot().keyframes[i]; if (!row || !k) return;
   const ins = row.querySelectorAll('input'); [k[0].toFixed(2), k[1].toFixed(1), k[2].toFixed(1), k[3].toFixed(1)].forEach((v, j) => { if (document.activeElement !== ins[j]) ins[j].value = v; });
 }
 const MOVES = {spline: 'then: smooth through', smoothstep: 'then: ease out and in', linear: 'then: linear', 'ease-in': 'then: ease in (start slowly)', 'ease-out': 'then: ease out (arrive slowly)', hold: 'then: hold, and cut'};
+// The way from one keyframe to the next (how the camera moves, how fast the stretch plays) is a short line of
+// its own between the two keyframes.  It and the stretch on the timeline are one thing: a click on either selects both.
+function selectStretch(i, show) {
+  selT = i; selTShot = sel; selK = -1;
+  $('kt').querySelectorAll('.kf').forEach(x => x.classList.remove('sel'));
+  $('kt').querySelectorAll('.tr').forEach(x => { const on = +x.dataset.i === i; x.classList.toggle('sel', on); if (on && show) x.scrollIntoView({block: 'center'}); });
+}
 function buildKeyTable() {
   const box = $('kt'), sh = shot(); box.innerHTML = '';
   if (!sh) return;
+  if (selK >= 0 || selTShot !== sel || selT >= sh.keyframes.length - 1) selT = -1;
   sh.keyframes.forEach((k, i) => {
     const row = document.createElement('div'); row.className = 'kf' + (i === selK ? ' sel' : '');
     const go = () => { selK = i; video.pause(); seek(k[0]); buildKeyTable(); };
@@ -1737,7 +1830,7 @@ function buildKeyTable() {
     const main = document.createElement('div'), l1 = document.createElement('div'), l2 = document.createElement('div'); l1.className = l2.className = 'kl';
     [[0, 0.01, 2, 'time (s)'], [1, 0.5, 1, 'yaw'], [2, 0.5, 1, 'pitch'], [3, 1, 1, 'field of view']].forEach(([c, step, dp, tip]) => {
       const inp = document.createElement('input'); inp.type = 'number'; inp.step = step; inp.value = k[c].toFixed(dp); inp.title = tip;
-      inp.onfocus = () => { selK = i; [...box.children].forEach((x, j) => x.className = 'kf' + (j === i ? ' sel' : '')); };
+      inp.onfocus = () => { selK = i; selT = -1; box.querySelectorAll('.tr').forEach(x => x.classList.remove('sel')); box.querySelectorAll('.kf').forEach((x, j) => x.className = 'kf' + (j === i ? ' sel' : '')); };
       inp.onchange = () => {
         let v = parseFloat(inp.value); if (!isFinite(v)) { inp.value = k[c].toFixed(dp); return; }
         pushUndo();
@@ -1748,19 +1841,24 @@ function buildKeyTable() {
       };
       l1.append(inp);
     });
-    const mv = document.createElement('select'); mv.title = 'how the camera gets from this keyframe to the next one';
-    if (i < sh.keyframes.length - 1) {
-      Object.keys(MOVES).forEach(m => { const o = document.createElement('option'); o.value = m; o.textContent = MOVES[m]; mv.append(o); });
-      mv.value = k[5] in MOVES ? k[5] : 'smoothstep';
-      mv.onchange = () => { pushUndo(); k[5] = mv.value; refresh(); };
-    } else { const o = document.createElement('option'); o.textContent = 'last keyframe'; mv.append(o); mv.disabled = true; }
-    const sp = document.createElement('input'); sp.type = 'number'; sp.min = SP_MIN; sp.max = SP_MAX; sp.step = 0.1; sp.className = 'ksp';
-    sp.title = 'how fast the stretch from this keyframe to the next plays: 1 = as shot, up to 20 = time lapse, down to 0.5 = half speed';
-    if (i < sh.keyframes.length - 1) { sp.value = +(k[6] || 1).toFixed(1); sp.onchange = () => { pushUndo(); k[6] = spVal(sp.value); refresh(); }; } else { sp.value = ''; sp.disabled = true; }
-    const spx = document.createElement('span'); spx.className = 'dim'; spx.textContent = 'x';
     const gb = document.createElement('button'); gb.textContent = 'go'; gb.title = 'move the playhead here'; gb.onclick = go;
     const del = document.createElement('button'); del.textContent = 'x'; del.title = 'delete this keyframe'; del.onclick = () => removeKey(i);
-    l2.append(mv, sp, spx, gb, del); main.append(l1, l2); row.append(im, main); box.append(row);
+    const ord = document.createElement('span'); ord.className = 'dim'; ord.textContent = i === sh.keyframes.length - 1 ? 'last keyframe' : `keyframe ${i + 1}`; ord.style.flex = '1';
+    l2.append(ord, gb, del); main.append(l1, l2); row.append(im, main); box.append(row);
+    if (i >= sh.keyframes.length - 1) return;
+    const tr = document.createElement('div'); tr.className = 'tr' + (i === selT ? ' sel' : ''); tr.dataset.i = i;
+    tr.title = 'the way from this keyframe to the next one; a click shows the stretch on the timeline';
+    const mv = document.createElement('select'); mv.title = 'how the camera gets from this keyframe to the next one';
+    Object.keys(MOVES).forEach(m => { const o = document.createElement('option'); o.value = m; o.textContent = MOVES[m].replace(/^then: /, ''); mv.append(o); });
+    mv.value = k[5] in MOVES ? k[5] : 'smoothstep';
+    mv.onchange = () => { pushUndo(); k[5] = mv.value; selT = i; selTShot = sel; selK = -1; refresh(); };
+    const sp = document.createElement('input'); sp.type = 'number'; sp.min = SP_MIN; sp.max = SP_MAX; sp.step = 0.1; sp.className = 'ksp';
+    sp.title = 'how fast this stretch plays: 1 = as shot, up to 20 = time lapse, down to 0.5 = half speed';
+    sp.value = +(k[6] || 1).toFixed(1); sp.onchange = () => { pushUndo(); k[6] = spVal(sp.value); selT = i; selTShot = sel; selK = -1; refresh(); };
+    const spx = document.createElement('span'); spx.className = 'dim'; spx.textContent = 'x';
+    const len = document.createElement('span'); len.className = 'dim len'; len.textContent = (sh.keyframes[i + 1][0] - k[0]).toFixed(1) + ' s';
+    tr.append(mv, sp, spx, len); tr.onclick = () => selectStretch(i, false);
+    box.append(tr);
   });
   queueThumbs();
 }
@@ -1772,17 +1870,19 @@ const thCache = new Map();
 const thSig = (sh, k) => [k[0].toFixed(3), k[1].toFixed(1), k[2].toFixed(1), k[3].toFixed(1), k[4].toFixed(2)].join('|');
 function queueThumbs() {
   const sh = shot(); if (!sh || !gl || !prog || !rot) return;
-  thQueue = [];
+  const keys = [], objs = [], rows = $('kt').querySelectorAll('.kf');
   sh.keyframes.forEach((k, i) => {
-    const im = $('kt').children[i] && $('kt').children[i].querySelector('img'); if (!im) return;
+    const im = rows[i] && rows[i].querySelector('img'); if (!im) return;
     const sig = thSig(sh, k); im.dataset.sig = sig;
-    if (thCache.has(sig)) im.src = thCache.get(sig); else thQueue.push({sig, k: k.slice()});
+    if (thCache.has(sig)) im.src = thCache.get(sig); else keys.push({sig, k: k.slice()});
   });
   objects.forEach((o, i) => {            // an object: a close look (28 degrees, flat) at where it was first marked
     const im = $('olist').children[i] && $('olist').children[i].querySelector('img'); if (!im) return;
     const q = o.points[0], sig = 'o|' + q.map(x => x.toFixed(2)).join('|'); im.dataset.sig = sig;
-    if (thCache.has(sig)) im.src = thCache.get(sig); else thQueue.push({sig, k: [q[0], q[1], q[2], 28, 0]});
+    if (thCache.has(sig)) im.src = thCache.get(sig); else objs.push({sig, k: [q[0], q[1], q[2], 28, 0]});
   });
+  // the pictures of the tab that is open come first (a seek each: dozens of keyframes take a while)
+  thQueue = $('tab-objects').className.indexOf('on') >= 0 ? objs.concat(keys) : keys.concat(objs);
   nextThumb();
 }
 function nextThumb() {
@@ -1794,8 +1894,8 @@ function nextThumb() {
   if (Math.abs(v3.currentTime - t) < 1e-3 && v3.readyState >= 2 && !v3.seeking) setTimeout(thumbDone, 0); else v3.currentTime = t;
 }
 function renderThumb(job) {
-  const W = 184, H = Math.max(2, Math.round(W / S.aspect / 2) * 2), k = job.k;
-  if (!thTarget) { thTarget = mkTarget(W, H); thTex = mkTex(); }
+  const W = S.aspect >= 1 ? 184 : Math.max(2, Math.round(184 * S.aspect / 2) * 2), H = S.aspect >= 1 ? Math.max(2, Math.round(184 / S.aspect / 2) * 2) : 184, k = job.k;
+  if (!thTarget) { thTarget = mkTarget(W, H); if (!thTex) thTex = mkTex(); }
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, thTex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v3);
   const f = frameOf(k[0]), R = rot.subarray(f * 9, f * 9 + 9), M = mul3(R, v360(k[1], k[2])), hw = halfWidth(k[3], k[4]);
@@ -1816,6 +1916,8 @@ function renderThumb(job) {
 }
 function thumbDone() {
   const job = thBusy; thBusy = null; if (!job) return;
+  // "seeked" at the very start of the clip can come before there is a picture: that gave a black first thumbnail for good
+  if (v3.readyState < 2) { thBusy = job; v3.addEventListener('canplay', thumbDone, {once: true}); return; }
   try {
     thCache.set(job.sig, renderThumb(job)); if (thCache.size > 400) thCache.delete(thCache.keys().next().value);
     document.querySelectorAll('img[data-sig]').forEach(im => { if (im.dataset.sig === job.sig) im.src = thCache.get(job.sig); });
@@ -2002,9 +2104,9 @@ function flatSync(v) {                   // the controls follow the view at the 
   put('fcurven', +v[3].toFixed(2)); put('ffovn', +v[2].toFixed(1));
   const at = sh ? keyAt(now(), false) : -1;
   // how much the centre of a 4K render enlarges the lens image: the measure of sharpness
-  const enl = (1920 / halfWidth(v[2], v[3])) * D2R / ((S.still && S.still.w ? S.still.w : 5580) / 360);
+  const enl = ((S.aspect >= 1 ? 1920 : 1920 * S.aspect) / halfWidth(v[2], v[3])) * D2R / ((S.still && S.still.w ? S.still.w : 5580) / 360);
   $('flatnote').textContent = (at >= 0 ? `Keyframe ${at + 1} of ${sh.keyframes.length} is at the playhead.` : 'No keyframe at the playhead: a change adds one here.') +
-    ` In a 4K render the centre of this view shows the lens image at ${enl.toFixed(1)}x` + (enl > 1.9 ? ': it will look soft, a wider view is sharper.' : (enl <= 1.0 ? ' (smaller than recorded: as sharp as it gets).' : ' (sharp up to about 1.7x).'));
+    ` In a render at the largest size the centre of this view shows the lens image at ${enl.toFixed(1)}x` + (enl > 1.9 ? ': it will look soft, a wider view is sharper.' : (enl <= 1.0 ? ' (smaller than recorded: as sharp as it gets).' : ' (sharp up to about 1.7x).'));
 }
 FLAT.forEach(([label, tip, p]) => {
   const b = document.createElement('button'); b.textContent = label; b.title = tip;
@@ -3304,7 +3406,17 @@ addEventListener('keyup', e => { if (e.key.toLowerCase() === 'b') showBefore = f
 addEventListener('blur', () => { showBefore = false; });
 addEventListener('resize', fitCanvas);
 cv.addEventListener('webglcontextlost', e => { e.preventDefault(); say('The browser lost the graphics context: save the plan and reload the page.', 600000); });
-addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+// A folder is open: going to another clip leaves this one as it is.  What the page holds (unsaved shots, objects,
+// the playhead) goes to the editor, which hands it back when the clip is opened again.
+let leaving = false;
+const draftBody = () => JSON.stringify({shots, objects, aspect: S.aspect_name, t: goal(), sel, dirty});
+$('lib').onclick = async () => {
+  video.pause();
+  try { await fetch('/api/draft', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Look360': '1'}, body: draftBody()}); } catch (e) { /* the editor is gone: nothing to keep it in */ }
+  leaving = true; location.href = '/library';
+};
+addEventListener('pagehide', () => { if (S && S.library && !leaving) fetch('/api/draft', {method: 'POST', keepalive: true, headers: {'Content-Type': 'application/json', 'X-Look360': '1'}, body: draftBody()}).catch(() => 0); });
+addEventListener('beforeunload', e => { if (dirty && !leaving) { e.preventDefault(); e.returnValue = ''; } });
 
 // ---------------------------------------------------------------- server
 async function api(path, body) {
@@ -3315,7 +3427,7 @@ async function api(path, body) {
 }
 async function save(name) {
   try {
-    const j = await api('/api/save', {shots, name: name || null, objects: objects.map(o => ({name: o.name, note: o.note, points: o.points}))});
+    const j = await api('/api/save', {shots, name: name || null, aspect: S.aspect_name, objects: objects.map(o => ({name: o.name, note: o.note, points: o.points}))});
     shots = j.shots; S.plan_name = j.plan_name; sel = clamp(sel, 0, shots.length - 1); $('title').textContent = 'Plan: ' + j.plan_name;
     setDirty(false); refresh(); say('Saved ' + j.saved);
   } catch (e) { say('Not saved: ' + e.message, 6000); }
@@ -3447,6 +3559,42 @@ setInterval(() => {
   pbq = cur;
 }, 3000);
 
+// ---- output size: the shape of the picture (it belongs to the plan, and the preview shows it) and how large a
+// render is (chosen each time; the last choice is remembered).  Sizes go by the short side: 540, 1080, 2160.
+const SHAPES = [['16:9', 'Landscape 16:9'], ['9:16', 'Portrait 9:16'], ['1:1', 'Square'], ['4:3', 'Landscape 4:3'], ['3:4', 'Portrait 3:4'], ['4:5', 'Portrait 4:5']];
+const LEVELS = [[2160, '4K'], [1080, '1080p'], [540, '540p']];
+const shapeRatio = name => { const m = /^([\d.]+)\s*[:x/]\s*([\d.]+)$/.exec(name), a = m ? +m[1] / +m[2] : parseFloat(name); return a > 0 && isFinite(a) ? a : 16 / 9; };
+const sizeOf = (ratio, level) => { const ev = x => Math.max(2, Math.round(x / 2) * 2); return ratio >= 1 ? [ev(level * ratio), level] : [level, ev(level / ratio)]; };
+function buildSizes() {
+  const box = $('size'), shapes = SHAPES.slice(); box.innerHTML = '';
+  if (!shapes.some(q => Math.abs(shapeRatio(q[0]) - S.aspect) < 1e-3)) shapes.unshift([S.aspect_name, 'As in the plan (' + S.aspect_name + ')']);
+  let level = 1080; try { level = parseInt(localStorage.getItem('look360.level'), 10) || level; } catch (e) { /* private window */ }
+  for (const [name, title] of shapes) {
+    const g = document.createElement('optgroup'), ratio = shapeRatio(name); g.label = title;
+    for (const [lv, tag] of LEVELS) {
+      const [w, h] = sizeOf(ratio, lv), o = document.createElement('option');
+      o.value = w + 'x' + h; o.dataset.shape = name; o.dataset.level = lv; o.textContent = `${w} x ${h}` + ((name === '16:9' || name === '9:16') ? ` (${tag})` : '');
+      if (Math.abs(ratio - S.aspect) < 1e-3 && lv === level) o.selected = true;
+      g.append(o);
+    }
+    box.append(g);
+  }
+}
+function setShape(name) {                // another shape of picture: the preview, the thumbnails, and the plan when it is saved
+  S.aspect_name = name; S.aspect = shapeRatio(name);
+  document.body.classList.toggle('tall', S.aspect < 1);
+  if (gl) {
+    if (tg) { for (const q of [tg.view, tg.low, tg.tone, ...tg.wide]) { gl.deleteFramebuffer(q.fb); gl.deleteTexture(q.tex); } tg = null; }
+    if (thTarget) { gl.deleteFramebuffer(thTarget.fb); gl.deleteTexture(thTarget.tex); thTarget = null; }
+    mkTargets();
+  }
+  thCache.clear(); flatShown = ''; fitCanvas(); refresh();
+}
+$('size').onchange = () => {
+  const o = $('size').selectedOptions[0]; if (!o) return;
+  try { localStorage.setItem('look360.level', o.dataset.level); } catch (e) { /* private window */ }
+  if (Math.abs(shapeRatio(o.dataset.shape) - S.aspect) > 1e-3) { setShape(o.dataset.shape); setDirty(true); say('The picture is now ' + o.dataset.shape + ': the preview shows it, and it is saved with the plan.'); }
+};
 let polling = null;
 async function render(only) {
   const [w, h] = $('size').value.split('x').map(Number);
@@ -3454,6 +3602,13 @@ async function render(only) {
   catch (e) { say('Render not started: ' + e.message, 6000); }
 }
 $('rshot').onclick = () => render(sel); $('rall').onclick = () => render(null);
+$('rframe').onclick = async () => {      // the frame on screen as a picture
+  const sh = shot(), t = shownT(), [w, h] = $('size').value.split('x').map(Number);
+  if (!sh || t < sh.start - 0.02 || t > sh.end + 0.02) { say('The playhead is outside this shot: move it to the frame you want a picture of.'); return; }
+  video.pause();
+  try { await api('/api/frame', {shots, only: sel, t, w, h}); pollJob(); }
+  catch (e) { say('Picture not started: ' + e.message, 6000); }
+};
 $('cancel').onclick = () => api('/api/cancel', {}).catch(() => {});
 function showJob(j) {
   const running = j.state === 'running';
@@ -3483,9 +3638,14 @@ function pollJob() {
 async function start() {
   initGL();
   S = await api('/api/state');
-  shots = S.shots; $('title').textContent = 'Plan: ' + S.plan_name; setDirty(false);
-  objects = (S.objects || []).map(o => ({name: o.name, note: o.note || '', points: o.points}));
+  const left = S.library && S.draft && Array.isArray(S.draft.shots) ? S.draft : null;       // how this clip was left
+  if (left && left.aspect) { S.aspect_name = left.aspect; S.aspect = shapeRatio(left.aspect); }
+  shots = left ? left.shots : S.shots; $('title').textContent = 'Plan: ' + S.plan_name; setDirty(left ? !!left.dirty : false);
+  objects = left && Array.isArray(left.objects) ? left.objects : (S.objects || []).map(o => ({name: o.name, note: o.note || '', points: o.points}));
+  if (left) sel = clamp(left.sel | 0, 0, Math.max(0, shots.length - 1));
+  $('librow').style.display = S.library ? '' : 'none';
   if (gl) mkTargets();
+  document.body.classList.toggle('tall', S.aspect < 1); buildSizes();
   buildGradeUI();
   let tab = 'timeline'; try { tab = localStorage.getItem('look360.tab') || tab; } catch (e) { /* private window */ }
   showTab(tab);
@@ -3500,7 +3660,7 @@ async function start() {
   $('pq').value = pq;
   if (S.sharp.state === 'running') pollSharp(); else if (S.still.available && S.sharp.seam !== 'ready') pollSeam();
   video.src = pq === 'sharp' ? SRC_SHARP : SRC_STD;
-  video.addEventListener('loadedmetadata', () => { const sh = shot(); seek(sh ? sh.start : 0); }, {once: true});
+  video.addEventListener('loadedmetadata', () => { const sh = shot(); seek(left && isFinite(left.t) ? left.t : sh ? sh.start : 0); }, {once: true});
   fitCanvas(); refresh(); pollJob(); draw();
 }
 start().catch(e => say('Could not start the editor: ' + e.message, 60000));
