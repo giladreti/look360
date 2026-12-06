@@ -108,6 +108,9 @@ footage leaves the machine). On a selfie stick that includes you, as "Camera hol
 **Corrections.** Per shot: lens-fog removal, rolling shutter, a steady seam,
 clean-up, fades.
 
+**Info.** What the camera file says about itself: when it was recorded, its length,
+camera and firmware, and which files of the project belong to it.
+
 **Render.** This shot or all shots, as landscape, portrait or square from 540p to
 4K (the preview takes the shape at once), optionally joined into one
 film. A bar shows how far the render is, what it is doing, and roughly how long it
@@ -176,6 +179,7 @@ wide view (`"curve": 1`, fov 130 to 150) enlarges it about 1.5 times and stays c
 | `stitch PATH` | a whole clip to 360 video (`--quality proxy` or `master`, `-p` for other projections) |
 | `plan FILE -o PLAN.json` | propose shots by motion, as a starting point |
 | `reframe FILE --shot ...` | one-off clips from a stitched video, without a plan |
+| `metadata get FILE`, `metadata set date 2026 FILE...` | what a camera file says about itself (date, camera, firmware); `set date` corrects the date of files recorded with a wrong clock, inside the files and without renaming them (`-n` lists the changes; setting the old date again takes them back) |
 | `looks`, `projections` | list the colour filters and the projections |
 | `viewer FILE` | write a small HTML 360 player next to a video |
 
@@ -197,6 +201,8 @@ executes it.
 ## Limits
 
 - Tested on one camera model, one recording mode and one GPU (see Requirements).
+- `metadata set` is the only command that writes into camera files. It changes the
+  date inside them in place, at the same length, and never renames.
 - Photos: the 5888x2944 `.insp` of the X4. Their pictures are drawn by the editor page
   (what you see is what is saved); they get the look, not sharpening or the video
   corrections, and `look360 render` does not take a photo's plan.

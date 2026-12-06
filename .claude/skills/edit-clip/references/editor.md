@@ -34,6 +34,9 @@ the address; you cannot see the page.
   shot" find people, animals and vehicles.
 - **Color & effects, Corrections.** The look and its sliders; fog removal, rolling
   shutter, seam, clean-up and fades per shot.
+- **Info.** What the camera file says about itself (when it was recorded, length,
+  camera, firmware), the file, and the project's files for it (plan, preview video,
+  where renders go). An agent gets the same from `look360 metadata get FILE`.
 - **Save**, **Output size** and **Render** are always visible. The output size sets
   the shape of the picture (landscape, portrait, square; the preview shows it and
   the plan keeps it as `"aspect"`) and how large it is rendered. A render shows a

@@ -29,6 +29,7 @@ from pathlib import Path
 from .editor import Editor, _Handler, editor_proxy, open_target
 from .gyro import build_flowstate_rotations, world_to_v360
 from .media import inspect, paired_proxy
+from .metadata import recording_date
 from .photo import PhotoEditor, photo_html, photo_thumb, sphere_thumb
 from .stitch import _lens_parts, _preview_size, dual_lens_graph, v_fov
 from .util import LookError, run, wrap_deg
@@ -117,18 +118,18 @@ class Library:
         for p in sorted(self.root.iterdir()):
             if p.suffix.lower() == ".insv" and p.is_file() and _KEY.match(p.stem):
                 m = _STAMP.match(p.stem)
+                day, clock = self._when(p, m)
                 self.clips[p.stem] = {
                     "key": p.stem, "path": p, "mb": round(p.stat().st_size / 1e6),
-                    "date": f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else "",
-                    "time": f"{m.group(4)}:{m.group(5)}:{m.group(6)}" if m else "", "number": m.group(7) if m else "",
+                    "date": day, "time": clock, "number": m.group(7) if m else "",
                     "duration": None,
                 }
             elif p.suffix.lower() == ".insp" and p.is_file() and _KEY.match(p.stem):
                 m = _STAMP.match(p.stem)
+                day, clock = self._when(p, m)
                 self.clips[p.stem] = {
                     "key": p.stem, "path": p, "mb": round(p.stat().st_size / 1e6), "photo": True,
-                    "date": f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else "",
-                    "time": f"{m.group(4)}:{m.group(5)}:{m.group(6)}" if m else "", "number": m.group(7) if m else "",
+                    "date": day, "time": clock, "number": m.group(7) if m else "",
                     "duration": 0.0,
                 }
         if not self.clips:
@@ -185,6 +186,18 @@ class Library:
             except Exception:                                           # noqa: BLE001
                 c["duration"] = 0.0
 
+    @staticmethod
+    def _when(path: Path, m) -> tuple[str, str]:
+        """The day and time of a recording: what the file's metadata says (`look360 metadata set date`
+        changes that and leaves the name alone), else what its name says."""
+        try:
+            when, source = recording_date(path)
+        except (LookError, OSError):
+            when, source = None, ""
+        if when is not None and not (source == "file time" and m):
+            return f"{when:%Y-%m-%d}", f"{when:%H:%M:%S}"
+        return (f"{m.group(1)}-{m.group(2)}-{m.group(3)}", f"{m.group(4)}:{m.group(5)}:{m.group(6)}") if m else ("", "")
+
     def plan_path(self, key: str) -> Path:
         """Where a clip's or photo's plan is kept: ``plans/NAME.json``, unless the editor was started
         with another plan file for it."""
@@ -208,6 +221,7 @@ class Library:
                         "open": c["key"] == self.active_key,
                         "unsaved": bool(ed and ed.draft and ed.draft.get("dirty")),
                         "preview": (self.photo_dir / f"{c['key']}.jpg").is_file() if c.get("photo") else self._has_proxy(c["path"])})
+        out.sort(key=lambda c: (c["date"], c["time"], c["key"]))         # by when it was recorded, which the name need not say
         return {"root": str(self.root), "clips": out, "thumbs": THUMBS, "opening": dict(self.opening)}
 
     @staticmethod
@@ -319,6 +333,11 @@ class _LibHandler(_Handler):
             return self._send(200, photo_html().encode(), "text/html; charset=utf-8")
         if path == "/api/state":
             return self._json(ph.state())
+        if path == "/api/info":
+            try:
+                return self._json(ph.file_info())
+            except (LookError, OSError) as exc:
+                return self._json({"error": str(exc)}, 500)
         if path == "/photo.jpg":
             m = re.search(r"[?&]w=(\d+)", self.path)
             try:

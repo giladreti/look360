@@ -9,6 +9,8 @@
 | `render PLAN.json -o OUT` | render every shot of a plan |
 | `frame PLAN.json --t T -o PIC.jpg` | one frame of a plan as a picture, exactly as a render shows it |
 | `edit PLAN.json` or `edit CLIP.insv` | the web editor (`references/editor.md`) |
+| `metadata get FILE` | what a camera file says about itself: date, name, camera, firmware, serial |
+| `metadata set date VALUE FILE...` | correct the date of files recorded with a wrong clock (inside the files; no renaming) |
 | `looks` | the colour filters and grade controls with their ranges |
 | `plan PROXY.mp4 -o PLAN.json` | propose shots by motion |
 | `stitch PATH` | a whole clip to 360 video |
@@ -47,6 +49,31 @@ One frame as a picture: the view the shot's keyframes give at that time, with th
 shot's look and corrections, without its fades. It takes about ten seconds, and is
 also the quickest way to check a framing or a look at full quality: a picture is
 one frame of the film, not an approximation of it.
+
+## `metadata`
+
+```bash
+look360 metadata get FILE                      # everything, with every place a date is stored
+look360 metadata get date FILE...              # one field: date | name | camera | firmware | serial
+look360 metadata set date 2026 -n FILE...      # list what would change (nothing is written)
+look360 metadata set date 2026 FILE...         # same day, month and time, in 2026
+look360 metadata set date "2026-10-06 22:31:38" FILE     # or a day (2026-10-06), or a shift (+3h, -1d12h)
+```
+
+`get` only reads. `set date` is for a camera whose clock was wrong: it changes when
+a file says it was recorded -- the camera's metadata record, the MP4 header, photo
+EXIF and the file's time -- **inside the camera file**, in place and at the same
+length. It works on files, never on a folder, and **never renames**: a file keeps
+its name, so plans and caches keep working, and the editor's folder page shows it
+under the day its metadata says. For a whole card give `DCIM/Camera01/*`, `MISC/*`
+and `DCIM/fileinfo_list.list`: the card's index follows the files it is given with.
+Checksums before and after show that nothing else changed (they read every file
+twice: about 4 minutes per 50 GB each; `--no-verify` skips them). To take a change
+back, set the old date again (the old year, or the opposite shift): the same bytes
+come back.
+
+**Only with the person's word**: this is the one command that writes into camera
+files. Run it with `-n` first and show them the list.
 
 ## Motion proposals
 

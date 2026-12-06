@@ -280,6 +280,22 @@ class PhotoEditor:
                 "looks": {n: {"title": LOOK_TITLES.get(n, n), "values": look_values(n)} for n in LOOKS},
                 "grade_limits": GRADE_LIMITS, "library": self.library, "draft": self.draft if self.library else None}
 
+    def file_info(self) -> dict:
+        """The Info section of the photo page: what the photo says about itself and the project's files for it."""
+        from .metadata import info_sections
+        secs = info_sections(self.insp)
+        secs[0]["rows"].insert(1, ["Picture", f"both lenses in one picture of {PHOTO_SIZE[0]} x {PHOTO_SIZE[1]}; "
+                                              f"the whole sphere 5760 x 2880"])
+        secs[0]["rows"].insert(2, ["Level by", "the photo's own motion sensor" if self.meta.get("up") is not None
+                                   else "nothing: the photo has no motion-sensor record"])
+        sphere = Path(self.sphere)
+        secs.insert(2, {"title": "In this project", "rows": [
+            ["Plan", str(self.plan_path) + ("" if self.plan_path.is_file() else "  (not saved yet)")],
+            ["Views", str(len(clean_views(self.plan.get("views")) or [1]))],
+            ["Stitched photo", str(sphere) if sphere.is_file() else "not stitched yet"],
+            ["Pictures go to", str(self.out_dir)]]})
+        return {"sections": secs}
+
     def save(self, views, aspect: str | None = None) -> Path:
         from .util import parse_aspect
         plan = {k: v for k, v in self.plan.items() if k != "views"}
@@ -387,6 +403,7 @@ button:disabled{opacity:.5;cursor:default}
   <h3>Look <span id="lookstate" class="dim" style="text-transform:none;letter-spacing:0"></span></h3>
   <div class="row" id="looks"></div>
   <div id="grade"></div>
+  <details id="infobox" style="margin-top:12px"><summary style="cursor:pointer;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)">Info</summary><div id="info" class="dim">...</div></details>
   <div class="dim" style="margin-top:12px">Drag the picture to aim, turn the wheel to change the field of view. The photo is stitched as a video frame is and levelled by the camera's sense of down. A picture is drawn by this page, at the size chosen below, exactly as shown here; it has no sharpening.</div>
  </div>
  <div id="bot">
@@ -619,6 +636,24 @@ $('lib').onclick = async () => {
 addEventListener('pagehide', () => { if (S && S.library && !leaving) fetch('/api/draft', {method: 'POST', keepalive: true, headers: {'Content-Type': 'application/json', 'X-Look360': '1'}, body: draftBody()}).catch(() => 0); });
 addEventListener('beforeunload', e => { if (dirty && !leaving) { e.preventDefault(); e.returnValue = ''; } });
 addEventListener('resize', () => { if (S) fitCanvas(); });
+// Info: what the photo says about itself and which files of the project belong to it (read when it is opened).
+$('infobox').ontoggle = async () => {
+  if (!$('infobox').open) return;
+  const box = $('info');
+  try {
+    const d = await api('/api/info'); box.className = ''; box.innerHTML = '';
+    for (const sec of d.sections) {
+      const h = document.createElement('h3'); h.textContent = sec.title;
+      const g = document.createElement('div'); g.style.cssText = 'display:grid;grid-template-columns:max-content minmax(0,1fr);gap:3px 12px;font-size:12px';
+      for (const [label, value] of sec.rows) {
+        const a = document.createElement('span'), b = document.createElement('span'); a.className = 'dim'; a.textContent = label;
+        b.textContent = value; b.style.cssText = 'overflow-wrap:anywhere;user-select:text'; g.append(a, b);
+      }
+      box.append(h, g);
+      if (sec.note) { const n = document.createElement('div'); n.className = 'dim'; n.style.cssText = 'font-size:12px;margin-top:6px'; n.textContent = sec.note; box.append(n); }
+    }
+  } catch (e) { box.className = 'dim'; box.textContent = 'Could not read the file: ' + e.message; }
+};
 async function start() {
   S = await api('/api/state');
   const left = S.library && S.draft && Array.isArray(S.draft.views) && S.draft.views.length ? S.draft : null;

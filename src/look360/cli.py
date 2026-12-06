@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from .editor import serve_editor
 from .fog import FOG_STRENGTH
 from .mctf import GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, look_name, look_values, parse_grade
 from .media import MediaInfo, inspect, paired_proxy, resolve_card_path
+from .metadata import FIELDS as METADATA_FIELDS, SETTABLE as METADATA_SETTABLE
 from .plan import make_plan, summarise
 from .render import sheet_png, still_png, view_png
 from .shots import (ensure_plan_master, frame_picture, join_clips, load_plan, parse_shot, plan_direct_insv, reframe,
@@ -348,6 +350,102 @@ def cmd_edit(args):
                  sharp=args.sharp_preview)
 
 
+def cmd_metadata(args):
+    """What a camera file says about itself (`get`), and changing it inside the file (`set`)."""
+    import time
+
+    from . import metadata as md
+
+    quiet = getattr(args, "quiet", False)
+
+    def bar(label, total, unit=1.0, suffix=""):
+        last = [0.0]
+
+        def tick(done):
+            now = time.monotonic()
+            if quiet or total <= 0 or (now - last[0] < 0.5 and done < total):
+                return
+            last[0] = now
+            end = "\n" if done >= total else ""
+            print(f"\r  {label}: {done / unit:.1f} / {total / unit:.1f}{suffix}", end=end, file=sys.stderr, flush=True)
+        return tick
+
+    if args.action == "get":
+        field = "all"
+        files = list(args.args)
+        if files[0] in md.FIELDS + ("all",):
+            field = files.pop(0)
+        if not files:
+            raise LookError("give a file: look360 metadata get [" + " | ".join(md.FIELDS) + "] FILE ...")
+        for f in files:
+            got = md.get_fields(Path(f))
+            if field != "all":
+                v = got[field]
+                text = "" if v is None else (f"{v:%Y-%m-%d %H:%M:%S}" if field == "date" else str(v))
+                print(text if len(files) == 1 else f"{Path(f).name}\t{text}")
+                continue
+            print(f"{Path(f).name}  ({got['kind']})")
+            for k in md.FIELDS:
+                v = got[k]
+                if v is None:
+                    continue
+                print(f"  {k:<10}" + (f"{v:%Y-%m-%d %H:%M:%S}   ({got['date_source']})" if k == "date" else str(v)))
+            if got["recordings"]:
+                print(f"  the card's index: the metadata of {got['recordings']} recordings")
+            for where, text in got["places"]:
+                print(f"      {where + ':':<32}{text}")
+            for note in got["notes"]:
+                print(f"      note: {note}")
+        return
+
+    # set
+    if args.field != "date":
+        raise LookError(f"only these can be set: {', '.join(md.SETTABLE)}")
+    change = md.DateChange(args.value)
+    files = [Path(f) for f in args.files]
+    for f in files:
+        if f.is_dir():
+            raise LookError(f"{f} is a folder: `metadata set` works on files (give them, e.g. {f}/*)")
+    project = None
+    if not args.no_project:
+        project = Path(args.project) if args.project else Path.cwd()
+        if not any((project / d).is_dir() for d in md.CACHE_DIRS):
+            if args.project:
+                raise LookError(f"{project} has no {' / '.join(md.CACHE_DIRS)} folder: not a look360 project")
+            project = None
+    doc = md.plan_changes(files, change, project=project, progress=bar("reading", len(files)) if len(files) > 20 else None)
+    n = md.totals(doc)
+    print(f"set date {change.text}: {len(doc['files'])} file" + ("s" if len(doc["files"]) != 1 else "") + f" under {doc['root']}")
+    print("\n".join(md.summary_lines(doc)))
+    if args.list:
+        for f in doc["files"]:
+            if f["patches"] or f["mtime_ns_new"] != f["mtime_ns_old"]:
+                print(f["path"])
+                for off, old, new, what in f["patches"]:
+                    print(f"    byte {off}: {old} -> {new}   {what}")
+        for t in (doc.get("project") or {}).get("texts", []):
+            print(f"project: {t['path']}: {len(t['patches'])} places")
+    if not (n["places"] or n["times"]):
+        print("nothing to change")
+        return
+    if args.dry_run:
+        print("nothing was changed (-n).")
+        return
+    total = sum(f["size"] for f in doc["files"])
+    if not args.no_verify:
+        wrong = md.checksum(doc, "before", progress=bar("checksums before", total, 1e9, " GB"))
+        if wrong:
+            raise LookError("not started: " + "; ".join(wrong[:4]))
+    n = md.apply_changes(doc, progress=bar("files", len(doc["files"])) if len(doc["files"]) > 20 else None)
+    print(f"changed: {n['places']} places inside the files, {n['times']} file times"
+          + (f", {n['project']} in the project's seam solutions" if doc.get("project") else ""))
+    if not args.no_verify:
+        wrong = md.checksum(doc, "after", progress=bar("checksums after", total, 1e9, " GB"))
+        if wrong:
+            raise LookError("CHECK FAILED: " + "; ".join(wrong[:6]))
+        print("checked: every other byte of " + ("the file is" if len(doc["files"]) == 1 else f"the {len(doc['files'])} files is") + " as it was")
+
+
 def cmd_viewer(args):
     video = Path(args.file)
     out = write_viewer(video, Path(args.out) if args.out else None)
@@ -594,6 +692,31 @@ def build_parser() -> argparse.ArgumentParser:
                         "frames are shown at the camera's full resolution either way")
     p.set_defaults(fn=cmd_edit)
 
+    p = sub.add_parser("metadata", help="what a camera file says about itself, and changing its date (get / set)",
+                       description="Metadata of camera files (.insv, .lrv, .insp).  `get` reads it; `set date` changes when a "
+                                   "file says it was recorded -- inside the file, in place, at the same length; the file "
+                                   "keeps its name.  To take a change back, set the date again.")
+    msub = p.add_subparsers(dest="action", required=True, metavar="{get,set}")
+    g = msub.add_parser("get", help="show a file's metadata: " + ", ".join(METADATA_FIELDS) + " (default: all, with every place a date is stored)")
+    g.add_argument("args", nargs="+", metavar="[FIELD] FILE", help="optionally one of: " + ", ".join(METADATA_FIELDS) + ", all; then the file(s)")
+    s2 = msub.add_parser("set", help="change a file's metadata; FIELD is date",
+                         description="set date VALUE FILE...: VALUE is a year (2026: same day, month and time), a day (2026-10-06: "
+                                     "same time), a day and time (\"2026-10-06 22:31:38\") or a shift (+3h, -1d12h).  Changed: the "
+                                     "camera's metadata record, the MP4 header, photo EXIF, the file's time; for the card's index "
+                                     "(fileinfo_list.list) every recording in it.  Not changed: file names.")
+    s2.add_argument("field", choices=METADATA_SETTABLE)
+    s2.add_argument("value")
+    s2.add_argument("files", nargs="+", metavar="FILE")
+    s2.add_argument("-n", "--dry-run", action="store_true", help="only list what would change")
+    s2.add_argument("--list", action="store_true", help="list every single change, byte by byte")
+    s2.add_argument("--no-verify", action="store_true",
+                    help="skip the checksums before and after (they read every file twice: ~4 min per 50 GB each)")
+    s2.add_argument("--project", metavar="DIR", help="the look360 project whose seam solutions follow the file's time "
+                                                     "(default: the current folder, when it has processed/)")
+    s2.add_argument("--no-project", action="store_true", help="leave the project's caches alone")
+    s2.add_argument("-q", "--quiet", action="store_true")
+    p.set_defaults(fn=cmd_metadata)
+
     p = sub.add_parser("viewer", help="write an HTML 360 viewer next to a video")
     p.add_argument("file")
     p.add_argument("-o", "--out")
@@ -604,6 +727,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:3] == ["metadata", "set", "date"] and len(argv) > 3 and re.fullmatch(r"-(\d+[dhms])+", argv[3]):
+        argv[3] = "shift:" + argv[3]            # a shift back in time (-3h) would be taken for an option
     args = build_parser().parse_args(argv)
     try:
         args.fn(args)

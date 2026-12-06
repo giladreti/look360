@@ -283,6 +283,36 @@ class Editor:
             "library": self.library, "draft": self.draft if self.library else None,
         }
 
+    def file_info(self) -> dict:
+        """The Info tab: what the camera file says about itself, the clip, and the project's files for it."""
+        from .media import paired_proxy
+        from .metadata import info_sections
+        secs = info_sections(self.insv)
+        i = self.info
+        rec = secs[0]["rows"]
+        rec.insert(1, ["Length", f"{int(self.duration // 60)}:{self.duration % 60:04.1f}  ({len(self.pts)} frames, "
+                                 f"{self.fps:.2f} a second)"])
+        lens = f"two lenses of {i.width} x {i.height}" if i.kind == "dual2" else f"{i.width} x {i.height} ({i.kind})"
+        rec.insert(2, ["Picture", lens + (f"; the whole sphere {self.full_size[0]} x {self.full_size[1]}" if self.full_size[0] else "")])
+        rec.insert(3, ["Sound", "yes" if i.audio else "none"])
+        rec.insert(4, ["Stabilised by", "the camera's gyro" if self.has_gyro else "nothing: the file has no gyro data"])
+        if self.plan.get("dive_case"):
+            rec.insert(5, ["Housing", "dive case" + (", with stretches under water" if self.plan.get("water") else "")])
+        lrv = paired_proxy(self.insv)
+        if lrv is not None and lrv.is_file():
+            secs[1]["rows"].append(["The camera's small copy", f"{lrv.name}  ({lrv.stat().st_size / 1e6:.0f} MB)"])
+        seam = {"ready": "solved once, kept", "running": "being solved (the first paused frames take longer)",
+                "failed": "could not be solved: each paused frame solves its own", "idle": "not solved yet"}
+        proj = [["Plan", str(self.plan_path) + ("" if self.plan_path.is_file() else "  (not saved yet)")],
+                ["Shots", str(len(self.plan.get("shots", [])))],
+                ["Preview video", f"{self.proxy}" + (f"  ({self.proxy.stat().st_size / 1e6:.0f} MB)" if self.proxy.is_file() else "")],
+                ["Sharp playback copy", str(self.sharp) if self.sharp.is_file() else "none (preview menu: sharp playback as well)"]]
+        if self.can_still:
+            proj.append(["Seam for paused frames", seam.get(self.seam_state["state"], self.seam_state["state"])])
+        proj.append(["Renders go to", str(self.out_dir)])
+        secs.insert(2, {"title": "In this project", "rows": proj})
+        return {"sections": secs}
+
     def merged_plan(self, shots: list[dict]) -> dict:
         """The plan with the browser's shots written into it (world coordinates, keyframes)."""
         plan = {k: v for k, v in self.plan.items() if k != "shots"}
@@ -954,6 +984,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, EDITOR_HTML.encode(), "text/html; charset=utf-8")
         if path == "/api/state":
             return self._json(ed.state())
+        if path == "/api/info":
+            try:
+                return self._json(ed.file_info())
+            except (LookError, OSError) as exc:
+                return self._json({"error": str(exc)}, 500)
         if path == "/api/rotations":
             return self._send(200, ed.rot_bytes, "application/octet-stream")
         if path == "/api/job":
@@ -1123,6 +1158,10 @@ html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:13px/
 #pfill{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--acc);opacity:.55;transition:width .5s linear}
 #ptext{position:absolute;left:6px;right:6px;top:0;line-height:18px;text-align:center;font-size:11.5px;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 h3{margin:14px 0 6px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
+.inf{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:3px 12px;font-size:12px}
+.inf span{color:var(--dim)}
+.inf b{font-weight:normal;overflow-wrap:anywhere;user-select:text}
+.infnote{font-size:12px;color:var(--dim);margin-top:6px}
 h3:first-child{margin-top:0}
 button,select,input{font:inherit;color:var(--text);background:#2a2e36;border:1px solid var(--line);border-radius:5px;padding:4px 8px}
 button{cursor:pointer}
@@ -1169,8 +1208,8 @@ body.tall .kth{object-fit:contain}
 .g input[type=range]{width:100%;padding:0;margin:0;border:0;background:none;accent-color:var(--acc)}
 .g input[type=number]{width:60px}
 button.part{border-color:var(--acc);color:var(--acc)}
-#tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin:10px 0 12px}
-#tabs button{padding:5px 1px;font-size:11.5px;white-space:nowrap;overflow:hidden}
+#tabs{display:flex;flex-wrap:wrap;gap:4px;margin:10px 0 12px}
+#tabs button{flex:1 1 auto;padding:5px 9px;font-size:11.5px;white-space:nowrap;overflow:hidden}
 .tab{display:none}
 .tab.on{display:block}
 details summary{color:var(--dim);cursor:pointer;margin:6px 0 4px}
@@ -1207,7 +1246,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <div class="row" id="librow" style="display:none"><button id="lib" title="Back to the clips of the folder. This clip stays as you leave it -- unsaved changes, the playhead -- until you come back.">&#9664; All clips</button></div>
   <h3 id="title">Plan</h3>
   <div class="row"><button id="save" class="pri" title="Ctrl+S">Save plan</button><button id="saveas">Save as...</button><span id="dirty" class="dim"></span></div>
-  <div id="tabs"><button data-tab="timeline">Timeline</button><button data-tab="flat">Flattening</button><button data-tab="objects">Objects</button><button data-tab="color">Color &amp; effects</button><button data-tab="fix">Corrections</button><button data-tab="help">Help</button></div>
+  <div id="tabs"><button data-tab="timeline">Timeline</button><button data-tab="flat">Flattening</button><button data-tab="objects">Objects</button><button data-tab="color">Color &amp; effects</button><button data-tab="fix">Corrections</button><button data-tab="info">Info</button><button data-tab="help">Help</button></div>
   </div>
   <div id="rmid">
   <div class="tab" id="tab-timeline">
@@ -1261,6 +1300,9 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <div class="row"><label style="min-width:60px">Fade</label><span class="dim">in</span><input type="number" id="fxfi" step="0.1" min="0" max="30" style="width:56px">
    <span class="dim">out</span><input type="number" id="fxfo" step="0.1" min="0" max="30" style="width:56px"><span class="dim">s</span></div>
   <div class="row"><button id="fxall">Use for all shots</button></div>
+  </div>
+  <div class="tab" id="tab-info">
+  <div id="info" class="dim">...</div>
   </div>
   <div class="tab" id="tab-help">
   <h3>Help</h3>
@@ -1988,8 +2030,26 @@ $('lookall').onclick = () => {
   b.addEventListener('pointerdown', on); b.addEventListener('pointerup', off); b.addEventListener('pointercancel', off); }
 
 // ---------------------------------------------------------------- tabs
+// The Info tab: what the camera file says about itself and which files of the project belong to it.  Asked for
+// when the tab is opened, so that a date corrected meanwhile (look360 metadata set date) shows.
+async function loadInfo() {
+  const box = $('info');
+  try {
+    const d = await api('/api/info'); box.className = ''; box.innerHTML = '';
+    for (const sec of d.sections) {
+      const h = document.createElement('h3'); h.textContent = sec.title;
+      const g = document.createElement('div'); g.className = 'inf';
+      for (const [label, value] of sec.rows) {
+        const a = document.createElement('span'), b = document.createElement('b'); a.textContent = label; b.textContent = value; g.append(a, b);
+      }
+      box.append(h, g);
+      if (sec.note) { const n = document.createElement('div'); n.className = 'infnote'; n.textContent = sec.note; box.append(n); }
+    }
+  } catch (e) { box.className = 'dim'; box.textContent = 'Could not read the file: ' + e.message; }
+}
 function showTab(name) {
   if (!$('tab-' + name)) name = 'timeline';
+  if (name === 'info') loadInfo();
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.id === 'tab-' + name));
   [...$('tabs').children].forEach(b => { b.className = b.dataset.tab === name ? 'on' : ''; });
   try { localStorage.setItem('look360.tab', name); } catch (e) { /* private window */ }
