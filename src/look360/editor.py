@@ -1210,8 +1210,8 @@ body.tall .kth{object-fit:contain}
 .g input[type=range]{width:100%;padding:0;margin:0;border:0;background:none;accent-color:var(--acc)}
 .g input[type=number]{width:60px}
 button.part{border-color:var(--acc);color:var(--acc)}
-#tabs{display:flex;flex-wrap:wrap;gap:4px;margin:10px 0 12px}
-#tabs button{flex:1 1 auto;padding:5px 9px;font-size:11.5px;white-space:nowrap;overflow:hidden}
+#tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin:10px 0 12px}
+#tabs button{padding:5px 4px;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tab{display:none}
 .tab.on{display:block}
 details summary{color:var(--dim);cursor:pointer;margin:6px 0 4px}
@@ -2676,6 +2676,7 @@ async function decodeEntryPixels(entry, uploadDetTex) {
 // detSure(); below that it has to be found again, under the same name, in a closer view of its own (two
 // views are tried: the same hiker scored 0.19 in a view he half filled and 0.4 in a wider one).  Only a
 // person counts at first sight: terraced fields seen from a zipline were an "airplane" at 0.65.
+const DET_HINT = 0.08, DET_CLOSE = 0.35;       // the closer ring: what counts as a hint there, and what a closer view has to say
 const DET_MIN = 0.2, detSure = cls => (cls === 'person' ? 0.4 : 2), detAgain = cls => (cls === 'person' ? 0.3 : 0.45), detTry = cls => (cls === 'person' ? DET_MIN : 0.3);
 // Six views of 75 degrees around the horizon.  Wider ones are cheaper and miss more: in the preview-sized frames
 // the shot scan works on, a hiker in the shade scored 0.3-0.6 in 75-degree views and 0.1-0.5 in 90-degree ones;
@@ -2839,7 +2840,8 @@ async function detectFrame(det, srcMode, t, tiles, pxSphere, opt) {
   for (const r of raw) {
     const note = why => seen.push({cls: r.cls, sc: +r.sc.toFixed(2), yaw: +r.yaw.toFixed(1), pitch: +r.pitch.toFixed(1), why});
     if (r.cls === 'person' ? inCarrier(r.w) && r.sc < 0.5 : nearCarrier(r.w)) { note('carrier'); continue; }      // their pack, a strap, an arm
-    if (kept.some(k => sameBox(k, r))) continue;
+    const twin = kept.find(k => sameBox(k, r));
+    if (twin) { note('same as the ' + twin.cls + ' at ' + twin.yaw.toFixed(1) + ' / ' + twin.pitch.toFixed(1)); continue; }
     if (r.sc < detSure(r.cls)) {
       if (!opt.again(r.cls)) { if (r.sc < opt.min(r.cls)) { note('low'); continue; } }
       else {
@@ -2851,6 +2853,55 @@ async function detectFrame(det, srcMode, t, tiles, pxSphere, opt) {
     }
     if (pxSphere) r.hist = patchAppearHist(pxSphere, r.yaw, r.pitch, r.rad, R);
     kept.push(r); note('kept');
+  }
+  // A second, closer ring for people who are small in the wide views (opt.fine: frames at the camera's own
+  // resolution).  A hiker in grey on a grey path, 8-10 degrees tall, 40 m behind the camera: in the 75-degree
+  // views 0.15 and less at most moments (the wide views never asked again: they need 0.2), in a 26-degree view
+  // of the same frame 0.4-0.75.  So fifteen views of 40 degrees go round just below the horizon, anything they
+  // call a person from 0.08 up is a hint, and a hint counts when a closer view says "person" with 0.35 or more
+  // (on that clip: hints of 0.09-0.17 came back as 0.63-0.86, hints on rock as 0.09-0.11).
+  if (opt.fine && !(opt.job && opt.job.stop)) {
+    const hints = [];
+    await det.setOptions({scoreThreshold: DET_HINT});
+    try {
+      for (let y = 0; y < 360; y += 24) {
+        if (opt.job && opt.job.stop) break;
+        if (opt.say) { opt.say(tiles.length + y / 24, tiles.length + 15); await new Promise(r => setTimeout(r, 0)); }
+        for (const h of detectTile(det, srcMode, t, y, -12, 40)) {
+          if (h.cls !== 'person' || h.angH > 20 || h.angW > 14) continue;                              // someone close: the wide views have them
+          if (h.x < 8 || h.y < 8 || h.x + h.bw > DET_SZ - 8 || h.y + h.bh > DET_SZ - 8) continue;      // cut by the view's edge: the next view has it whole
+          const w = h.toW(h.x + 0.5 * h.bw, h.y + 0.40 * h.bh), yp = dirYP(w);
+          if (w[1] > 0.72 || w[1] < -0.68 || isSkippedCam(w, R) || inCarrier(w)) continue;
+          hints.push({t, yaw: yp[0], pitch: yp[1], w, cls: 'person', sc: h.sc, h});
+        }
+      }
+    } finally { await det.setOptions({scoreThreshold: DET_MIN}); }
+    hints.sort((a, b) => b.sc - a.sc);
+    const places = [];
+    for (const c of hints) {
+      if (kept.some(k => k.cls === 'person' && sameBox(k, c)) || places.some(u => sameBox(u, c) || angDistDeg(u.yaw, u.pitch, c.yaw, c.pitch) < 2)) continue;
+      places.push(c);
+    }
+    for (const c of places.slice(0, 10)) {
+      if (opt.job && opt.job.stop) break;
+      let best = null;
+      for (const fov of [clamp(3.2 * c.h.angH, 18, 40), 26, 16]) {
+        const h = detectAt(det, srcMode, t, c.yaw, c.pitch, fov, 'person');
+        if (h && (!best || h.sc > best.sc)) best = h;
+        if (best && best.sc >= 0.5) break;
+      }
+      if (best && best.sc < 0.5) {                 // the hint was a part of somebody: once more, centred on the whole of them
+        const yp = dirYP(best.toW(best.x + 0.5 * best.bw, best.y + 0.5 * best.bh)), h = detectAt(det, srcMode, t, yp[0], yp[1], clamp(3.0 * best.angH, 16, 40), 'person');
+        if (h && h.sc > best.sc) best = h;
+      }
+      const tell = (sc, yaw, pitch, why) => seen.push({cls: 'person', sc: +sc.toFixed(2), yaw: +yaw.toFixed(1), pitch: +pitch.toFixed(1), why});
+      if (!best || best.sc < DET_CLOSE) { tell(c.sc, c.yaw, c.pitch, 'a hint the closer view did not confirm (' + (best ? best.sc.toFixed(2) : '0') + ')'); continue; }
+      const w = best.toW(best.x + 0.5 * best.bw, best.y + 0.40 * best.bh), yp = dirYP(w);
+      const r = {t, yaw: yp[0], pitch: yp[1], w, rad: clamp(0.55 * Math.sqrt(best.angW * best.angH), 2.6, 10.0), cls: 'person', sc: best.sc, pri: best.sc, fov: zoomFov(best), h: best, close: true};
+      if (kept.some(k => k.cls === 'person' && sameBox(k, r))) { tell(r.sc, r.yaw, r.pitch, 'a hint that is one already found'); continue; }
+      if (pxSphere) r.hist = patchAppearHist(pxSphere, r.yaw, r.pitch, r.rad, R);
+      kept.push(r); tell(r.sc, r.yaw, r.pitch, 'kept: found in a closer view (' + c.sc.toFixed(2) + ' in the closer ring)');
+    }
   }
   // the people at arm's or stick's length: the most certain one is taken for the holder; another one counts as a
   // person standing close only if their boxes do not touch (the holder is boxed differently from view to view)
@@ -3055,7 +3106,7 @@ async function suggestObjects() {
     }
     let sem = {dets: [], nearCarrier: () => false};
     if (det && !job.stop) sem = await detectFrame(det, 'screen', t, DET_RING.concat(DET_LOW, [[v[0], clamp(v[1], -48, 38), 50]]), curPx,
-      {again: () => true, job, say: (i, n) => { $('ostat').textContent = `looking for people, animals and vehicles (view ${i + 1} of ${n}) ...`; }});
+      {again: () => true, job, fine: stillShown() && stillLvl >= 2, say: (i, n) => { $('ostat').textContent = `looking for people, animals and vehicles (view ${Math.floor(i) + 1} of ${n}) ...`; }});
     if (job.stop) { $('ostat').textContent = 'Stopped.'; return; }
     $('ostat').textContent = 'looking for places that stand out ...';
     const nearFrames = [], farPrevs = [], es = await others;
@@ -3096,6 +3147,8 @@ async function suggestAcrossShot() {
     if (!det) { $('ostat').textContent = `The object detector is not available (${detWhy}): a shot can only be scanned with it.`; return; }
     const span = Math.max(0.5, sh.end - sh.start), nSteps = clamp(Math.round(span / 2.2), 4, 24), every = span / (nSteps - 1);
     const feed = shotFeed(sh, 1 / every, 1664, Math.max(8, 5 * every)), tracks = [];
+    const log = []; window.lastScan = {frames: log, tracks};      // every frame's finds and why one was not joined to a path (for a look from the console)
+    const frames = [];
     let seen = 0;
     for await (const e of feedFrom(feed, sh.start - 1, 1)) {
       if (job.stop) { $('ostat').textContent = 'Scan stopped.'; return; }
@@ -3103,18 +3156,52 @@ async function suggestAcrossShot() {
       $('ostat').textContent = `scanning the shot: ${Math.round(100 * clamp((t - sh.start) / span, 0, 1))}% ...`;
       await tick();
       const px = await decodeEntryPixels(e, true);
-      const dets = (await detectFrame(det, 'detTex', t, DET_RING.concat(DET_LOW), px, {again: cls => cls !== 'person', min: () => 0.3, job})).dets;
-      const pairs = [];
+      frames.push({t, dets: (await detectFrame(det, 'detTex', t, DET_RING.concat(DET_LOW), px, {again: cls => cls !== 'person', min: () => 0.3, job})).dets});
+    }
+    // Then a few frames at the camera's own resolution, with the closer ring: the frames above are the small preview's,
+    // in which somebody 40 m away is 40 soft pixels tall -- two hikers behind the camera were not found in any of them,
+    // at any view size, and in every full-resolution frame.  One such frame takes a few seconds, so there are few.
+    if (S.still.available && fullBad < 2 && !job.stop) {
+      const nA = clamp(Math.round(span / 7), 2, 7);
+      for (let i = 0; i < nA && !job.stop; i++) {
+        const t = sh.start + span * (i + 0.5) / nA;
+        $('ostat').textContent = `looking closer for people far away: full-resolution frame ${i + 1} of ${nA} ...`;
+        let bytes = null;
+        try { const r = await fetch(`/api/still?t=${t.toFixed(4)}&w=${Math.min(S.still.w, maxTex)}`); if (r.ok) bytes = await r.arrayBuffer(); } catch (e) { /* no such frames: the scan stays with what it has */ }
+        if (!bytes || job.stop) break;
+        const px = await decodeEntryPixels({bytes}, true);
+        const dets = (await detectFrame(det, 'detTex', t, DET_RING, px, {again: () => true, fine: true, job})).dets;
+        dets.forEach(d => { d.sharp = true; });
+        frames.push({t, dets, sharp: true});
+      }
+      if (job.stop) { $('ostat').textContent = 'Scan stopped.'; return; }
+    }
+    frames.sort((a, b) => a.t - b.t);
+    for (const {t, dets} of frames) {
+      const pairs = [], entry = {t: +t.toFixed(2), dets: dets.map(d => ({cls: d.holder ? 'holder' : d.cls, sc: +d.sc.toFixed(2), yaw: +d.yaw.toFixed(1), pitch: +d.pitch.toFixed(1)})), not: []};
+      log.push(entry);
+      // a find at the very moment of a path's last one (a full-resolution frame that falls on a preview frame) is that
+      // find again, not somebody new: without this the camera holder came out as two people, cut at such a moment
+      const dup = new Set();
+      dets.forEach((d, di) => {
+        for (const tr of tracks) {
+          const last = tr.obs[tr.obs.length - 1];
+          if (tr.cls !== d.cls || tr.holder !== !!d.holder || Math.abs(t - last.t) > 0.05) continue;
+          if (tr.holder || angDistDeg(last.yaw, last.pitch, d.yaw, d.pitch) < Math.max(3, 0.6 * tr.rad)) { dup.add(di); if (d.sharp) last.sharp = true; if (d.sc > last.sc) last.sc = d.sc; break; }
+        }
+      });
       tracks.forEach((tr, ti) => {
         const last = tr.obs[tr.obs.length - 1], dt = t - last.t;
         if (dt <= 0.05 || dt > 9) return;           // the detector misses a hiker in a frame or two now and then
         const py = last.yaw + clamp(tr.vyaw * dt, -28, 28), pp = clamp(last.pitch + clamp(tr.vpitch * dt, -16, 16), -85, 85);
         dets.forEach((d, di) => {
-          if (tr.cls !== d.cls || tr.holder !== !!d.holder) return;
+          if (dup.has(di) || tr.cls !== d.cls || tr.holder !== !!d.holder) return;
           const sim = bhattSim(tr.hist, d.hist), dist = angDistDeg(py, pp, d.yaw, d.pitch);
           if (tr.holder) { pairs.push({cost: -100 + dt, ti, di, dt}); return; }       // there is one holder, wherever the camera has turned to
-          if (dist > (dt > 1.2 && sim > 0.74 ? 55 : 14 + 9 * dt) || sim < 0.54) return;
-          pairs.push({cost: dist - 18 * sim + 1.5 * dt, ti, di, dt});
+          // somebody close can cross a quarter of the sphere in a few seconds (the path turns, the camera passes):
+          // with the same colours the place only has to be possible, not near
+          if (dist > (dt > 1.2 && sim > 0.74 ? clamp(40 + 12 * dt, 55, 130) : 14 + 9 * dt) || sim < 0.54) { entry.not.push({path: ti, det: di, why: sim < 0.54 ? 'colours' : 'too far', dt: +dt.toFixed(1), dist: +dist.toFixed(1), sim: +sim.toFixed(2)}); return; }
+          pairs.push({cost: dist - 18 * sim + 1.5 * dt, ti, di, dt, dist, sim});
         });
       });
       pairs.sort((a, b) => a.cost - b.cost);
@@ -3122,6 +3209,7 @@ async function suggestAcrossShot() {
       for (const p of pairs) {
         if (usedT.has(p.ti) || usedD.has(p.di)) continue;
         usedT.add(p.ti); usedD.add(p.di);
+        if (p.sim !== undefined) (entry.to = entry.to || []).push({path: p.ti, det: p.di, dt: +p.dt.toFixed(1), dist: +p.dist.toFixed(1), sim: +p.sim.toFixed(2)});
         const tr = tracks[p.ti], d = dets[p.di], last = tr.obs[tr.obs.length - 1];
         const vy = wrap180(d.yaw - last.yaw) / p.dt, vp = (d.pitch - last.pitch) / p.dt;
         tr.vyaw = tr.obs.length > 1 ? 0.55 * tr.vyaw + 0.45 * vy : vy;
@@ -3130,10 +3218,32 @@ async function suggestAcrossShot() {
         tr.rad = 0.7 * tr.rad + 0.3 * d.rad;
         tr.obs.push(d);
       }
-      dets.forEach((d, di) => { if (!usedD.has(di)) tracks.push({cls: d.cls, holder: !!d.holder, rad: d.rad, hist: d.hist ? new Float32Array(d.hist) : null, vyaw: 0, vpitch: 0, obs: [d]}); });
+      dets.forEach((d, di) => { if (!usedD.has(di) && !dup.has(di)) tracks.push({cls: d.cls, holder: !!d.holder, rad: d.rad, hist: d.hist ? new Float32Array(d.hist) : null, vyaw: 0, vpitch: 0, obs: [d]}); });
     }
+    // Somebody who was out of sight for longer than a path waits comes back as a path of their own: a hiker ahead,
+    // lost for one frame and found again 56 degrees away, was offered as two people.  Two paths of the same kind are
+    // one when the second begins after the first has ended, within a quarter of a minute, in the same colours --
+    // and nobody else of that kind and those colours was about then.
+    for (let more = true; more;) {
+      more = false; let best = null;
+      tracks.forEach((a, i) => tracks.forEach((b, j) => {
+        if (i === j || a.gone || b.gone || a.holder || b.holder || a.cls !== b.cls || (a.noJoin && a.noJoin.includes(j))) return;
+        const gap = b.obs[0].t - a.obs[a.obs.length - 1].t; if (gap <= 0 || gap > 15) return;
+        const sim = bhattSim(a.hist, b.hist); if (sim < 0.7) return;
+        if (!best || sim > best.sim) best = {i, j, sim, gap};
+      }));
+      if (best) {
+        const a = tracks[best.i], b = tracks[best.j];
+        const rival = tracks.some((c, k) => k !== best.i && k !== best.j && !c.gone && !c.holder && c.cls === a.cls && bhattSim(a.hist, c.hist) > best.sim - 0.08 &&
+                                           c.obs[0].t < b.obs[b.obs.length - 1].t && c.obs[c.obs.length - 1].t > a.obs[0].t);
+        log.push({t: +b.obs[0].t.toFixed(2), dets: [], not: [], joined: {first: best.i, then: best.j, gap: +best.gap.toFixed(1), sim: +best.sim.toFixed(2), rival}});
+        if (rival) { a.noJoin = (a.noJoin || []).concat(best.j); more = true; }      // not these two; others may still belong together
+        else { a.obs = a.obs.concat(b.obs); if (a.hist && b.hist) for (let q = 0; q < 512; q++) a.hist[q] = 0.5 * (a.hist[q] + b.hist[q]); a.rad = 0.5 * (a.rad + b.rad); b.gone = true; more = true; }
+      }
+    }
+    // seen three times -- or twice in full-resolution frames, where a closer view has confirmed it
     const minObs = seen >= 6 ? 3 : 2;
-    const ranked = tracks.filter(tr => tr.obs.length >= minObs && Math.max(...tr.obs.map(x => x.sc)) >= 0.4).map(tr => {
+    const ranked = tracks.filter(tr => !tr.gone && (tr.obs.length >= minObs || tr.obs.filter(x => x.sharp).length >= 2) && Math.max(...tr.obs.map(x => x.sc)) >= 0.4).map(tr => {
       const o = tr.obs, dur = o[o.length - 1].t - o[0].t, meanSc = o.reduce((a, x) => a + x.sc, 0) / o.length;
       let moveDeg = 0;
       for (let i = 1; i < o.length; i++) moveDeg += angDistDeg(o[i - 1].yaw, o[i - 1].pitch, o[i].yaw, o[i].pitch);
