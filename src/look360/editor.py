@@ -1144,7 +1144,10 @@ html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:13px/
 #stage{position:relative;flex:1;min-height:0;background:#000;display:flex;align-items:center;justify-content:center;overflow:hidden}
 #gl{display:block;cursor:grab;touch-action:none;max-width:100%;max-height:100%}
 #gl.drag{cursor:grabbing}
-#hud{position:absolute;left:10px;top:8px;background:rgba(0,0,0,.55);padding:5px 9px;border-radius:6px;font:12px ui-monospace,monospace;pointer-events:none;white-space:pre}
+#topleft{position:absolute;left:10px;top:8px;display:flex;gap:8px;align-items:flex-start;pointer-events:none;z-index:2}
+#topleft button{pointer-events:auto;background:rgba(0,0,0,.6);white-space:nowrap}
+#topleft button:hover{background:rgba(40,44,52,.9)}
+#hud{background:rgba(0,0,0,.55);padding:5px 9px;border-radius:6px;font:12px ui-monospace,monospace;pointer-events:none;white-space:pre}
 #mode{position:absolute;right:10px;top:8px;background:rgba(0,0,0,.55);padding:5px 9px;border-radius:6px;color:var(--warn);display:none}
 #msg{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);background:rgba(0,0,0,.7);padding:6px 12px;border-radius:6px;display:none;max-width:80%}
 #bar{display:flex;gap:6px;align-items:center;padding:6px 8px;background:var(--panel);border-top:1px solid var(--line);flex-wrap:wrap}
@@ -1219,7 +1222,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
  <div id="left">
   <div id="stage">
    <canvas id="gl"></canvas><canvas id="ov" style="position:absolute;pointer-events:none"></canvas>
-   <div id="hud"></div><div id="mode">looking around: nothing is edited</div><div id="msg"></div>
+   <div id="topleft"><button id="lib" style="display:none" title="Back to the clips of the folder. This clip stays as you leave it -- unsaved changes, the playhead -- until you come back.">&#9664; All clips</button><div id="hud"></div></div><div id="mode">looking around: nothing is edited</div><div id="msg"></div>
   </div>
   <div id="bar">
    <button id="play" title="Space">Play</button>
@@ -1242,10 +1245,9 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
  </div>
  <div id="right">
   <div id="rtop">
-  <div class="row" id="librow" style="display:none"><button id="lib" title="Back to the clips of the folder. This clip stays as you leave it -- unsaved changes, the playhead -- until you come back.">&#9664; All clips</button></div>
   <h3 id="title">Plan</h3>
-  <div class="row"><button id="save" class="pri" title="Ctrl+S">Save plan</button><button id="saveas">Save as...</button><span id="dirty" class="dim"></span></div>
-  <div id="tabs"><button data-tab="timeline">Timeline</button><button data-tab="flat">Flattening</button><button data-tab="objects">Objects</button><button data-tab="color">Color &amp; effects</button><button data-tab="fix">Corrections</button><button data-tab="info">Info</button><button data-tab="help">Help</button></div>
+  <div class="row"><button id="save" class="pri" title="Ctrl+S">Save plan</button><button id="saveas">Save as...</button><span id="dirty" class="dim" style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></span><button id="helpbtn" data-tab="help" title="How the editor is used: mouse, keys, what each tab does">Help</button></div>
+  <div id="tabs"><button data-tab="timeline">Timeline</button><button data-tab="flat">Flattening</button><button data-tab="objects">Objects</button><button data-tab="color">Color &amp; effects</button><button data-tab="fix">Corrections</button><button data-tab="info">Info</button></div>
   </div>
   <div id="rmid">
   <div class="tab" id="tab-timeline">
@@ -2049,10 +2051,11 @@ function showTab(name) {
   if (!$('tab-' + name)) name = 'timeline';
   if (name === 'info') loadInfo();
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.id === 'tab-' + name));
-  [...$('tabs').children].forEach(b => { b.className = b.dataset.tab === name ? 'on' : ''; });
+  tabButtons().forEach(b => { b.className = b.dataset.tab === name ? 'on' : ''; });
   try { localStorage.setItem('look360.tab', name); } catch (e) { /* private window */ }
 }
-[...$('tabs').children].forEach(b => { b.onclick = () => showTab(b.dataset.tab); });
+function tabButtons() { return [...$('tabs').children, $('helpbtn')]; }      // Help sits on the line of Save
+tabButtons().forEach(b => { b.onclick = () => showTab(b.dataset.tab); });
 
 // ---------------------------------------------------------------- flattening: the projection of the view, per keyframe
 // One family covers them all: a ray a off the centre lands at radius (d + 1) sin a / (d + cos a).
@@ -3701,7 +3704,7 @@ async function start() {
   shots = left ? left.shots : S.shots; $('title').textContent = 'Plan: ' + S.plan_name; setDirty(left ? !!left.dirty : false);
   objects = left && Array.isArray(left.objects) ? left.objects : (S.objects || []).map(o => ({name: o.name, note: o.note || '', points: o.points}));
   if (left) sel = clamp(left.sel | 0, 0, Math.max(0, shots.length - 1));
-  $('librow').style.display = S.library ? '' : 'none';
+  $('lib').style.display = S.library ? '' : 'none';
   if (gl) mkTargets();
   document.body.classList.toggle('tall', S.aspect < 1); buildSizes();
   buildGradeUI();

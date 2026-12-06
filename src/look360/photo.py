@@ -363,7 +363,10 @@ body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 system-ui,-a
 #stage{flex:1;min-width:0;position:relative;display:flex;align-items:center;justify-content:center;background:#000}
 #gl{display:block;cursor:grab;touch-action:none}
 #gl.drag{cursor:grabbing}
-#hud{position:absolute;left:10px;top:8px;background:rgba(0,0,0,.55);padding:3px 8px;border-radius:4px;font:12px ui-monospace,Menlo,monospace;white-space:pre;pointer-events:none}
+#topleft{position:absolute;left:10px;top:8px;display:flex;gap:8px;align-items:flex-start;pointer-events:none;z-index:2}
+#topleft button{pointer-events:auto;background:rgba(0,0,0,.6);white-space:nowrap}
+#topleft button:hover{background:rgba(40,44,52,.9)}
+#hud{background:rgba(0,0,0,.55);padding:3px 8px;border-radius:4px;font:12px ui-monospace,Menlo,monospace;white-space:pre;pointer-events:none}
 #msg{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);background:rgba(0,0,0,.8);border:1px solid var(--line);padding:6px 12px;border-radius:6px;display:none;max-width:80%}
 #right{width:372px;border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column}
 #scroll{flex:1;overflow-y:auto;padding:12px 14px}
@@ -386,10 +389,9 @@ button:disabled{opacity:.5;cursor:default}
 .sl span:last-child{text-align:right;font-variant-numeric:tabular-nums;color:var(--dim)}
 #outs a{display:block;color:var(--acc);margin-top:4px;word-break:break-all}
 </style></head><body>
-<div id="stage"><canvas id="gl"></canvas><div id="hud"></div><div id="msg"></div></div>
+<div id="stage"><canvas id="gl"></canvas><div id="topleft"><button id="lib" style="display:none" title="Back to the folder. This photo stays as you leave it until you come back.">&#9664; All clips</button><div id="hud"></div></div><div id="msg"></div></div>
 <div id="right">
  <div id="scroll">
-  <div class="row" id="librow" style="display:none"><button id="lib" title="Back to the folder. This photo stays as you leave it until you come back.">&#9664; All clips</button></div>
   <h3 id="title">Photo</h3>
   <div class="row"><button id="save" class="pri" title="Ctrl+S">Save plan</button><span id="dirty" class="dim"></span></div>
   <h3>Views <span class="dim" style="text-transform:none;letter-spacing:0">(each becomes a picture)</span></h3>
@@ -659,7 +661,7 @@ async function start() {
   if (left && left.aspect) { S.aspect_name = left.aspect; S.aspect = shapeRatio(left.aspect); }
   views = left ? left.views : S.views; sel = left ? clamp(left.sel | 0, 0, views.length - 1) : 0;
   views.forEach(v => { v.roll = v.roll || 0; });
-  $('title').textContent = 'Photo: ' + S.name; $('librow').style.display = S.library ? '' : 'none';
+  $('title').textContent = 'Photo: ' + S.name; $('lib').style.display = S.library ? '' : 'none';
   if (!gl) { say('WebGL is not available in this browser: no picture.', 60000); return; }
   [prog, uni] = mkProg(FS, ['T', 'LOW', 'TON', 'M', 'CF', 'HW', 'D', 'G', 'MODE', 'LSZ', 'GA', 'GB', 'GC']);
   [progDn, uniDn] = mkProg(FS_DN, ['A', 'SSZ']); [progTone, uniTone] = mkProg(FS_TONE, ['LOW', 'WIDE', 'WSZ', 'P', 'SH']);
