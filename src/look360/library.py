@@ -483,7 +483,9 @@ function card(c) {
   // (a clip: the mouse runs through its length; a photo: it looks around, front lens then rear)
   pic.onmousemove = e => { const r = pic.getBoundingClientRect(), u = Math.min(0.999, Math.max(0, (e.clientX - r.left) / r.width)), k = Math.floor(u * L.thumbs);
     bar.style.width = (100 * u) + '%'; if (im.dataset.k !== String(k)) { im.dataset.k = k; im.src = `/lib/thumb/${c.key}/${k}.jpg`; } };
-  pic.onmouseleave = () => { im.dataset.k = ''; im.src = `/lib/thumb/${c.key}/${Math.floor(L.thumbs / 3)}.jpg`; };
+  // The picture goes back to its own when the mouse leaves the card, not the picture: on the way to the title below
+  // the bar stayed (it belongs to the card) while the picture jumped back, and the two no longer agreed.
+  b.onmouseleave = () => { im.dataset.k = ''; im.src = `/lib/thumb/${c.key}/${Math.floor(L.thumbs / 3)}.jpg`; bar.style.width = '0'; };
   const meta = document.createElement('div'); meta.className = 'meta';
   const l1 = document.createElement('div'); l1.innerHTML = `<b></b> <span class="dim"></span>`;
   l1.firstChild.textContent = c.time || c.key; l1.lastChild.textContent = (c.number ? 'no. ' + c.number + ' · ' : '') + (c.mb >= 1000 ? (c.mb / 1000).toFixed(1) + ' GB' : c.mb + ' MB');
