@@ -30,8 +30,11 @@ the address; you cannot see the page.
   surrounds the planet.
 - **Objects tab.** Mark a thing by clicking it, then go to it, aim at it, follow it
   (the camera stays on it while the video plays and keyframes are written) or track
-  it through the whole shot at once. "Suggest in this frame" and "Suggest across
-  shot" find people, animals and vehicles.
+  it through the whole shot at once. "Suggest in this frame" finds people, animals
+  and vehicles in the paused frame; "Find everyone in this shot" follows each of
+  them through the shot and lists them with their whole paths, one object per
+  person also when they are out of sight for some seconds (it takes about as long
+  as the shot plays).
 - **Color & effects, Corrections.** The look and its sliders; fog removal, rolling
   shutter, seam, clean-up and fades per shot.
 - **Info.** What the camera file says about itself (when it was recorded, length,
@@ -77,6 +80,7 @@ person's "follow" or "track shot" takes it from there.
 
 Following holds things that are compact and have a shape of their own. It slides
 along roads, hops between identical things and gives up on faint things in mist,
-so suggest landmarks, not lines. The page's own "Suggest" buttons recognise people,
-animals and vehicles; for a sea stack, a lighthouse or a house they only have a
-contrast finder, so named objects from you are what points those out.
+so suggest landmarks, not lines. The page's own buttons recognise people, animals
+and vehicles, and follow those well, also behind something for a few seconds; for
+a sea stack, a lighthouse or a house they only have a contrast finder, so named
+objects from you are what points those out.

@@ -1538,6 +1538,71 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
     return out
 
 
+def sphere_strip(insv: Path, t0: float, t1: float, out_dir: Path, *, width: int = 3840, rows_for=None,
+                 kernel_dir: Path | None = None, every: int = 1, max_frames: int = 40) -> list[tuple[float, Path]]:
+    """The stitched sphere at the camera file's **key frames** between ``t0`` and ``t1``, as JPEGs in
+    ``out_dir``: ``[(time, path), ...]``.
+
+    A key frame decodes by itself, so only those frames are read (``-discard nokey``): an X4 clip has one
+    every 0.67 s, and a stretch of a clip costs a twentieth of decoding it.  This is what the editor's
+    detector and tracker look at -- frames with the camera's detail, a few per second, in one pass.
+    ``rows_for(frame_index)`` gives a frame's seam parameters from a solution made earlier
+    (:func:`look360.calib.seam_row`); without it the seam is left where the lenses meet, which shows as
+    doubling close to the camera and is of no matter to a detector.  ``every`` takes every n-th key frame.
+    The JPEGs are encoded on the GPU and hold the camera's BT.709 YCbCr (as :func:`sphere_still` with
+    ``gpu_jpeg``)."""
+    info = inspect(insv)
+    calib = parse_insv_calibration(insv)
+    if calib is None:
+        raise LookError(f"{insv.name}: no factory lens calibration (Record 0x0101)")
+    if _color_range(insv) != "pc" or not has_vaapi():
+        raise LookError("a strip of key frames needs full-range lens streams and VAAPI")
+    pts, kf_pts = video_frame_index(insv)
+    keys = [k for k in kf_pts if t0 - 1e-3 <= k <= t1 + 1e-3][::max(1, int(every))][:max(1, int(max_frames))]
+    if not keys:
+        return []
+    frames = [min(len(pts) - 1, _nearest_frame(pts, k)) for k in keys]
+    rows = [rows_for(f) if rows_for else ([0.0] * 72, [0.0] * 72) for f in frames]
+    full_w, _ = sphere_size(insv)
+    w = max(1024, min(full_w, even(width)))
+    h = even(w // 2)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("k*.jpg"):
+        old.unlink()
+    made: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(kernel_dir) if kernel_dir is not None else Path(tmp)
+        td.mkdir(parents=True, exist_ok=True)
+
+        def build(zero_copy: bool) -> list:
+            extra: list[str] = []
+            node, in_opts = flow_filter_graph(td, insv, info, calib, w=w, h=h, n_frames=len(keys), pts=pts,
+                                              frame_base=frames[0], skip=0, zero_copy=zero_copy, quiet=True,
+                                              seam_rows=rows, extra_inputs=extra)
+            made.append(Path(extra[-1]))
+            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                   "-init_hw_device", f"vaapi=va:{VAAPI_DEV}", "-init_hw_device", "opencl=ocl@va",
+                   "-filter_hw_device", "ocl"] + in_opts + ["-discard", "nokey"]
+            if keys[0] > 0.001:
+                cmd += ["-ss", f"{keys[0] - 0.0005:.6f}"]
+            cmd += ["-i", str(insv)] + extra
+            if every > 1:                 # every n-th of the key frames that arrive
+                node = node.replace(f"trim=start_frame=0:end_frame={len(keys)},",
+                                    f"select='not(mod(n\\,{int(every)}))',trim=start_frame=0:end_frame={len(keys)},")
+            return cmd + ["-filter_complex", f"{node},hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=4[o]",
+                          "-map", "[o]", "-frames:v", str(len(keys)), "-fps_mode", "passthrough",
+                          "-c:v", "mjpeg_vaapi", "-global_quality", "80", "-f", "image2", str(out_dir / "k%04d.jpg")]
+
+        try:
+            run_gpu_ffmpeg(build, stage="stitching key frames", n_frames=len(keys), fps=info.fps or 30.0, show=False)
+        finally:
+            for row in made:
+                row.unlink(missing_ok=True)
+    got = sorted(out_dir.glob("k*.jpg"))
+    return list(zip(keys, got))
+
+
 def frame_picture(plan: dict, t: float, out: Path, *, shot: int | None = None, out_w: int | None = None,
                   out_h: int | None = None, aspect: str | None = None, look: str | None = None,
                   grade: dict | None = None, quality: int = 2, show_progress: bool = True) -> Path:

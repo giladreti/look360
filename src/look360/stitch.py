@@ -2420,6 +2420,7 @@ def flow_filter_graph(
     quiet: bool = False,
     seam_row: tuple[list[float], list[float]] | None = None,
     extra_inputs: list[str] | None = None,
+    seam_rows: list[tuple[list[float], list[float]]] | None = None,
 ) -> tuple[str, list[str]]:
     """Bare-lens counterpart of :func:`dive_filter_graph`: the factory-calibrated seam-flow stitch
     (1D epipolar parallax, optimal seam, multi-band seam belt) for exactly ``n_frames`` frames
@@ -2435,7 +2436,9 @@ def flow_filter_graph(
     of solving them here: they are fed to the kernels as a data image, which is a second ffmpeg
     input -- its arguments are appended to ``extra_inputs`` and belong after the camera file's
     ``-i``.  The kernel text then is the same for every frame, so the driver's kernel cache makes
-    every frame after the first start at once.
+    every frame after the first start at once.  ``seam_rows`` does the same for ``n_frames`` frames
+    that need not follow each other (the key frames of a stretch, see :func:`look360.shots.sphere_strip`):
+    one row per frame, in the order the frames arrive.
     """
     if info.kind != "dual2":
         zero_copy = False            # the two lenses have to be cropped out of one frame first
@@ -2443,14 +2446,16 @@ def flow_filter_graph(
     f_k0 = max(0, frame_base - 6)                       # first seam keyframe: a few frames of lead
     fps = Fraction(fps_f).limit_denominator(1001)
     fl_lines: list[str] = []
-    if seam_row is not None:
+    rows_in = list(seam_rows) if seam_rows else ([seam_row] if seam_row is not None else None)
+    if rows_in is not None:
         # the frame's seam parameters as data: nothing frame-specific in the kernel text
-        n_bins = len(seam_row[0])
+        n_bins = len(rows_in[0][0])
         flow = SeamFlowSolution(n_keys=1, n_bins=n_bins, key_step_frames=1.0, shifts_rad=[0.0] * n_bins,
                                 seam_delta_rad=[0.0] * n_bins, color_gains=[], rad_scales=[1.0], water_probs=[0.0])
-        data, dw, dh = seam_row_image(seam_row[0], seam_row[1])
+        blobs = [seam_row_image(r[0], r[1]) for r in rows_in]
+        dw, dh = blobs[0][1], blobs[0][2]
         row_path = td / f"seam_row_{os.getpid()}_{threading.get_ident()}.nv12"       # data, not kernel text
-        row_path.write_bytes(data)
+        row_path.write_bytes(b"".join(b[0] for b in blobs))
         if extra_inputs is None:
             raise LookError("seam_row needs extra_inputs for the data image's ffmpeg input")
         extra_inputs += ["-f", "rawvideo", "-pixel_format", "nv12", "-video_size", f"{dw}x{dh}",
@@ -2472,7 +2477,7 @@ def flow_filter_graph(
     cl_path.write_text(_format_flow_cl(
         flow, w, front_cal, rear_cal, calib.crop_ratio,
         key_base=float(frame_base - f_k0), view_mats=view_mats, view_curve=view_curve,
-        limited_out=limited_out and rng_main == "pc", rolling=rolling, flow_img=seam_row is not None))
+        limited_out=limited_out and rng_main == "pc", rolling=rolling, flow_img=rows_in is not None))
     down_path = td / "mb_down.cl"
     down_path.write_text(_OPENCL_MB_DOWN_SRC)
     util_path = td / "gpu_util.cl"

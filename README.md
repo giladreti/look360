@@ -93,11 +93,14 @@ and turns and tilts itself to where the most sky surrounds the planet.
 
 **Objects.** Click a thing in the picture to mark it, then let the camera aim at it
 or follow it: the editor finds it again in every frame and writes the keyframes,
-while the video plays ("follow") or for the whole shot at once ("track shot"),
-through a few seconds behind a rock or a tree. "Suggest" finds people, animals and
-vehicles in the paused frame, or all along a shot, with an object detector that runs
-in your browser (the editor downloads it the first time, 22 MB; nothing of your
-footage leaves the machine). On a selfie stick that includes you, as "Camera holder".
+while the video plays ("follow") or for the whole shot at once ("track shot").
+"Find everyone in this shot" follows every person, animal and vehicle through the
+shot, also people far away, and lists each with its whole path: somebody who walks
+behind a rock and comes out seconds later somewhere else stays one object, and the
+camera travels on to where they come out. "Suggest in this frame" does the same for
+the paused frame only. Both use an object detector that runs in your browser (the
+editor downloads it the first time, 22 MB; nothing of your footage leaves the
+machine). On a selfie stick that includes you, as "Camera holder".
 
 ![Objects marked in the picture](docs/objects.jpg)
 
@@ -211,7 +214,11 @@ executes it.
 - Object suggestions know people, animals and vehicles. For anything else there is
   only a contrast finder, which offers a few places that stand out; on a body-worn
   camera some of those are the person carrying it. A detector's guess is a guess.
-- Following an object needs something compact with a shape of its own; it slides
+- People, animals and vehicles are followed through a shot by the detector; that
+  takes about as long as the shot plays. Two people walking one behind the other
+  can be taken for each other where one covers the other, and somebody who is only
+  a few degrees tall and never came near may not be found at all.
+- Following anything else needs something compact with a shape of its own; it slides
   along roads, hops between identical things and gives up on faint things in mist.
   It stops when it is no longer sure, sometimes while the thing is still in view.
 - A stitched 360 file carries no spherical metadata, so an ordinary player shows it
