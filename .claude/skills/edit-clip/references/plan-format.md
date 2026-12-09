@@ -82,6 +82,34 @@ half-second test renders and look. The web editor does this by itself.
 them; nothing is blended or invented. The sound plays at the same speed with its
 pitch kept. `"fade"` times count in seconds of the clip as it plays.
 
+## Trimming: cuts inside a shot
+
+- `"start"` / `"end"` trim a shot at its ends.
+- `"cuts": [[12.5, 20], [31, 44.2]]` (shot): stretches of the clip, in seconds,
+  that are left out of the shot. Any number of them. The shot is still **one
+  clip**: the pieces that remain are rendered and joined, so a shot with two cuts
+  is three pieces in one file.
+
+A cut `[a, b]` leaves out the frames from the one at `a` up to, but not including,
+the one at `b`: the frame at `b` is where the picture comes back. Cuts may overlap
+or reach past the shot; they are sorted, merged and clipped to it, and a plan
+whose cuts leave nothing of a shot is refused.
+
+The keyframes stay what they are, times in the clip, so every piece shows exactly
+what the same frames of the uncut shot show: the camera path runs on "under" a cut
+and the view jumps by however far it moved meanwhile. Put a keyframe on either
+side of a cut if the camera should stand still across it. The shot's `"fade"`
+fades in the first piece and out the last; the sound is cut with the picture
+(hard cuts, as between shots). `"speeds"` apply piece by piece.
+
+Use cuts for one continuous piece of action with dull or spoiled stretches in it
+(a hand over the lens, a wait). Use separate shots when the pieces want their own
+names, looks or fades, or should be separate files. Direct renders only.
+
+`look360 render` can trim for one run without touching the plan: `--cut 12.5-20`
+(repeatable) leaves a stretch out of whatever shot it falls into, `--keep 5-12`
+(repeatable) keeps only those stretches and drops shots nothing is kept of.
+
 ## Corrections
 
 All on the plan or on a shot.

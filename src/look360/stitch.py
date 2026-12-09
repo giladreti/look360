@@ -40,6 +40,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
+import numpy as np
+
 from .calib import (
     DEFAULT_DIVE_AIR_FOV,
     DEFAULT_DIVE_WATER_CUBIC,
@@ -51,10 +53,12 @@ from .calib import (
     SeamFlowSolution,
     _dive_case_on,
     dive_case_solution,
+    dive_rim_positions,
     dive_water_lens_lut,
     dive_water_true_angle,
     measure_dive_rims,
     parse_insv_calibration,
+    raw_frames,
     solve_clip_seam_flow,
     steady_seam_flow,
 )
@@ -194,6 +198,21 @@ def _feather_mask(src: str, w: int, h: int, fov: float,
             f"[my][mu][mv]mergeplanes=0x001020:yuv420p[mk]")
 
 
+@functools.lru_cache(maxsize=4)
+def _seam_band(w: int, h: int) -> np.ndarray:
+    """The pixels of a ``w`` x ``h`` equirect picture that lie 87.5-92.5 degrees from the front lens
+    axis, as positions row by row.  Where the band ends is decided with ``math`` (a pixel on its
+    edge must not change sides with numpy's arc cosine), once per size."""
+    band = []
+    for y in range(h):
+        sin_c = math.sin(math.pi * y / h)
+        for x in range(w):
+            cc = max(-1.0, min(1.0, sin_c * math.cos(math.pi * (2.0 * x / w - 1.0))))
+            if 87.5 <= math.degrees(math.acos(cc)) <= 92.5:
+                band.append(y * w + x)
+    return np.array(band, dtype=np.intp)
+
+
 @functools.lru_cache(maxsize=32)
 def _calibrate_color_cached(path_str: str, kind: str, width: int, height: int,
                             duration: float, fov: float,
@@ -228,32 +247,16 @@ def _calibrate_color_cached(path_str: str, kind: str, width: int, height: int,
     plane = w * h
     if len(raw) < 6 * plane:
         return "", ""
-    y0, y1 = raw[0:plane], raw[plane:2 * plane]
-    u0, u1 = raw[2 * plane:3 * plane], raw[3 * plane:4 * plane]
-    v0, v1 = raw[4 * plane:5 * plane], raw[5 * plane:6 * plane]
-    y_ratios: list[float] = []
-    u_diffs: list[int] = []
-    v_diffs: list[int] = []
-    for y in range(h):
-        sin_c = math.sin(math.pi * y / h)
-        for x in range(w):
-            cc = max(-1.0, min(1.0, sin_c * math.cos(math.pi * (2.0 * x / w - 1.0))))
-            ang = math.degrees(math.acos(cc))
-            if 87.5 <= ang <= 92.5:
-                idx = y * w + x
-                yv0, yv1 = y0[idx], y1[idx]
-                if 25 < yv0 < 230 and 25 < yv1 < 230:
-                    y_ratios.append(yv1 / yv0)
-                    u_diffs.append(u1[idx] - u0[idx])
-                    v_diffs.append(v1[idx] - v0[idx])
-    if len(y_ratios) < 50:
+    # the six planes (Y, U, V; the front lens' sphere above the rear's) where both lenses see the seam
+    planes = np.frombuffer(raw, dtype=np.uint8, count=6 * plane).reshape(6, plane)
+    y0, y1, u0, u1, v0, v1 = planes[:, _seam_band(w, h)].astype(np.int64)
+    lit = (25 < y0) & (y0 < 230) & (25 < y1) & (y1 < 230)
+    n_lit = int(lit.sum())
+    if n_lit < 50:
         return "", ""
-    y_ratios.sort()
-    u_diffs.sort()
-    v_diffs.sort()
-    med_yr = y_ratios[len(y_ratios) // 2]
-    med_ud = u_diffs[len(u_diffs) // 2]
-    med_vd = v_diffs[len(v_diffs) // 2]
+    med_yr = float(np.sort(y1[lit] / y0[lit])[n_lit // 2])
+    med_ud = int(np.sort(u1[lit] - u0[lit])[n_lit // 2])
+    med_vd = int(np.sort(v1[lit] - v0[lit])[n_lit // 2])
     gy0 = max(0.85, min(1.18, math.sqrt(med_yr)))
     gy1 = 1.0 / gy0
     du = max(-14.0, min(14.0, med_ud * 0.5))
@@ -2035,15 +2038,20 @@ def _dive_rim_table_cached(resolved_src: str, mtime_ns: int, kind: str, calib: D
                   f"[0:v:0]fps={rim_fps:g},scale=832:832:flags=bilinear[b];[a][b]hstack=inputs=2,format=gray"]
     else:
         rim_in = ["-i", str(src), "-vf", f"fps={rim_fps:g},scale=1664:832:flags=bilinear,format=gray"]
+    # Of every frame only the pixels the measurement looks at are kept (8640 of 1.4 million): all the
+    # frames of a 7-minute clip at once were 1.2 GB.
+    places = np.maximum(dive_rim_positions(1664, 832, calib, swap=swap), 0)
+    kept = []
     try:
-        rim_raw = subprocess.check_output(
-            ["ffmpeg", "-v", "error"] + hwaccel_input_args() + rim_in + ["-f", "rawvideo", "-"])
+        for frame in raw_frames(["ffmpeg", "-v", "error"] + hwaccel_input_args() + rim_in + ["-f", "rawvideo", "-"],
+                                1664 * 832):
+            kept.append(np.frombuffer(frame, dtype=np.uint8)[places])
     except Exception:
-        rim_raw = b""
-    n_rim = len(rim_raw) // (1664 * 832)
+        kept = []
+    n_rim = len(kept)
     rims = measure_dive_rims(
-        rim_raw, 1664, 832, [i / rim_fps for i in range(n_rim)], calib,
-        swap=swap, water_segments=list(water_segments),
+        np.array(kept, dtype=np.uint8).reshape(n_rim, len(places)), 1664, 832,
+        [i / rim_fps for i in range(n_rim)], calib, swap=swap, water_segments=list(water_segments),
     )
     return (tuple(rims["air"][0]), tuple(rims["air"][1]), tuple(rims["water"][0]), tuple(rims["water"][1]))
 

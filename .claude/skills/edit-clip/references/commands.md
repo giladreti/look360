@@ -22,15 +22,25 @@
 
 ```
 look360 render PLAN.json -o OUT [--w W --h H | --aspect 9:16] [--join FILM.mp4]
+        [--cut FROM-TO ...] [--keep FROM-TO ...]
         [--look NAME] [--grade name=value,...] [--defog [STRENGTH]] [--denoise N]
         [--no-audio] [-q]
 ```
+
+- A shot with `"cuts"` renders as one clip: each remaining piece is rendered
+  (`part 2/3: ...` in the output) and the pieces are joined without encoding the
+  picture again.
+- `--cut 12.5-20` (seconds or `m:ss`, repeatable) leaves that stretch of the clip
+  out of whatever shot it falls into, for this run, on top of the plan's own
+  `"cuts"`. `--keep 5-12` (repeatable) keeps only those stretches; a shot nothing
+  is kept of is left out and named in the output.
 
 - `--look` replaces the look of every shot for this run; `--grade` changes single
   controls on top of whatever look is in force.
 - `--defog`, `--defog 1.4`, `--defog 0` switch fog removal on or off whatever the
   plan says; measuring the map reads the shot's span once (25 to 45 s for a
-  one- or two-minute shot).
+  one- or two-minute shot) and shows how far it is: percentage, key frames read,
+  time left.
 - `--denoise 2` switches the clean-up on (about 2 frames a second at 4K), `--denoise
   0` off.
 - `--join FILM.mp4` joins the rendered shots afterwards. The picture is copied, not

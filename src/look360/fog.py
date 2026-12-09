@@ -33,7 +33,11 @@ from __future__ import annotations
 import functools
 import math
 import subprocess
+import tempfile
+import threading
 from pathlib import Path
+
+import numpy as np
 
 from .util import LookError, even
 
@@ -97,7 +101,6 @@ def _clean_table(floor: list[float], strength: float) -> list[float] | None:
     return out if max(out) >= 0.02 else None
 
 
-@functools.lru_cache(maxsize=32)
 def estimate_fog_tables(
     src: Path,
     n_streams: int,
@@ -106,23 +109,47 @@ def estimate_fog_tables(
     *,
     duration: float | None = None,
     strength: float = FOG_STRENGTH,
+    progress=None,
 ) -> list[list[float] | None]:
     """Fog map of each lens stream of ``src`` (one table per video stream, ``None`` where a lens
     is clean or could not be measured), from the key frames between ``t0`` and ``t1`` -- widened
     to at least ``FOG_MIN_SPAN`` seconds, because the map needs every part of the lens to have
     looked at something dark at some point.  The measurement itself does not depend on
-    ``strength`` and is kept per span, so trying another strength costs nothing."""
-    floors = _fog_floors(src, n_streams, t0, t1, duration)
+    ``strength`` and is kept per span, so trying another strength costs nothing.
+
+    Measuring reads every key frame of the span (25-45 s for a ride of one or two minutes):
+    ``progress(done, total)`` is called with the key frames read so far and those expected.  It is
+    not called for a span that was measured before."""
+    floors = _fog_floors(Path(src), n_streams, float(t0), float(t1), duration, progress)
     if floors is None:
         return [None] * n_streams
-    return [_clean_table(list(floor), strength) for floor in floors]
+    return [_fog_table(floor, float(strength)) for floor in floors]
 
 
-@functools.lru_cache(maxsize=8)          # shots that share a measuring span share the measurement
-def _fog_floors(src: Path, n_streams: int, t0: float, t1: float,
-                duration: float | None) -> tuple[tuple[float, ...], ...] | None:
+@functools.lru_cache(maxsize=64)
+def _fog_table(floor: tuple[float, ...], strength: float) -> list[float] | None:
+    return _clean_table(list(floor), strength)
+
+
+_FLOORS: dict[tuple, tuple[tuple[float, ...], ...] | None] = {}     # measurements by file and span: shots that share a span share one
+_FLOORS_LOCK = threading.Lock()                                     # one measurement at a time; whoever waits for the same span finds it done
+
+
+def _fog_floors(src: Path, n_streams: int, t0: float, t1: float, duration: float | None,
+                progress=None) -> tuple[tuple[float, ...], ...] | None:
     """Per lens stream and map cell, the low percentile over the span of darkest colour channel /
-    surrounding light (``None`` when the span holds too few key frames)."""
+    surrounding light (``None`` when the span holds too few key frames).  Kept for the last eight spans."""
+    key = (str(src), n_streams, t0, t1, duration)
+    with _FLOORS_LOCK:
+        if key not in _FLOORS:
+            while len(_FLOORS) >= 8:
+                _FLOORS.pop(next(iter(_FLOORS)))
+            _FLOORS[key] = _measure_floors(src, n_streams, t0, t1, duration, progress)
+        return _FLOORS[key]
+
+
+def _measure_floors(src: Path, n_streams: int, t0: float, t1: float, duration: float | None,
+                    progress=None) -> tuple[tuple[float, ...], ...] | None:
     span = t1 - t0
     if span < FOG_MIN_SPAN:
         t0 -= 0.5 * (FOG_MIN_SPAN - span)
@@ -148,27 +175,48 @@ def _fog_floors(src: Path, n_streams: int, t0: float, t1: float,
     cmd = ["ffmpeg", "-v", "error", "-discard", "nokey", "-ss", f"{t0:.3f}", "-t", f"{t1 - t0:.3f}",
            "-i", str(src), "-filter_complex", graph, "-map", "[o]", "-fps_mode", "passthrough",
            "-f", "rawvideo", "-pix_fmt", "gray", "-"]
-    try:
-        raw = subprocess.run(cmd, check=True, capture_output=True).stdout
-    except subprocess.CalledProcessError as exc:
-        raise LookError(f"lens-fog analysis failed: {exc.stderr.decode(errors='replace')[-400:]}") from exc
     row_w = 2 * n_streams * g
+    expect = 0
+    if progress is not None:
+        try:                                    # how many key frames there are to read: what the bar counts against
+            from .gyro import video_frame_index
+            expect = sum(1 for k in video_frame_index(src)[1] if t0 - 1e-3 <= k < t1)
+        except Exception:                       # noqa: BLE001  (a file without a frame index: no bar)
+            expect = 0
+        if expect:
+            progress(0, expect)
+    raw = bytearray()
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err)
+        try:
+            while True:                         # one picture of the map per key frame, as it is decoded
+                chunk = proc.stdout.read(row_w * g)
+                if not chunk:
+                    break
+                raw += chunk
+                if expect:
+                    progress(min(expect, len(raw) // (row_w * g)), expect)
+        except BaseException:                   # interrupted: ffmpeg does not go on reading the clip
+            proc.kill()
+            proc.wait()
+            raise
+        proc.stdout.close()
+        if proc.wait() != 0:
+            err.seek(0)
+            raise LookError(f"lens-fog analysis failed: {err.read().decode(errors='replace')[-400:]}")
     n = len(raw) // (row_w * g)
     if n < FOG_MIN_FRAMES:
         return None
-    lin = [(v / 255.0) ** 2.2 for v in range(256)]
+    lin = np.array([(v / 255.0) ** 2.2 for v in range(256)])
     k = max(1, round(FOG_PERCENTILE * (n - 1)))
+    # every frame as [row, picture, column]: per lens the dark floor, then the light around it
+    cells = np.frombuffer(raw, dtype=np.uint8, count=n * row_w * g).reshape(n, g, 2 * n_streams, g)
     floors: list[tuple[float, ...]] = []
     for s in range(n_streams):
-        floor = [0.0] * (g * g)
-        for y in range(g):
-            for x in range(g):
-                d_off = y * row_w + 2 * s * g + x
-                vals = sorted(
-                    lin[raw[f * row_w * g + d_off]] / max(raw[f * row_w * g + d_off + g] / 255.0, 1.0e-3)
-                    for f in range(n))
-                floor[y * g + x] = vals[k]
-        floors.append(tuple(floor))
+        ratio = lin[cells[:, :, 2 * s, :]] / np.maximum(cells[:, :, 2 * s + 1, :] / 255.0, 1.0e-3)
+        # the k-th smallest over time of every cell: what sorting each cell's values gave (1.5 s for
+        # the two lenses over 66 key frames; under a tenth of a second this way)
+        floors.append(tuple(np.partition(ratio, k, axis=0)[k].ravel().tolist()))
     return tuple(floors)
 
 

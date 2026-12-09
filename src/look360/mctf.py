@@ -187,6 +187,8 @@ class Finish:
     defog_span: tuple[float, float] | None = None    # seconds the fog map is measured over (default: the shot)
     seam_steady: float = 0.0         # seconds the seam geometry may follow the scene over (inf = frozen, 0 = as solved)
     rolling_shutter: float = 0.0     # sensor readout in ms to correct for (-1 = the camera file's own value, 0 = off)
+    through: bool = False            # run the finishing kernel also where it has nothing to change: the pieces of a
+                                     # shot with "cuts" all take the way the piece with the shot's fade takes
 
     @property
     def active(self) -> bool:
@@ -199,7 +201,7 @@ class Finish:
 
     @property
     def grades(self) -> bool:
-        return (any(getattr(self, k) != v for k, v in GRADE_NEUTRAL.items())
+        return (self.through or any(getattr(self, k) != v for k, v in GRADE_NEUTRAL.items())
                 or (self.fade_in, self.fade_out) != (0.0, 0.0))
 
     @property

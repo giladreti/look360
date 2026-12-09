@@ -22,6 +22,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -36,13 +37,14 @@ from pathlib import Path
 
 from .calib import (load_seam_flow, parse_insv_calibration, save_seam_flow, seam_flow_slice, seam_row,
                     solve_clip_seam_flow, steady_seam_flow)
+from . import detect
 from .fog import FOG_STRENGTH, estimate_fog_tables
 from .gyro import build_flowstate_rotations, video_frame_index
 from .mctf import (GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, grade_value, grade_values, look_name,
                    look_values)
 from .media import inspect, paired_proxy
-from .shots import (SPEED_MAX, SPEED_MIN, TRANSITIONS, Shot, _nearest_frame, _to_world_keyframes, join_clips, load_plan,
-                    sphere_strip,
+from .shots import (SPEED_MAX, SPEED_MIN, TRANSITIONS, Shot, _nearest_frame, _to_world_keyframes, clean_cuts, join_clips,
+                    load_plan, sphere_strip,
                     speed_value, sphere_size, sphere_still, transition_name)
 from .stitch import _color_range, stitch_one
 from .util import VAAPI_DEV, LookError, has_vaapi, hwaccel_input_args, parse_aspect, resolve_aspect_size, run
@@ -52,6 +54,8 @@ STRIP_W = 3840                    # the key frames the page's detector follows p
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.json$")
 _SHOT_LINE = re.compile(r"^\[(\d+)/(\d+)\]\s")     # "[2/5] name ..." of look360 render
 _PERCENT = re.compile(r"(\d+(?:\.\d+)?)%")
+# "  part 2/3: 12.00-15.50 s  [150+105/400 frames]": a piece of a shot with cuts, the frames done before it, its own, all
+_PART_LINE = re.compile(r"^\s*part (\d+)/(\d+):.*\[(\d+)\+(\d+)/(\d+) frames\]")
 _DONE_SECONDS = re.compile(r"\((\d+(?:\.\d+)?)s\)\s*$")
 _CLIP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.(mp4|jpg|png)$")       # what a render leaves in the output folder
 # The page's object detector: MediaPipe's vision runtime (npm @mediapipe/tasks-vision 0.10.18) and Google's
@@ -80,7 +84,7 @@ _SHOWINFO_PTS = re.compile(r"Parsed_showinfo_\d+ @ [^\]]*\] n: *\d+ pts: *-?\d+ 
 # plan keys the editor owns in a shot; everything else (fade, defog, ...) is carried over, and so are
 # "look" / "grade" unless the look of that shot was changed in the editor
 _SHOT_KEYS = ("name", "start", "end", "yaw", "pitch", "fov", "keyframes", "ease", "transitions", "curve", "coord_frame",
-              "speed", "speeds")
+              "speed", "speeds", "cuts")
 
 
 def shot_fx(plan: dict, raw: dict | None) -> dict:
@@ -215,6 +219,7 @@ class Editor:
         self.sharp_job: dict | None = None
         self.still_lock = threading.Lock()
         self.fog_lock = threading.Lock()
+        self.fog_state = {"state": "idle", "done": 0, "total": 0}      # a lens-fog measurement that is running, for the page
         self.still_dir = tempfile.TemporaryDirectory(prefix="look360_stills_")
         self.stills: list[tuple[tuple, Path]] = []
         self._steady: dict[tuple, object] = {}
@@ -223,6 +228,8 @@ class Editor:
         self.model_dir = self.kernel_dir.parent / "models"
         self.model_lock = threading.Lock()
         self._model_ok: dict[str, Path] = {}     # detector files whose checksum was verified in this session
+        self._finder: detect.Finder | None = None
+        self.finder_lock = threading.Lock()
         self.calib = None if plan.get("dive_case") else parse_insv_calibration(insv)
         self.can_still = self.calib is not None
         self._backed_up = False
@@ -257,6 +264,8 @@ class Editor:
             kfs = _to_world_keyframes(sh, self.pts, self.rotations)
             look, grade = grade_values(self.plan, raw)
             out.append({"src": i, "name": sh.name or f"shot_{i + 1}", "start": sh.start, "end": sh.end,
+                        # stretches of the clip that are left out of the shot
+                        "cuts": [[round(a, 3), round(b, 3)] for a, b in sh.cuts or []],
                         "ease": sh.ease, "curve": sh.curve, "look": look, "grade": grade, "fx": shot_fx(self.plan, raw),
                         # of every keyframe: time, yaw, pitch, field of view, projection (0 flat ... 1 wide),
                         # how the camera gets from it to the next keyframe, and how fast that stretch plays
@@ -281,6 +290,9 @@ class Editor:
             "sharp": self.sharp_status(),
             "still": {"available": self.can_still, "w": self.full_size[0], "h": self.full_size[1],
                       "seam": self.seam_state["state"]},
+            "finder": {"available": not detect.why_not(self.model_dir), "why": detect.why_not(self.model_dir),
+                       "ready": detect._exported(self.model_dir) is not None,      # nothing left to fetch
+                       "title": detect.FINDER_TITLE, "size": detect.FINDER_SIZE},
             "strip": {"available": self.can_strip(), "w": min(STRIP_W, self.full_size[0] or STRIP_W),
                       "keys": [round(t, 4) for t in self.key_pts] if self.can_strip() else []},
             "fog_strength": FOG_STRENGTH, "fx_default": shot_fx(self.plan, None),
@@ -363,6 +375,10 @@ class Editor:
                 shot["speeds"] = rates
             elif abs(rates[0] - speed_value(plan.get("speed", 1.0) or 1.0)) > 1e-6:
                 shot["speed"] = rates[0]
+            # what is left out of the shot: stretches of the clip, in order and apart
+            cuts = clean_cuts(c.get("cuts"), start, end, f"shot '{c.get('name')}'")
+            if cuts:
+                shot["cuts"] = [[round(a, 3), round(b, 3)] for a, b in cuts]
             # the projection: one "curve" for the shot when every keyframe has the same, else a fifth
             # number per keyframe (blended in between)
             curves = [k[4] for k in kfs]
@@ -458,13 +474,27 @@ class Editor:
         m = _SHOT_LINE.match(line)
         if m:
             job.update(shot=int(m.group(1)), phase="render", pct=0.0, stage="preparing",
-                       shot_t0=time.time(), shot_prep=None)
+                       shot_t0=time.time(), shot_prep=None, part=None, part_base=0.0, part_share=1.0, prep_pct=None)
+            return False
+        m = _PART_LINE.match(line)
+        if m:
+            # a shot with cuts is rendered piece by piece: each piece's percentage is its share of the shot's frames
+            done, own, total = int(m.group(3)), int(m.group(4)), max(1, int(m.group(5)))
+            job.update(part=(int(m.group(1)), int(m.group(2))), part_base=done / total, part_share=own / total,
+                       pct=0.0, stage="preparing", prep_pct=None)
             return False
         if "%" in line and "[" in line:
             name = line.split("[", 1)[0].strip(" .\u2026")
             pct = _PERCENT.search(line)
+            if name.startswith("measuring"):
+                # a measurement before the picture (the lens-fog map): its own percentage, shown in words; the bar
+                # and the pace of the render do not count it
+                job.update(stage=name, prep_pct=min(1.0, float(pct.group(1)) / 100.0) if pct else None,
+                           progress=line.strip())
+                return True
             if name.startswith("verifying") and job.get("phase") != "verify":
                 job.update(phase="verify", checked=0)
+            job["prep_pct"] = None
             job.update(pct=min(1.0, float(pct.group(1)) / 100.0) if pct else job.get("pct", 0.0), stage=name,
                        progress=line.strip())
             # How fast the bar moves is only known while a step reports a percentage; what a shot needs
@@ -476,7 +506,7 @@ class Editor:
             if job.get("phase") == "render" and job.get("shot_prep") is None and job.get("shot_t0"):
                 job["shot_prep"] = now - job["shot_t0"]
                 job["preps"] = job.get("preps", []) + [job["shot_prep"]]
-            step = (job.get("phase"), job.get("shot"), job.get("checked"))
+            step = (job.get("phase"), job.get("shot"), job.get("checked"), job.get("part"))
             last = job.get("last_step")
             if last and last[0] == step and done >= last[2]:
                 job["timed_s"] = job.get("timed_s", 0.0) + (now - last[1])
@@ -484,8 +514,9 @@ class Editor:
             job["last_step"] = (step, now, done)
             return True
         if line.lstrip().startswith("[stage]"):
-            job["stage"] = line.split("]", 1)[1].strip(" .")
+            job.update(stage=line.split("]", 1)[1].strip(" ."), prep_pct=None)
         elif line.lstrip().startswith("[done]"):
+            job["prep_pct"] = None
             # the gyro track and the frame index are worked out once per render, not once per shot
             took = _DONE_SECONDS.search(line)
             if took and line.split("]", 1)[1].strip().startswith(("solving 3D gyro", "indexing frames")):
@@ -507,16 +538,25 @@ class Editor:
             k = min(n, job.get("checked", 0) + 1)
             return 0.75 + 0.25 * min(1.0, (job.get("checked", 0) + pct) / n), f"checking clip {k} of {n}: {100 * pct:.0f}%"
         i = min(n, max(1, int(job.get("shot", 0) or 1)))
+        # a shot with cuts: the piece that is being rendered, and how much of the shot lies before it
+        part, base, share = job.get("part"), float(job.get("part_base") or 0.0), float(job.get("part_share") or 1.0)
+        where = f"shot {i} of {n}" + (f", part {part[0]} of {part[1]}" if part else "")
         if stage.startswith("stitching"):
+            pct = base + share * pct
             what = f"rendering: {100 * pct:.0f}%"
+        elif stage.startswith("joining"):
+            what, pct = stage, 1.0
         else:
-            what, pct = (re.sub(r"\s*\([^)]*\)\s*$", "", stage) or "starting"), 0.0
-        return 0.75 * (i - 1 + pct) / n, f"shot {i} of {n} - {what}"
+            what, pct = (re.sub(r"\s*\([^)]*\)?\s*$", "", stage) or "starting"), base      # (a long name is cut short in a bar's label)
+            if job.get("prep_pct") is not None:             # e.g. "measuring lens fog: 40%"
+                what += f": {100 * job['prep_pct']:.0f}%"
+        return 0.75 * (i - 1 + pct) / n, f"{where} - {what}"
 
     @staticmethod
     def _pump(job: dict, cmd: list[str]) -> int | None:
         """Run ``cmd``, keeping its last lines and its progress line in ``job``; returns the exit code."""
-        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        # (a progress line for every 2% of a step: without a terminal the command writes one per quarter)
+        env = dict(os.environ, PYTHONUNBUFFERED="1", LOOK360_PROGRESS_STEPS="50")
         try:
             # its own process group: cancelling has to stop the ffmpeg it starts as well
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
@@ -549,6 +589,7 @@ class Editor:
                 part = self.out_dir / f"{i:02d}_{Shot.from_dict(plan['shots'][i - 1]).safe_name}.mp4"
                 if part.is_file() and part.stat().st_mtime >= job["started"] - 1:
                     part.unlink(missing_ok=True)
+                shutil.rmtree(part.with_name(part.stem + ".parts"), ignore_errors=True)     # the pieces of a shot with cuts
             return
         if code != 0:
             job.update(state="failed", error=f"look360 render exited with code {code}", ended=time.time())
@@ -661,8 +702,15 @@ class Editor:
 
     def _fog(self, strength: float, t0: float, t1: float):
         """Lens-fog tables of a time span (measured once per span and strength), or None if clean."""
+        def tell(done, total):                      # only called while a span is really measured (half a minute and more)
+            self.fog_state = {"state": "measuring", "done": int(done), "total": int(total)}
+
         with self.fog_lock:
-            tables = estimate_fog_tables(self.insv, 2, t0, t1, duration=self.duration, strength=strength)
+            try:
+                tables = estimate_fog_tables(self.insv, 2, t0, t1, duration=self.duration, strength=strength,
+                                             progress=tell)
+            finally:
+                self.fog_state = {"state": "idle", "done": 0, "total": 0}
         return tables if any(t is not None for t in tables) else None
 
     def _seam_row(self, f: int, span: tuple[float, float] | None, seam) -> tuple[list[float], list[float]]:
@@ -886,6 +934,19 @@ class Editor:
             self._model_ok[name] = local
             return local, ctype
 
+    def finder(self) -> detect.Finder:
+        """The finder (detect.py), loaded on first use; its model is prepared then if it is not there (minutes, once)."""
+        with self.finder_lock:
+            if self._finder is None:
+                why = detect.why_not(self.model_dir)
+                if why:
+                    raise LookError(why)
+                try:
+                    self._finder = detect.Finder(detect.ensure_model(self.model_dir))
+                except Exception as exc:                                 # noqa: BLE001
+                    raise LookError(f"the finder is not ready: {exc}") from exc
+            return self._finder
+
     def proxy_frames(self, *, t0: float = 0.0, t1: float = 0.0, fps: float = 6.0,
                      ts: list[float] | None = None, w: int = 1024) -> bytes:
         """Frames of the preview sphere for the page's detector and tracker, packed as ``<uint32
@@ -1036,11 +1097,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._json(ed.job_status())
         if path == "/api/sharp":
             return self._json(ed.sharp_status())
+        if path == "/api/fog":                      # how far a lens-fog measurement is (for a paused frame, or ahead of one)
+            return self._json(ed.fog_state)
         if path == "/api/detector":
             try:
                 for name in ("vision_bundle.mjs", "vision_wasm_internal.js", "vision_wasm_internal.wasm",
                              "efficientdet_lite2_fp16.tflite"):
                     ed.model_asset(name)
+                return self._json({"ok": True})
+            except (LookError, OSError) as exc:
+                return self._json({"ok": False, "error": str(exc)})
+        if path == "/api/finder":
+            try:
+                ed.finder()
                 return self._json({"ok": True})
             except (LookError, OSError) as exc:
                 return self._json({"ok": False, "error": str(exc)})
@@ -1101,6 +1170,32 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._ok_host() or self.headers.get("X-Look360") != "1":
             return self._json({"error": "forbidden"}, 403)
+        if self.path.startswith("/api/find?"):       # flat views as raw pixels -> what the finder sees in each
+            try:
+                q = urllib.parse.parse_qs(self.path.partition("?")[2])
+                n, size = int(q["n"][0]), int(q["size"][0])
+                length = int(self.headers.get("Content-Length") or 0)
+                if not (1 <= n <= 16 and 64 <= size <= 1024 and length == n * size * size * 4):
+                    return self._json({"error": "bad request"}, 400)
+                pixels = self.rfile.read(length)
+                finder, t0 = self.ed.finder(), time.time()
+                found = finder.find(pixels, n, size, flip=q.get("flip", ["0"])[0] == "1",
+                                    outline=max(0.05, min(1.0, float(q.get("outline", ["0.2"])[0]))))
+                return self._json({"views": found, "ms": round((time.time() - t0) * 1000)})
+            except (LookError, OSError, ValueError, KeyError) as exc:
+                return self._json({"error": str(exc)}, 500)
+        if self.path.startswith("/api/cut?"):        # one flat view and where the thing is -> its outline, by its colours
+            try:
+                q = urllib.parse.parse_qs(self.path.partition("?")[2])
+                size, length = int(q["size"][0]), int(self.headers.get("Content-Length") or 0)
+                if not (64 <= size <= 1024 and length == size * size * 4):
+                    return self._json({"error": "bad request"}, 400)
+                how = json.loads(q.get("q", ["{}"])[0])
+                rings = detect.cut(self.rfile.read(length), size, flip=q.get("flip", ["0"])[0] == "1", rect=how.get("rect"),
+                                   rings=how.get("rings"), add=how.get("add") or (), drop=how.get("drop") or ())
+                return self._json({"rings": rings})
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                return self._json({"error": str(exc)}, 500)
         try:
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n) or b"{}") if n < 8_000_000 else {}
@@ -1238,6 +1333,10 @@ input[type=text]{width:100%}
 .tr select{padding:1px 4px;flex:1;min-width:0}
 .tr input.ksp{width:46px;padding:1px 3px}
 .tr .len{margin-left:auto;white-space:nowrap}
+.cut{display:flex;gap:4px;align-items:center;margin:2px 0 2px 50px;font-size:12px}
+.cut input[type=number]{width:62px;padding:2px 3px}
+.cut button{padding:1px 7px}
+.cut .len{margin-left:auto;white-space:nowrap}
 .kth{width:92px;height:52px;object-fit:cover;background:#101216;border-radius:3px;cursor:pointer;display:block}
 body.tall .kth{object-fit:contain}
 .kl{display:flex;gap:3px;align-items:center;margin-bottom:3px}
@@ -1308,6 +1407,9 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <div class="row"><label>name</label><input type="text" id="sname" style="flex:1;width:auto"></div>
   <div class="row"><label>start</label><input type="number" id="sstart" step="0.01"><button id="sstartp">= playhead</button></div>
   <div class="row"><label>end</label><input type="number" id="send" step="0.01"><button id="sendp">= playhead</button></div>
+  <div class="row"><label title="Leave a stretch out of the middle of the shot: mark where it begins and where the picture comes back, then cut it out. The shot stays one shot and is rendered as one clip without what was cut. Any number of cuts; each can be put back.">cut</label><button id="tin" title="The stretch to cut begins at the playhead: this frame is the first one left out (key I)">from here</button><button id="tout" title="The stretch ends at the playhead: this frame is the first one that stays (key O)">to here</button><button id="tcut" class="pri" title="Leave the marked stretch out of the shot (key X)">Cut out</button></div>
+  <div class="row" style="margin-left:50px"><button id="tkeep" title="Keep only the marked stretch: the shot starts and ends at the marks">Keep only</button><span id="tmark" class="dim" style="flex:1;min-width:0"></span></div>
+  <div id="cuts"></div>
   <div class="row"><label title="How the camera gets from one keyframe to the next. Set it here for the whole shot, or per keyframe in the list below.">move</label><select id="sease"><option value="spline">smooth through every keyframe</option><option value="smoothstep">ease out and in (rest at every keyframe)</option><option value="linear">linear (constant speed)</option><option value="ease-in">ease in (start slowly)</option><option value="ease-out">ease out (arrive slowly)</option><option value="hold">hold, then cut</option><option value="" disabled>mixed: set per keyframe below</option></select></div>
   <div class="row"><label title="How fast the shot plays: 1 = as shot, 4 = four times faster, 0.5 = half speed. Set it here for the whole shot, or per keyframe in the list below (from that keyframe to the next).">speed</label><input type="number" id="sspeed" min="0.5" max="20" step="0.1" placeholder="mixed" style="width:70px"><span class="dim">x</span><span id="splays" class="dim"></span></div>
   <div class="row"><label>zoom</label><button id="zshot" class="on">shot</button><button id="zclip">whole clip</button></div>
@@ -1329,7 +1431,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <div id="olist"></div>
   <div class="row"><button id="ostop" style="display:none">Stop</button><label title="While following, glide the object to the middle of the frame. Unchecked: it stays where it is in the frame now."><input type="checkbox" id="ocentre" checked> bring it to the middle</label><button id="oclear" title="Remove the suggestions that were not renamed or followed">Clear suggestions</button><button id="oforget" style="display:none" title="Suggestions removed with x are left out of later suggestions at the same place of the camera's own picture"></button></div>
   <div id="ostat" class="dim" style="margin:6px 0"></div>
-  <div class="dim" style="margin-top:8px"><b>go</b> moves the playhead to where an object was marked, <b>aim</b> points the camera at it at the playhead (one keyframe), <b>follow</b> plays the video and keeps the camera on it, writing keyframes until you stop, the object is lost or the shot ends; <b>track shot</b> does the same for the whole shot at once, without playing it: forward and backward from where the object is marked. A person, animal or vehicle is followed by the object detector and stays one object when it is out of sight for some seconds and comes out somewhere else (the camera travels on to there); anything else is followed by its picture, as far as it can be seen. <b>Suggest in this frame</b> looks for people, animals and vehicles with an object detector (it runs in this browser; the editor downloads it once, 22 MB) and adds at most a few places that merely stand out; whoever holds the camera on a stick is offered as "Camera holder", a camera worn on the body leaves its wearer out. <b>Find everyone in this shot</b> follows everybody the detector finds anywhere in the shot, also people far away, and lists each with its whole path: about as long as the shot itself takes to play; "track shot" on one of them then puts the camera on it at once. A detector's guess is a guess: remove what is wrong with <b>x</b> and rename what is worth keeping. Objects are saved with the plan.</div>
+  <div class="dim" style="margin-top:8px"><b>go</b> moves the playhead to where an object was marked, <b>aim</b> points the camera at it at the playhead (one keyframe), <b>follow</b> plays the video and keeps the camera on it, writing keyframes until you stop, the object is lost or the shot ends; <b>track shot</b> does the same for the whole shot at once, without playing it: forward and backward from where the object is marked. A person, animal or vehicle is followed by the object detector and stays one object when it is out of sight for some seconds and comes out somewhere else (the camera travels on to there); anything else is followed by its picture, as far as it can be seen. <b>Suggest in this frame</b> looks for people, animals and vehicles with a detector that runs on this computer (the first time, the editor fetches and prepares its model: 266 MB, a few minutes; where that cannot be done a smaller detector runs in this browser, 22 MB) and adds at most a few places that merely stand out; whoever holds the camera on a stick is offered as "Camera holder", a camera worn on the body leaves its wearer out. <b>Find everyone in this shot</b> follows everybody the detector finds anywhere in the shot, also people far away, and lists each with its whole path: about as long as the shot itself takes to play; "track shot" on one of them then puts the camera on it at once. A detector's guess is a guess: remove what is wrong with <b>x</b> and rename what is worth keeping. Objects are saved with the plan.</div>
   </div>
   <div class="tab" id="tab-color">
   <h3>Look <span id="lookstate" class="dim" style="text-transform:none;letter-spacing:0"></span></h3>
@@ -1342,6 +1444,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <h3>Corrections and finish <span class="dim" style="text-transform:none;letter-spacing:0">(fog removal and the seam also show in a paused frame; the rest in a render)</span></h3>
   <div class="row"><label class="ck" title="Takes the grey veil of a fogged or smeared lens off: it is measured per lens over the shot and removed before stitching. Adds about half a minute per shot."><input type="checkbox" id="fxfog"> Fog removal</label>
    <span class="dim">strength</span><input type="number" id="fxfogs" step="0.1" min="0.2" max="4" style="width:56px" title="1.8 is the default; 1 takes off exactly the measured veil"></div>
+  <div id="fogstat" class="dim" style="margin:-2px 0 4px 22px"></div>
   <div class="row"><label class="ck" title="Stabilises every sensor row with the camera rotation of its own exposure moment: removes the wobble that shake leaves in the picture."><input type="checkbox" id="fxrs"> Rolling-shutter correction</label></div>
   <div class="row"><label style="min-width:60px" title="How the stitch line between the two lenses behaves. It normally follows the scene several times a second (right when people walk through it); held steady it stops squeezing the scenery next to something close that stays on the seam.">Seam</label>
    <select id="fxseam"><option value="0">follows the scene</option><option value="1">steady over 1 s</option><option value="3">steady over 3 s</option><option value="static">frozen for the shot</option></select></div>
@@ -1365,6 +1468,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
    Flattening: pick Flat, Wide, Small world or Tunnel at the playhead; different choices on different keyframes blend into each other. Small world shows the ground as a planet with the filmed sky around it and aims itself where the most sky surrounds the planet.
    Between two keyframes of the list stands the stretch from one to the next: how the camera moves and how fast it plays. A click on that line marks the stretch on the timeline, a click between two diamonds on the timeline marks the line.
    Speed: every stretch has its own (0.5x to 20x; the shot's own field sets all of them). The preview plays each stretch at its speed (a browser plays 16x at most); a render skips or repeats frames and plays the sound at the same speed.
+   Trimming: drag the ends of the selected shot's bar on the timeline, or set start and end. To leave out a stretch in the middle, put the playhead where it begins and press "from here" (<kbd>I</kbd>), put it where the picture should come back and press "to here" (<kbd>O</kbd>), then "Cut out" (<kbd>X</kbd>); "Keep only" makes the marked stretch the whole shot. Any number of cuts: each shows as a gap in the shot's bar, its ends can be dragged, and the "x" in the list puts it back. The shot stays one shot and renders as one clip with the pieces joined; playing skips what is cut (start inside a cut to watch it).
    The preview shows framing, motion and the look; a paused frame is shown at the camera's full resolution, with the shot's fog removal and seam setting.
    Sharpening, rolling-shutter correction, clean-up and fades only appear in a render.
    Output size, at the bottom of this panel, sets the shape of the picture (landscape, portrait, square: the preview takes it at once and the plan keeps it) and how large it is rendered. Render is always there: this shot or all shots, with a bar that shows how far it is; "Picture of this frame" saves the frame on screen as a JPEG, as a render shows it.</div>
@@ -1465,6 +1569,9 @@ const shownT = () => (video.seeking && seenT >= 0 ? seenT : syncExact && frameT 
 function onVideoFrame(_ms, meta) {
   video.requestVideoFrameCallback(onVideoFrame);
   if (!syncExact) return;
+  // playing: a frame of a cut that is left out is not put on screen (the first one is often presented just before
+  // the clock gets there and the page seeks on, and stood for the whole seek: in 35 of 175 samples of one test run)
+  if (!video.paused && cutToSkip(shot(), meta.mediaTime)) return;
   frameT = meta.mediaTime;
   if (gl && tex && !stillShown()) {
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -1474,9 +1581,11 @@ function onVideoFrame(_ms, meta) {
 }
 function say(text, ms) { const m = $('msg'); m.textContent = text; m.style.display = 'block'; clearTimeout(say.t); say.t = setTimeout(() => m.style.display = 'none', ms || 2600); }
 function snapshot() { return JSON.stringify(shots); }
-function pushUndo() { undoStack.push(snapshot()); if (undoStack.length > 200) undoStack.shift(); redoStack = []; setDirty(true); }
+function undoTo(before) { undoStack.push(before); if (undoStack.length > 200) undoStack.shift(); redoStack = []; setDirty(true); }    // one undo step back to an earlier snapshot
+function pushUndo() { undoTo(snapshot()); }
 function setDirty(d) { dirty = d; $('dirty').textContent = d ? 'unsaved changes' : ''; document.title = (d ? '* ' : '') + S.plan_name + ' - look360 editor'; }
-function restore(s) { shots = JSON.parse(s); sel = clamp(sel, 0, shots.length - 1); selK = -1; refresh(); }
+const withCuts = list => { list.forEach(sh => { if (!Array.isArray(sh.cuts)) sh.cuts = []; }); return list; };      // a shot always has its list of cuts
+function restore(s) { shots = withCuts(JSON.parse(s)); sel = clamp(sel, 0, shots.length - 1); selK = -1; refresh(); }
 function doUndo() { if (!undoStack.length) return; redoStack.push(snapshot()); restore(undoStack.pop()); setDirty(true); }
 function doRedo() { if (!redoStack.length) return; undoStack.push(snapshot()); restore(redoStack.pop()); setDirty(true); }
 function viewAt(t) {
@@ -1496,11 +1605,120 @@ function speedOf(ks, t) {
   let i = 0; while (i < n - 2 && t >= ks[i + 1][0]) i++;
   return ks[i][6] || 1;
 }
-function playLength(sh) {                // seconds the shot takes as it plays
-  const ks = sh.keyframes, n = ks.length; if (n < 2) return (sh.end - sh.start) / ((ks[0] && ks[0][6]) || 1);
+function playLength(sh) {                // seconds the shot takes as it plays: without what is cut out, every stretch at its speed
+  const ks = sh.keyframes, n = ks.length; if (n < 2) return (sh.end - sh.start - cutIn(sh, sh.start, sh.end)) / ((ks[0] && ks[0][6]) || 1);
   let sum = 0;
-  for (let i = 0; i < n - 1; i++) { const a = i ? clamp(ks[i][0], sh.start, sh.end) : sh.start, b = i < n - 2 ? clamp(ks[i + 1][0], sh.start, sh.end) : sh.end; sum += Math.max(0, b - a) / (ks[i][6] || 1); }
+  for (let i = 0; i < n - 1; i++) { const a = i ? clamp(ks[i][0], sh.start, sh.end) : sh.start, b = i < n - 2 ? clamp(ks[i + 1][0], sh.start, sh.end) : sh.end; sum += Math.max(0, b - a - cutIn(sh, a, b)) / (ks[i][6] || 1); }
   return sum;
+}
+// ---- cuts: stretches of a shot that are left out.  The shot stays one shot (one camera path, one look) and is
+// rendered as one clip without them.  A cut [a, b] takes out the frames from the one at a up to, not including,
+// the one at b: the frame at b is where the picture comes back.  The page keeps them sorted, apart and inside
+// the shot (cleanCuts); what would be a cut at an end of the shot is a later start or an earlier end instead.
+const CUT_MIN = 0.1;                     // seconds a piece between two cuts lasts at least (as a shot does)
+const cutIn = (sh, a, b) => (sh.cuts || []).reduce((s, c) => s + Math.max(0, Math.min(b, c[1]) - Math.max(a, c[0])), 0);       // seconds of a .. b that are cut out
+const cutAt = (sh, t) => { const f = frameOf(t); return (sh && sh.cuts || []).find(c => f >= frameOf(c[0]) && f < frameOf(c[1])) || null; };    // the cut the frame at t is in (frames, as the renderer counts them)
+// While the video plays, the preview leaves out what is cut, as the render does: when the clock comes to a cut of the
+// selected shot the video is sent on to where the picture comes back (a seek, so the picture stands for a moment).
+// A cut the playhead stood in when Play was pressed is played, so that what was cut can be looked at.
+let cutSkipping = false;                 // a seek the page started itself to get past a cut: it ends neither steering nor following
+let cutSeen = null;                      // the cut that playback was started in
+function cutToSkip(sh, t) {              // the cut the frame at t is in, if playing leaves it out (not the one playback was started in)
+  const c = cutAt(sh, t);
+  return c && !(cutSeen && cutSeen[0] === c[0] && cutSeen[1] === c[1]) ? c : null;
+}
+function skipCuts(sh) {
+  if (!video.seeking) cutSkipping = false;
+  if (!sh || !sh.cuts.length) { cutSeen = null; return; }
+  if (video.paused) { cutSeen = cutAt(sh, goal()); return; }
+  if (video.seeking || seekWant !== null) return;
+  if (cutSeen && !cutAt(sh, video.currentTime)) cutSeen = null;      // out of the cut it was started in
+  const c = cutToSkip(sh, video.currentTime + 0.5 / S.fps);
+  if (!c) return;
+  // (on to the first frame that is kept, a third of a frame into it: a seek to a time just short of a frame's own
+  // shows the frame before it -- measured: sent to 9.000 s, the frame of 8.976 s came, the last one of the cut)
+  cutSeen = null; cutSkipping = true; video.currentTime = Math.min((frameOf(c[1]) + 0.3) / S.fps, S.duration - 0.05);
+}
+const keptLength = sh => sh.end - sh.start - cutIn(sh, sh.start, sh.end);
+const frameTime = t => frameOf(t) / S.fps;
+function cleanCuts(sh) {                 // -> false, and nothing changed, if the cuts would leave nothing of the shot
+  const cs = (sh.cuts || []).map(c => [Math.min(c[0], c[1]), Math.max(c[0], c[1])]).filter(c => isFinite(c[0]) && isFinite(c[1]) && c[1] > sh.start && c[0] < sh.end && c[1] - c[0] > 1e-3)
+    .sort((p, q) => p[0] - q[0]), out = [];
+  for (const c of cs) { const l = out[out.length - 1]; if (l && c[0] <= l[1] + CUT_MIN - 1e-6) l[1] = Math.max(l[1], c[1]); else out.push(c); }      // a sliver between two cuts goes with them
+  let start = sh.start, end = sh.end;
+  if (out.length && out[0][0] <= start + CUT_MIN - 1e-6) start = out.shift()[1];                           // a cut at the start: the shot starts later
+  if (out.length && out[out.length - 1][1] >= end - CUT_MIN + 1e-6) end = out.pop()[0];                    // ... at the end: it ends earlier
+  if (end - start < CUT_MIN - 1e-6) return false;
+  sh.start = +start.toFixed(3); sh.end = +end.toFixed(3); sh.cuts = out.map(c => [+c[0].toFixed(3), +c[1].toFixed(3)]);
+  return true;
+}
+function setSpan(sh, start, end, cuts) { // the shot's start, end and cuts, cleaned; false (and nothing changed) if that leaves nothing
+  const trial = {start, end, cuts: (cuts || sh.cuts || []).map(c => c.slice())};
+  if (!(end - start >= CUT_MIN - 1e-6) || !cleanCuts(trial)) return false;
+  sh.start = trial.start; sh.end = trial.end; sh.cuts = trial.cuts; return true;
+}
+let mark = [null, null];                 // the stretch that is marked for a cut: where it begins, where the picture comes back
+function setMark(i) {
+  const sh = shot(); if (!sh) return;
+  const t = +frameTime(goal()).toFixed(3);
+  if (t < sh.start - 0.5 / S.fps || t > sh.end + 0.5 / S.fps) { say('The playhead is outside this shot: move it to where the cut ' + (i ? 'ends' : 'begins') + '.'); return; }
+  mark[i] = t;
+  if (mark[1 - i] !== null && mark[1] <= mark[0]) mark[1 - i] = null;          // the other mark no longer fits
+  buildCuts();
+}
+function markedStretch(sh) {             // the marked stretch inside the shot, or null (with a word about what is missing)
+  if (mark[0] === null || mark[1] === null) { say('Mark the stretch first: "from here" where it begins (I), "to here" where the picture comes back (O).', 5000); return null; }
+  const a = Math.max(sh.start, mark[0]), b = Math.min(sh.end, mark[1]);
+  if (b - a < 0.5 / S.fps) { say('The marked stretch is not inside this shot.'); return null; }
+  return [a, b];
+}
+function cutOut() {
+  const sh = shot(), m = sh && markedStretch(sh); if (!m) return;
+  const before = snapshot();
+  if (!setSpan(sh, sh.start, sh.end, sh.cuts.concat([m]))) { say('That would leave nothing of the shot.'); return; }
+  undoTo(before);
+  mark = [null, null]; video.pause(); refresh();
+  seek(clamp(m[1], sh.start, sh.end)); say(`Cut out ${(m[1] - m[0]).toFixed(2)} s: the shot now plays ${playLength(sh).toFixed(1)} s.`);
+}
+function keepOnly() {
+  const sh = shot(), m = sh && markedStretch(sh); if (!m) return;
+  const before = snapshot();
+  if (!setSpan(sh, m[0], m[1])) { say('The marked stretch is too short to be a shot, or all of it is cut out.'); return; }
+  undoTo(before);
+  mark = [null, null]; refresh();
+}
+function buildCuts() {                   // the marks in words, and the list of cuts of the selected shot
+  const sh = shot(), box = $('cuts'); if (!sh || !box) return;
+  const [a, b] = mark;
+  $('tmark').textContent = a === null && b === null ? '' : a !== null && b !== null ? `marked ${a.toFixed(2)} - ${b.toFixed(2)} s (${(b - a).toFixed(2)} s)`
+    : a !== null ? `from ${a.toFixed(2)} s; now move to where the picture comes back and press "to here"` : `to ${b.toFixed(2)} s; now move to where the cut begins and press "from here"`;
+  $('tin').className = a !== null ? 'part' : ''; $('tout').className = b !== null ? 'part' : '';
+  box.innerHTML = '';
+  sh.cuts.forEach((c, i) => {
+    const row = document.createElement('div'); row.className = 'cut';
+    const tag = document.createElement('span'); tag.className = 'dim'; tag.textContent = 'left out';
+    const field = j => {
+      const inp = document.createElement('input'); inp.type = 'number'; inp.step = 0.01; inp.value = c[j].toFixed(2);
+      inp.title = j ? 'where the picture comes back (s): the frame at this time is the first one after the cut' : 'where the cut begins (s): the frame at this time is the first one left out';
+      inp.onchange = () => {
+        const v = parseFloat(inp.value), cuts = sh.cuts.map(q => q.slice()), before = snapshot();
+        if (isFinite(v)) cuts[i][j] = j ? clamp(v, c[0] + 1 / S.fps, sh.end) : clamp(v, sh.start, c[1] - 1 / S.fps);
+        if (!isFinite(v) || !setSpan(sh, sh.start, sh.end, cuts)) { inp.value = c[j].toFixed(2); return; }
+        undoTo(before); refresh();
+      };
+      return inp;
+    };
+    const dash = document.createElement('span'); dash.className = 'dim'; dash.textContent = '-';
+    const len = document.createElement('span'); len.className = 'dim len'; len.textContent = (c[1] - c[0]).toFixed(2) + ' s';
+    const go = document.createElement('button'); go.textContent = 'go'; go.title = 'move the playhead to just before this cut'; go.onclick = () => { video.pause(); seek(Math.max(sh.start, c[0] - 1 / S.fps)); };
+    const back = document.createElement('button'); back.textContent = 'x'; back.title = 'put this stretch back into the shot'; back.onclick = () => { pushUndo(); sh.cuts.splice(i, 1); refresh(); };
+    row.append(tag, field(0), dash, field(1), len, go, back); box.append(row);
+  });
+  if (sh.cuts.length) {
+    const sum = document.createElement('div'); sum.className = 'dim'; sum.style.margin = '2px 0 6px 50px';
+    sum.textContent = `${sh.cuts.length + 1} pieces, joined into one clip: ${keptLength(sh).toFixed(1)} s of ${(sh.end - sh.start).toFixed(1)} s` + (retimed(sh) ? `, playing ${playLength(sh).toFixed(1)} s` : '');
+    box.append(sum);
+  }
 }
 const retimed = sh => sh.keyframes.slice(0, Math.max(1, sh.keyframes.length - 1)).some(k => Math.abs((k[6] || 1) - 1) > 1e-6);
 function applyRate(t) {                  // the video runs at the speed of the stretch under the playhead
@@ -1703,10 +1921,11 @@ function draw() {
   gl.uniform1f(uni.MODE, 0); gl.uniform1f(uni.G, $('grid').checked ? 1 : 0);
   pass(null, cv.width, cv.height);
   const inShot = sh && t >= sh.start - 1e-3 && t <= sh.end + 1e-3;
-  $('hud').textContent = `t ${t.toFixed(2)} s   frame ${f}` + (sh ? `   shot ${inShot ? (t - sh.start).toFixed(2) + ' s in' : 'outside'}` : '') +
-    `\nyaw ${v[0].toFixed(1)}   pitch ${v[1].toFixed(1)}   fov ${v[2].toFixed(1)}` + (d > 0.005 && d < 0.995 ? `   projection ${d.toFixed(2)}` : '') + (sh ? `   look ${showBefore ? 'off (held)' : lookLabel(sh)}` : '') + (video.paused && fullOK() ? (stillOn && stillLvl >= 2 && stillSig === stillWanted(t) ? '   full-resolution frame' + (stillFx(t).fog ? ', fog removed' : '') : '   (full-resolution frame coming)') : '') +
+  $('hud').textContent = `t ${t.toFixed(2)} s   frame ${f}` + (sh ? `   shot ${inShot ? (t - sh.start).toFixed(2) + ' s in' + (cutAt(sh, t) ? ' (cut out)' : '') : 'outside'}` : '') +
+    `\nyaw ${v[0].toFixed(1)}   pitch ${v[1].toFixed(1)}   fov ${v[2].toFixed(1)}` + (d > 0.005 && d < 0.995 ? `   projection ${d.toFixed(2)}` : '') + (sh ? `   look ${showBefore ? 'off (held)' : lookLabel(sh)}` : '') + (video.paused && fullOK() ? (stillOn && stillLvl >= 2 && stillSig === stillWanted(t) ? '   full-resolution frame' + (stillFx(t).fog ? ', fog removed' : '') : (fogProg ? `   (measuring the lens fog of this shot: ${fogProg.total ? Math.round(100 * fogProg.done / fogProg.total) + '%' : '...'})` : '   (full-resolution frame coming)')) : '') +
     (haveFrame ? '' : '\nloading the preview video ...');
   if ($('loop').checked && sh && !video.paused && t > sh.end) { video.pause(); seek(sh.end); }
+  skipCuts(sh);
   drawTimeline(video.seeking || seekWant !== null ? goal() : t);       // the playhead mark is where it is going; the picture follows
   $('play').textContent = video.paused ? 'Play' : 'Pause';
 }
@@ -1716,6 +1935,7 @@ let drag = null;
 function degPerPx(fov, d) { return 2 * halfWidth(fov, d) / cv.clientWidth / D2R; }
 cv.addEventListener('pointerdown', e => {
   if (!S || !shot()) return;
+  if (shaping) { e.preventDefault(); refineClick(e); return; }
   if (pickMode) { markObject(e); return; }
   cv.setPointerCapture(e.pointerId); cv.classList.add('drag');
   if (freeLook) { drag = {x: e.clientX, y: e.clientY, k: -1}; return; }
@@ -1777,7 +1997,7 @@ function startRec() {
 function recTick(t) {
   if (!rec) return;
   const sh = shots[rec.sel], last = rec.samples[rec.samples.length - 1];
-  if (!sh || rec.sel !== sel || video.paused || video.seeking || t < last[0] - 0.05 || t >= sh.end) { finishRec(); return; }
+  if (!sh || rec.sel !== sel || video.paused || (video.seeking && !cutSkipping) || t < last[0] - 0.05 || t >= sh.end) { finishRec(); return; }
   if (t - last[0] >= 0.2) rec.samples.push([t, rec.yaw, rec.pitch, rec.fov, rec.curve]);
   if (!rec.pointer && performance.now() > rec.wheelUntil) finishRec();
 }
@@ -1814,6 +2034,7 @@ function finishRec() {
 let tlDrag = null;
 function tlRange() {
   const sh = shot();
+  if (tlDrag && tlDrag.range) return tlDrag.range;     // an end of the shot is being dragged: the scale stays as it is
   if (zoomShot && sh) { const pad = Math.max(0.5, (sh.end - sh.start) * 0.04); return [Math.max(0, sh.start - pad), Math.min(S.duration, sh.end + pad)]; }
   return [0, S.duration];
 }
@@ -1834,8 +2055,28 @@ function drawTimeline(t) {
     g.fillStyle = i === sel ? '#2f6fb5' : '#3a404b'; g.fillRect(x0, 6 * dpr, Math.max(2, x1 - x0), 16 * dpr);
     g.fillStyle = '#e6e8ec'; g.save(); g.beginPath(); g.rect(x0, 6 * dpr, Math.max(2, x1 - x0), 16 * dpr); g.clip();
     g.fillText(sh.name, x0 + 4 * dpr, 18 * dpr); g.restore();
+    for (const c of sh.cuts) {                 // what is cut out: a gap in the shot's bar
+      const c0 = tlX(c[0], w), c1 = tlX(c[1], w);
+      g.fillStyle = '#14161a'; g.fillRect(c0, 5 * dpr, Math.max(1.5 * dpr, c1 - c0), 18 * dpr);
+      g.strokeStyle = i === sel ? '#ff8a8a' : '#6b7280'; g.lineWidth = dpr; g.strokeRect(c0 + .5, 6 * dpr + .5, Math.max(1.5 * dpr, c1 - c0) - 1, 16 * dpr - 1);
+    }
   });
   const sh = shot();
+  if (sh) for (const c of sh.cuts) {           // ... and down through the keyframes, so that it shows which of them lie in it
+    const c0 = tlX(c[0], w), c1 = tlX(c[1], w);
+    g.fillStyle = 'rgba(8,9,11,.62)'; g.fillRect(c0, 24 * dpr, Math.max(1.5 * dpr, c1 - c0), h - 24 * dpr);
+  }
+  if (sh && (mark[0] !== null || mark[1] !== null)) {       // the stretch that is marked for a cut
+    const m0 = mark[0] !== null ? tlX(mark[0], w) : null, m1 = mark[1] !== null ? tlX(mark[1], w) : null;
+    if (m0 !== null && m1 !== null) { g.fillStyle = 'rgba(255,93,93,.28)'; g.fillRect(m0, 2 * dpr, m1 - m0, 24 * dpr); }
+    g.fillStyle = '#ff8a8a';
+    if (m0 !== null) { g.fillRect(m0, 2 * dpr, 2 * dpr, 24 * dpr); g.fillRect(m0, 2 * dpr, 6 * dpr, 2 * dpr); g.fillRect(m0, 24 * dpr, 6 * dpr, 2 * dpr); }
+    if (m1 !== null) { g.fillRect(m1 - 2 * dpr, 2 * dpr, 2 * dpr, 24 * dpr); g.fillRect(m1 - 6 * dpr, 2 * dpr, 6 * dpr, 2 * dpr); g.fillRect(m1 - 6 * dpr, 24 * dpr, 6 * dpr, 2 * dpr); }
+  }
+  if (sh) {                                    // handles: the ends of the selected shot and of its cuts can be dragged
+    g.fillStyle = '#e6e8ec';
+    for (const t of [sh.start, sh.end]) g.fillRect(tlX(t, w) - dpr, 4 * dpr, 2 * dpr, 20 * dpr);
+  }
   if (sh) for (let i = 0; i < sh.keyframes.length - 1; i++) {
     const v = sh.keyframes[i][6] || 1; if (Math.abs(v - 1) < 1e-6) continue;
     const x0 = tlX(i ? sh.keyframes[i][0] : sh.start, w), x1 = tlX(i < sh.keyframes.length - 2 ? sh.keyframes[i + 1][0] : sh.end, w);
@@ -1856,8 +2097,31 @@ function drawTimeline(t) {
   const px = Math.round(tlX(t, w)) + .5; g.strokeStyle = '#ff5d5d'; g.lineWidth = 2 * dpr; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, h); g.stroke();
 }
 function tlPos(e) { const c = $('tl'), r = c.getBoundingClientRect(); return {x: (e.clientX - r.left) * c.width / r.width, y: (e.clientY - r.top) * c.height / r.height, w: c.width, dpr: c.width / r.width}; }
+function tlEdge(p) {                     // the end of the selected shot or of one of its cuts under the mouse (within 5 px, in the bar)
+  const sh = shot(); if (!sh || p.y > 26 * p.dpr) return null;
+  let best = null, near = 5 * p.dpr;
+  const tryEdge = (t, what) => { const d = Math.abs(tlX(t, p.w) - p.x); if (d < near) { near = d; best = what; } };
+  sh.cuts.forEach((c, i) => { tryEdge(c[0], {cut: i, j: 0}); tryEdge(c[1], {cut: i, j: 1}); });
+  tryEdge(sh.start, {end: 0}); tryEdge(sh.end, {end: 1});
+  return best;
+}
+function tlEdgeMove(t) {                 // the dragged end follows the mouse as far as its neighbours let it
+  const sh = shot(), d = tlDrag.edge, gap = 1 / S.fps;
+  if (!tlDrag.moved) { undoTo(tlDrag.before); tlDrag.moved = true; }
+  if (d.cut === undefined) {
+    if (d.end) sh.end = +clamp(t, (sh.cuts.length ? sh.cuts[sh.cuts.length - 1][1] : sh.start) + CUT_MIN, S.duration).toFixed(3);
+    else sh.start = +clamp(t, 0, (sh.cuts.length ? sh.cuts[0][0] : sh.end) - CUT_MIN).toFixed(3);
+    seek(d.end ? sh.end : sh.start);
+  } else {
+    const c = sh.cuts[d.cut], prev = d.cut ? sh.cuts[d.cut - 1][1] : sh.start, next = d.cut < sh.cuts.length - 1 ? sh.cuts[d.cut + 1][0] : sh.end;
+    c[d.j] = +(d.j ? clamp(t, c[0] + gap, next - CUT_MIN) : clamp(t, prev + CUT_MIN, c[1] - gap)).toFixed(3);
+    seek(d.j ? c[1] : Math.max(sh.start, c[0] - gap));      // the picture: the last frame before the cut, or the first one after it
+  }
+}
 $('tl').addEventListener('pointerdown', e => {
   if (!S) return; const p = tlPos(e), sh = shot(); $('tl').setPointerCapture(e.pointerId);
+  const edge = tlEdge(p);
+  if (edge) { video.pause(); tlDrag = {k: -1, edge, before: snapshot(), moved: false, range: tlRange()}; return; }
   if (sh && p.y > 28 * p.dpr && p.y < 50 * p.dpr) {
     let i = -1, near = 8 * p.dpr;             // the nearest keyframe within 8 px (the first one within reach was taken before: of two close ones always the earlier)
     sh.keyframes.forEach((k, n) => { const d = Math.abs(tlX(k[0], p.w) - p.x); if (d < near) { near = d; i = n; } });
@@ -1870,14 +2134,16 @@ $('tl').addEventListener('pointerdown', e => {
   tlDrag = {k: -1}; video.pause(); seek(t);
 });
 $('tl').addEventListener('pointermove', e => {
-  if (!tlDrag) return; const p = tlPos(e), t = tlT(p.x, p.w);
+  if (!tlDrag) { $('tl').style.cursor = S && tlEdge(tlPos(e)) ? 'ew-resize' : ''; return; }
+  const p = tlPos(e), t = tlT(p.x, p.w);
+  if (tlDrag.edge) { tlEdgeMove(t); return; }
   if (tlDrag.k < 0) { seek(t); return; }
   const sh = shot(), ks = sh.keyframes, i = tlDrag.k, gap = 1 / S.fps;
   const lo = i > 0 ? ks[i - 1][0] + gap : 0, hi = i < ks.length - 1 ? ks[i + 1][0] - gap : S.duration;
   if (!tlDrag.moved) { undoStack.push(tlDrag.before); redoStack = []; setDirty(true); tlDrag.moved = true; }
   ks[i][0] = +clamp(t, lo, hi).toFixed(3); seek(ks[i][0]); updateKeyRow(i);
 });
-const tlEnd = () => { if (tlDrag && tlDrag.k >= 0) buildKeyTable(); tlDrag = null; };
+const tlEnd = () => { const d = tlDrag; tlDrag = null; if (d && d.k >= 0) buildKeyTable(); if (d && d.edge && d.moved) refresh(); };
 $('tl').addEventListener('pointerup', tlEnd); $('tl').addEventListener('pointercancel', tlEnd);
 
 // ---------------------------------------------------------------- side panel
@@ -1886,7 +2152,7 @@ function buildShots() {
   shots.forEach((sh, i) => {
     const d = document.createElement('div'); d.className = 'shot' + (i === sel ? ' sel' : '');
     const a = document.createElement('span'); a.textContent = sh.name;
-    const b = document.createElement('small'); b.textContent = `${sh.start.toFixed(1)}-${sh.end.toFixed(1)} s, ${sh.keyframes.length} keys` + (retimed(sh) ? `, plays ${playLength(sh).toFixed(1)} s` : '');
+    const b = document.createElement('small'); b.textContent = `${sh.start.toFixed(1)}-${sh.end.toFixed(1)} s, ${sh.keyframes.length} keys` + (sh.cuts.length ? `, ${sh.cuts.length} cut${sh.cuts.length > 1 ? 's' : ''}` : '') + (retimed(sh) || sh.cuts.length ? `, plays ${playLength(sh).toFixed(1)} s` : '');
     d.append(a, b); d.onclick = () => { sel = i; selK = -1; refresh(); const t = now(); if (t < sh.start || t > sh.end) seek(sh.start); };
     box.append(d);
   });
@@ -1898,7 +2164,7 @@ function buildShotForm() {
   $('sease').value = moves.length === 1 ? moves[0] : '';
   const rates = [...new Set(sh.keyframes.slice(0, Math.max(1, sh.keyframes.length - 1)).map(k => k[6] || 1))];
   $('sspeed').value = rates.length === 1 ? +rates[0].toFixed(1) : '';
-  $('splays').textContent = retimed(sh) ? `plays ${playLength(sh).toFixed(1)} s (shot: ${(sh.end - sh.start).toFixed(1)} s)` : '';
+  $('splays').textContent = retimed(sh) ? `plays ${playLength(sh).toFixed(1)} s (shot: ${keptLength(sh).toFixed(1)} s)` : '';
 }
 function updateKeyRow(i) {
   const row = $('kt').querySelectorAll('.kf')[i], k = shot().keyframes[i]; if (!row || !k) return;
@@ -2262,6 +2528,11 @@ const FW = 1280, FH = 640, TRK_T = 22, TRK_S = 14, DET_SZ = 448;
 const DET_LABELS = {person: 'Person', bicycle: 'Cyclist', car: 'Car', motorcycle: 'Motorbike', bus: 'Bus', truck: 'Truck', boat: 'Boat', bird: 'Bird',
                     cat: 'Cat', dog: 'Dog', horse: 'Horse', sheep: 'Sheep', cow: 'Cow', elephant: 'Elephant', bear: 'Bear', zebra: 'Zebra', giraffe: 'Giraffe'};
 const DET_CLASSES = Object.keys(DET_LABELS);
+// Words for scenery the finder is also asked for (detect.FINDER_LAND).  Its names for such things are not to be
+// believed and its scores are low; what they are good for is that it draws a box and an outline there.  Such a box
+// never counts by its score: a thing is offered where it stands apart from what is around it (LAND_SEP), or where
+// somebody marks it.
+const LAND_LABELS = {'sea stack': 'Sea stack', 'rock in the sea': 'Rock', island: 'Island', 'mountain peak': 'Peak'};
 const wrap180 = a => ((a + 180) % 360 + 360) % 360 - 180;
 const ypDir = (yaw, pitch) => { const y = yaw * D2R, q = pitch * D2R; return [Math.sin(y) * Math.cos(q), Math.sin(q), Math.cos(y) * Math.cos(q)]; };
 const dirYP = w => { const n = Math.hypot(w[0], w[1], w[2]) || 1; return [Math.atan2(w[0], w[2]) / D2R, Math.asin(clamp(w[1] / n, -1, 1)) / D2R]; };
@@ -2503,14 +2774,91 @@ function updateAdaptiveModel(st, ev, ox, oy, rgbWin, rate, doHist) {
   if (doHist) { const cm = buildColorModel(rgbWin, ev.n); for (let b = 0; b < 4096; b++) st.pA[b] = 0.94 * st.pA[b] + 0.06 * cm.p[b]; }
 }
 
+// "Mark one myself": a click on a thing makes it an object -- and draws its outline at once (shapeAt): the outline
+// the finder has for whatever lies there, under any name and from 0.05 (its outlines are good where its names are
+// not), and where it has none the thing is cut out by its colours against what is around it (GrabCut on the editor's
+// side, started from a box around the click of the size the picture tracker would take).  Then, until "Done", a
+// click adds what is missing and Alt-click (or the right button) takes away what does not belong: the cut is made
+// again from the outline as it is, with every point given so far as a point that is, or is not, part of the thing.
+let shaping = null;                      // {o, t, add: [[yaw, pitch], ...], drop: [...], busy}
+const SHAPE_HINT = ' Click it to add what is missing, Alt-click to take away what does not belong; "Done" when it is right.';
 function markObject(e) {                 // a click in pick mode: a new object where the picture was clicked
   const t = now(), yp = dirYP(pointerDir(e, viewAt(t)));
   let rad = 4.0; if (grabFrame()) rad = estimateRadDeg(fpx, yp[0], yp[1], rotAt(shownT()));
-  objects.push({name: 'Object ' + (objects.length + 1), note: '', rad, points: [[+t.toFixed(3), +yp[0].toFixed(2), +yp[1].toFixed(2)]]});
+  const o = {name: 'Object ' + (objects.length + 1), note: '', rad, points: [[+t.toFixed(3), +yp[0].toFixed(2), +yp[1].toFixed(2)]]};
+  objects.push(o);
   setPick(false); setDirty(true); buildObjects();
+  shapeAt(o, t, yp);
+}
+async function cutShape(t, c, fov, how) {  // GrabCut in a view around c: how = {rect} or {rings}, with add / drop points -> outlines in the world, or null
+  const FS = FIN_NEAR_PX, body = new Uint8Array(FS * FS * 4);
+  ensureDetTargets(); const tg = finTargets[FS] || (finTargets[FS] = mkTarget(FS, FS));
+  drawTile(tg, 'screen', t, c[0], clamp(c[1], -82, 82), fov); gl.readPixels(0, 0, FS, FS, gl.RGBA, gl.UNSIGNED_BYTE, body);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); bindTex(0, tex); gl.viewport(0, 0, cv.width, cv.height);
+  const tb = tileBoxes(c[0], clamp(c[1], -82, 82), fov), ref = tb.add('x', 1, 0, 0, 10, 10), V = ref.V, hw = ref.hw;
+  const toTile = yp => { const w = ypDir(yp[0], yp[1]), pz = V[2] * w[0] + V[5] * w[1] + V[8] * w[2]; if (pz <= 0.05) return null; return [+(((V[0] * w[0] + V[3] * w[1] + V[6] * w[2]) / pz / hw + 1) * 0.5).toFixed(4), +((1 - (V[1] * w[0] + V[4] * w[1] + V[7] * w[2]) / pz / hw) * 0.5).toFixed(4)]; };
+  const q = {add: (how.add || []).map(toTile).filter(Boolean), drop: (how.drop || []).map(toTile).filter(Boolean)};
+  if (how.rings) q.rings = how.rings.map(r => r.map(toTile).filter(Boolean)).filter(r => r.length >= 3); else q.rect = how.rect;
+  const r = await fetch(`/api/cut?size=${FS}&flip=1&q=${encodeURIComponent(JSON.stringify(q))}`, {method: 'POST', headers: {'X-Look360': '1', 'Content-Type': 'application/octet-stream'}, body});
+  const j = await r.json().catch(() => ({})); if (!r.ok || !j.rings) return null;
+  return j.rings.map(ring => ring.map(pt => { const yp = dirYP(tb.toW(pt[0] * DET_SZ, pt[1] * DET_SZ)); return [+yp[0].toFixed(2), +yp[1].toFixed(2)]; }));
+}
+function setOutline(o, t, rings, box) {    // an object's outline at t, by hand: its size, and where it is
+  const big = rings.slice().sort((p, q) => lineArea(q) - lineArea(p)), b = lineBox(big);
+  o.outlines = (o.outlines || []).filter(x => Math.abs(x.t - t) > 0.04).concat({t: +t.toFixed(3), pts: big[0], more: big.slice(1), w: +b.w.toFixed(1), h: +b.h.toFixed(1), key: 1, hand: 1}).sort((x, y) => x.t - y.t);
+  o.rad = clamp(0.55 * Math.sqrt(b.w * b.h), 2.6, 10);
+  if (box) { if (DET_LABELS[box.cls] && box.sc >= 0.5) { o.cls = box.cls; o.shape = false; } else o.shape = true; }
+  const pt = [+t.toFixed(3), +b.c[0].toFixed(2), +(o.cls === 'person' ? b.c[1] + 0.1 * b.h : b.c[1]).toFixed(2)], k = o.points.findIndex(q => Math.abs(q[0] - t) < 0.04);
+  if (k >= 0) o.points[k] = pt; else { o.points.push(pt); o.points.sort((p1, p2) => p1[0] - p2[0]); }
+  o.traced = null; o.plain = null; o.noOutline = []; setDirty(true); buildObjects();
+}
+async function shapeAt(o, t, yp) {
+  if (!S.finder || !gl || !rot || batchJob) return;
+  const line = $('ostat'); line.textContent = finderLoading() + `drawing the outline of "${o.name}" ...`;
+  let rings = null, box = null;
+  try {
+    const fin = S.finder.available ? await ensureFinder() : false;
+    if (fin && objects.includes(o)) {
+      const sets = await findTiles('screen', shownT(), [clamp(8 * o.rad, 20, 50), 90].map(f => [yp[0], clamp(yp[1], -82, 82), f]), FIN_NEAR_PX, 0.05);
+      // of the outlines the place lies in: the surest, and rather a small one than a large one (the thing, not what it stands in)
+      const cs = [].concat(...sets).filter(h => h.poly && lineHas(h.poly, yp) && !(h.x < 6 || h.y < 6 || h.x + h.bw > DET_SZ - 6 || h.y + h.bh > DET_SZ - 6));
+      if (cs.length) { const a0 = Math.min(...cs.map(h => h.angW * h.angH)), worth = h => h.sc - 0.3 * Math.log(h.angW * h.angH / a0); cs.sort((p, q) => worth(q) - worth(p)); box = cs[0]; rings = [box.poly]; }
+    }
+    if (!rings && objects.includes(o)) {   // nothing the finder draws a line around: cut out by its colours
+      const fov = clamp(9 * o.rad, 16, 70), k = clamp(2.2 * o.rad / fov, 0.08, 0.45);
+      rings = await cutShape(shownT(), yp, fov, {rect: [0.5 - k, 0.5 - k, 0.5 + k, 0.5 + k], add: [yp]});
+    }
+  } catch (err) { rings = null; }
+  if (!objects.includes(o)) return;
+  if (!rings) { line.textContent = `"${o.name}" is marked. No outline could be drawn around it here` + (S.finder.available ? '.' : ' (that needs the finder on the editor\'s side).'); return; }
+  setOutline(o, t, rings, box || {cls: '', sc: 0});
+  shaping = {o, t, add: [], drop: [], busy: false};
+  cv.classList.add('pick'); $('opick').className = 'on'; $('opick').textContent = 'Done';
+  line.textContent = `"${o.name}" is outlined.` + SHAPE_HINT;
+}
+function endShaping(msg) {
+  if (!shaping) return;
+  shaping = null; cv.classList.toggle('pick', pickMode); $('opick').className = pickMode ? 'on' : ''; $('opick').textContent = pickMode ? 'Now click it in the picture' : 'Mark one myself';
+  if (msg !== undefined) $('ostat').textContent = msg;
+}
+async function refineClick(e) {
+  const s = shaping; if (!s || s.busy) return;
+  const cur = (s.o.outlines || []).find(x => Math.abs(x.t - s.t) < 0.04);
+  if (!cur || !objects.includes(s.o) || !video.paused || Math.abs(now() - s.t) > 0.05) { endShaping(); return; }
+  const yp = dirYP(pointerDir(e, viewAt(now()))), take = e.altKey || e.ctrlKey || e.button === 2;
+  (take ? s.drop : s.add).push(yp);
+  const rings = [cur.pts].concat(cur.more || []), b = lineBox(rings), far = angDistDeg(b.c[0], b.c[1], yp[0], yp[1]);
+  s.busy = true; $('ostat').textContent = take ? 'taking that away ...' : 'adding that ...';
+  try {
+    const got = await cutShape(shownT(), b.c, clamp(2.8 * Math.max(b.w, b.h, 1.3 * far), 14, 100), {rings, add: s.add, drop: s.drop}).catch(() => null);
+    if (shaping !== s) return;
+    if (got) { setOutline(s.o, s.t, got, null); $('ostat').textContent = (take ? 'Taken away.' : 'Added.') + SHAPE_HINT; }
+    else { (take ? s.drop : s.add).pop(); $('ostat').textContent = 'That left nothing of it, or the outline could not be cut here; it stays as it was.' + SHAPE_HINT; }
+  } finally { s.busy = false; }
 }
 function setPick(on) { pickMode = on; cv.classList.toggle('pick', on); $('opick').className = on ? 'on' : ''; $('opick').textContent = on ? 'Now click it in the picture' : 'Mark one myself'; }
-$('opick').onclick = () => { if (video && !video.paused) video.pause(); setPick(!pickMode); };
+$('opick').onclick = () => { if (shaping) { endShaping('The outline is kept. "track shot" or "follow" takes it from here.'); return; } if (video && !video.paused) video.pause(); setPick(!pickMode); };
+cv.addEventListener('contextmenu', e => { if (shaping) e.preventDefault(); });
 function setBusyUI(on, label) {
   $('ostop').style.display = on ? '' : 'none';
   if (label) $('ostop').textContent = label;
@@ -2552,7 +2900,48 @@ function aimAt(o) {
   undoStack.push(before); if (undoStack.length > 200) undoStack.shift(); redoStack = []; setDirty(true);
   const kf = sh.keyframes[k]; kf[1] += wrap180(at[0] - kf[1]); kf[2] = clamp(at[1], -89, 89); selK = k; refresh();
 }
-function startFollow(o) {
+// "follow": the video plays and the camera stays on a thing.  People, animals and vehicles are followed along the path
+// the finder's boxes give them through the shot (tracePath: there at once after "Find everyone" or "track shot", a
+// look through the shot of 15-20 s else): the place at every moment is then known before the video plays, and no
+// picture has to be matched.  Following by the picture alone (followByPicture: what the finder has no name for) was
+// what a person got too, and it slid off: a woman walking in front of the camera, marked on her back, was followed at
+// her feet after 5 s, on the ground beside her after 9 s (8.5 degrees from her in the middle, 21 at worst), and the
+// outline asked for at that place was the ground's, the holder's, or a rectangle around both.
+async function startFollow(o) {
+  if (batchJob) return;
+  const sh = shot(), t = now(), at = objectAt(o, t);
+  if (!sh || !at) { say('The playhead is not where this object was marked: press "go" first.'); return; }
+  if (trk) stopFollow();
+  const key = shotKey(sh), inShot = o.points.filter(p => p[0] >= sh.start - 1e-3 && p[0] <= sh.end + 1e-3);
+  if (!(o.traced === key && inShot.length >= 3) && o.plain !== key) {
+    const got = await tracePath(o, sh, [t, at[0], at[1]], 'Stop');
+    if (got === false) return;
+    if (got) keepPath(o, key, got); else o.plain = key;       // nothing the finder has a name for: by its picture, and not asked again
+    if (now() !== t) { seek(t); await new Promise(r => setTimeout(r, 60)); }
+  }
+  if (o.traced === key && objectAt(o, t)) return followAlong(o, sh, t);
+  followByPicture(o);
+}
+// The place of an object on its path, evened out over 0.8 s: what the camera is aimed at (the path has a corner at
+// every key frame, and a walker's box bobs).
+function calmAt(o, t) {
+  const c = objectAt(o, t); if (!c) return null;
+  let sy = 0, sp = 0, n = 0;
+  for (let k = -2; k <= 2; k++) { const w = objectAt(o, t + 0.2 * k); if (w) { sy += wrap180(w[0] - c[0]); sp += w[1]; n++; } }
+  return [wrap180(c[0] + sy / n), sp / n];
+}
+function followAlong(o, sh, t) {
+  const at = objectAt(o, t), sm = calmAt(o, t), last = o.points.filter(p => p[0] <= sh.end + 1e-3).pop();
+  if (freeLook) setLook(false);
+  video.play();
+  if (!startRec()) { video.pause(); return; }
+  rec.pointer = true; rec.moved = true;
+  linesAhead(o, sh);
+  trk = {o, path: true, end: last ? last[0] : sh.end, st: null, yaw: at[0], pitch: at[1], cy: sm[0], vyaw: 0, vpitch: 0, psr: 5, doubt: false, turned: 0, cam0: rec.yaw, off: [wrap180(rec.yaw - sm[0]), rec.pitch - sm[1]],
+         t0: t, last: t, low: 0, tick: 0, score: 1, pts: [[+t.toFixed(3), +at[0].toFixed(2), +at[1].toFixed(2)]]};
+  setBusyUI(true, 'Stop following'); $('mode').textContent = 'following "' + o.name + '": the view is recorded until it stops'; buildObjects();
+}
+function followByPicture(o) {
   if (batchJob) return;
   const sh = shot(), t = now(), at = objectAt(o, t);
   if (!sh || !at) { say('The playhead is not where this object was marked: press "go" first.'); return; }
@@ -2583,6 +2972,17 @@ function trackTick(t) {
   if (!trk) return;
   const sh = shot();
   if (!rec || !sh || video.paused || t >= sh.end - 0.06) { stopFollow(!rec || video.paused ? 'Stopped.' : 'Followed to the end of the shot.'); return; }
+  if (trk.path) {                        // along the path the finder's boxes gave: the place is known, nothing is searched for
+    if (t <= trk.last + 1e-4 || video.seeking) return;
+    const at = t <= trk.end + 0.3 ? objectAt(trk.o, t) : null, sm = at && calmAt(trk.o, t);
+    if (!at) { stopFollow(`Followed "${trk.o.name}" to ${trk.end.toFixed(1)} s, where it was last seen.`); return; }
+    trk.last = t; trk.tick++; trk.yaw = at[0]; trk.pitch = at[1];
+    trk.turned += wrap180(sm[0] - trk.cy); trk.cy = sm[0];
+    const u = clamp((t - trk.t0) / 1.5, 0, 1), keep = $('ocentre').checked ? 1 - u * u * (3 - 2 * u) : 1;
+    rec.yaw = trk.cam0 - trk.off[0] + trk.turned + trk.off[0] * keep; rec.pitch = clamp(sm[1] + trk.off[1] * keep, -89, 89); rec.moved = true;
+    $('ostat').textContent = `following "${trk.o.name}" along its path through the shot`;
+    return;
+  }
   if (t <= trk.last + 1e-4 || video.seeking || !grabFrame()) return;
   const dt = clamp(t - trk.last, 1 / 120, 0.5); trk.last = t; trk.tick++;
   const R = rotAt(t), st = trk.st, Srad = trk.low > 2 ? Math.min(24, TRK_S + trk.low * 2) : TRK_S;
@@ -2625,18 +3025,225 @@ function trackTick(t) {
   if (trk.low === 0 && t - trk.pts[trk.pts.length - 1][0] >= 0.22) trk.pts.push([+t.toFixed(3), +trk.yaw.toFixed(2), +trk.pitch.toFixed(2)]);
   $('ostat').textContent = trk.low ? `following "${trk.o.name}": coasting through occlusion ...` : `following "${trk.o.name}": match ${(100 * clamp(raw, 0, 1)).toFixed(0)}%`;
 }
-function drawOverlay(t, v) {             // markers of the objects on the picture
+// The outline of an object at time t: the nearest one it has in time (within half a second), moved along with the
+// object.  Outlines come from the finder's masks -- one per sighting where an object was followed through a shot,
+// and one for the frame on screen whenever the picture stands still (wantOutlines).  They live in the page for the
+// session; the plan holds an object's name, note and points.
+function outlineAt(o, t, at) {          // -> the outline's corners; with .more, further pieces of it (an outline made by hand may have several)
+  const ls = o.outlines; if (!ls || !ls.length) return null;
+  let best = ls[0]; for (const x of ls) if (Math.abs(x.t - t) < Math.abs(best.t - t)) best = x;
+  if (Math.abs(best.t - t) > 0.5) return null;
+  const a = at || objectAt(o, t), b = best.at || objectAt(o, best.t), dy = a && b ? wrap180(a[0] - b[0]) : 0, dp = a && b ? a[1] - b[1] : 0;
+  const move = ring => ring.map(q => [q[0] + dy, clamp(q[1] + dp, -89.9, 89.9)]), out = move(best.pts);
+  if (best.more && best.more.length) out.more = best.more.map(move);
+  return out;
+}
+// How well an outline lies on a person while the video plays is a matter of how old it is.  Measured on a woman
+// walking next to a camera that is itself in motion (she crosses a third of her width in 0.2 s), as the overlap
+// (intersection over union) of the outline on screen with the outline of that very frame: an answer of the finder is
+// of a frame 0.10 s back when it comes (0.13 s for nine in ten) and stays until the next (6.9 answers a second of
+// playing) -- 68% in the middle, the worst tenth under 57%.  An outline not more than 0.07 s from the frame on
+// screen: 87%, the worst tenth under 76%.  With the outlines of the key frames alone (0.67 s apart): 54%.
+//   What did not help: moving the newest outline on by how fast the thing moved between the last two answers (the
+// middles of their outlines: 66%, the worst tenth under 50%; a middle jumps when an outline is cut or a leg comes
+// into it); half of that and half the path's movement (69%).  And finding the patch of picture under the box again
+// in every frame on screen (the picture tracker's matching, started on the frame the finder looked at): where it
+// ran the outline sat on the person, but it took 26 ms of every frame on the development machine -- 12 ms to read
+// the frame back, also where only a part of it was asked for, 13 ms to match over +-8 samples --, the page fell to
+// 15 frames a second and the finder's answers waited 110 ms to be taken instead of 30.
+//   So the outlines are made before the frames are on screen (linesAhead): for the object the camera was put on,
+// every fourth frame of the preview from the playhead on, each asked about once, at about the pace the video plays.
+// The video then finds an outline within 0.07 s of every frame, and the finder is only asked about the frame on
+// screen where that pass has not got to yet.
+const LINE_STEP = 4;                     // frames from one outline made ahead to the next
+let lineJob = null, aheadTex = null;
+async function linesAhead(o, sh) {
+  if (finderOn !== true || !rot || !gl) return;                // with the finder, once it is in use (never fetched for this)
+  const key = shotKey(sh);
+  if (lineJob && !lineJob.stop && lineJob.o === o && lineJob.key === key) return;
+  if (lineJob) lineJob.stop = true;
+  const job = lineJob = {o, key, stop: false, made: 0, none: 0, late: 0, pos: -1, ms: {fetch: 0, parts: 0, decode: 0, wait: 0, ask: 0}}, step = LINE_STEP / S.fps, tick = ms => new Promise(r => setTimeout(r, ms || 0));
+  const inShot = () => o.points.filter(q => q[0] >= sh.start - 1e-3 && q[0] <= sh.end + 1e-3);
+  const has = t => (o.outlines || []).some(x => Math.abs(x.t - t) < 0.5 * step) || (o.noLine || []).some(x => Math.abs(x - t) < 0.5 * step);
+  const alive = () => !job.stop && objects.includes(o) && o.traced === key && shotKey(sh) === key;
+  // (a look through a shot has the finder and its own frames; and one question to the finder at a time)
+  const free = async () => { while (alive() && (batchJob || liveAsk.busy)) await tick(15); return alive(); };
+  const PART = Math.round(6 / step), parts = new Map();
+  const part = (a, k0, k1) => {
+    const id = `${k0}-${k1}`; let pr = parts.get(id);
+    if (!pr) { pr = fetchProxyFrames(`t0=${(a + k0 * step).toFixed(4)}&t1=${(a + k1 * step + 0.5 / S.fps).toFixed(4)}&fps=${(S.fps / LINE_STEP).toFixed(3)}&w=1664`).catch(() => []); parts.set(id, pr); if (parts.size > 3) parts.delete(parts.keys().next().value); }
+    return pr;
+  };
+  try {
+    while (alive()) {
+      const q = inShot(); if (q.length < 3) break;
+      const a = q[0][0], b = q[q.length - 1][0], n = Math.floor((b - a) / step);
+      // the next stretch that has none: from a little ahead of the playhead on, then from the beginning
+      const from = clamp(Math.ceil((now() + (video.paused ? 0 : 0.6) - a) / step), 0, n);
+      let k0 = -1; for (let k = from; k <= n && k0 < 0; k++) if (!has(a + k * step)) k0 = k;
+      for (let k = 0; k < from && k0 < 0; k++) if (!has(a + k * step)) k0 = k;
+      if (k0 < 0) break;
+      // six seconds of frames a request (each request starts ffmpeg: 0.7 s -- asked for in pieces between the outlines
+      // that were there already, 28 requests took 19 of the 24 s a shot played), and the next six while these are looked at
+      const k1 = Math.min(n, k0 + PART - 1), ahead = k0 >= from, c0 = performance.now();
+      const es = await part(a, k0, k1);
+      if (k1 < n) part(a, k1 + 1, Math.min(n, k1 + PART));
+      job.ms.fetch += performance.now() - c0; job.ms.parts++; window.lineStat = job;
+      if (!es.length) { (o.noLine = o.noLine || []).push(a + k0 * step); continue; }
+      let skipped = 0;
+      for (const e of es) {
+        if (!alive()) return;
+        // while the video plays: a frame it has reached is too late for this time through, and is made afterwards
+        if (ahead && !video.paused && e.t < now() + 0.15) { skipped++; job.late++; continue; }
+        const at = objectAt(o, e.t); if (!at || has(e.t)) continue;
+        job.pos = e.t;
+        const c1 = performance.now(), bm = await createImageBitmap(new Blob([e.bytes], {type: 'image/jpeg'})).catch(() => null); if (!bm) continue;
+        const c2 = performance.now(); job.ms.decode += c2 - c1;
+        if (!await free()) { bm.close(); return; }
+        const c3 = performance.now(); job.ms.wait += c3 - c2;
+        if (!aheadTex) aheadTex = mkTex();
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, aheadTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bm); bindTex(0, tex); bm.close();
+        liveAsk.busy = true;
+        let h = null;
+        try { h = ownBox(o, (await findTiles('ahead', e.t, [ownView(o, at, e.t)], FIN_NEAR_PX, DET_HINT))[0], at, e.t); } catch (err) { job.stop = true; } finally { liveAsk.busy = false; }
+        job.ms.ask += performance.now() - c3;
+        if (h) { keepOutline(o, {t: +e.t.toFixed(3), pts: h.poly, at}); job.made++; } else { (o.noLine = o.noLine || []).push(e.t); job.none++; }
+        await tick();
+      }
+      // the frames that were asked for and did not come are not asked for again
+      if (!skipped) for (let k = k0; k <= k1; k++) if (!has(a + k * step)) (o.noLine = o.noLine || []).push(a + k * step);
+      job.pos = -1;
+    }
+  } finally { if (lineJob === job) lineJob = null; }
+}
+// How large an object is at time t ([width, height] in degrees): the box of its sighting nearest in time, where its
+// path came from the finder's boxes (within three seconds); null for something that was only marked.
+function sizeAt(o, t) {
+  let best = null; for (const x of o.outlines || []) if (x.key && (!best || Math.abs(x.t - t) < Math.abs(best.t - t))) best = x;
+  return best && Math.abs(best.t - t) <= 3 ? [best.w, best.h] : null;
+}
+// Of the boxes the finder gives for a view around an object's place, the object's own: the place lies in it and,
+// where the object's size is known, it is of that size -- then also a faint box (from 0.08: seen from above the
+// finder is unsure of people, and somebody standing next to them is a surer box of another size or beside the
+// place).  Of several the one aimed at nearest to the place.  Without this a followed woman's outline was at times
+// the camera holder's, or a rectangle around both.
+function ownBox(o, hs, at, t) {
+  const w = ypDir(at[0], at[1]), ref = sizeAt(o, t), off = c => Math.acos(clamp(c[0] * w[0] + c[1] * w[1] + c[2] * w[2], -1, 1)) / D2R;
+  if (!ref) {
+    const worth = h => h.sc - 0.35 * off(h.c) / Math.max(2, 0.5 * h.angH);
+    return hs.filter(x => x.poly && x.sc >= 0.2 && inBox(x, w, 0.12)).sort((a, b) => worth(b) - worth(a))[0] || null;
+  }
+  // the size is known: the box that is aimed at the place (as a path aims at a box: four tenths down) and is as wide
+  // and as tall, give or take; the score only has to be there (0.08)
+  let best = null, bc = 1e9;
+  for (const h of hs) {
+    if (!h.poly || h.sc < DET_HINT) continue;
+    const cut = h.x < 6 || h.y < 6 || h.x + h.bw > DET_SZ - 6 || h.y + h.bh > DET_SZ - 6;
+    const rw = Math.log(Math.max(0.5, h.angW) / Math.max(0.5, ref[0])), rh = Math.log(Math.max(1, h.angH) / Math.max(1, ref[1]));
+    if (cut ? Math.max(rw, rh) > 0.5 : Math.max(Math.abs(rw), Math.abs(rh)) > 0.5) continue;
+    const d = Math.min(off(h.toW(h.x + 0.5 * h.bw, h.y + 0.4 * h.bh)), off(h.c)); if (d > 0.4 * Math.max(ref[0], ref[1])) continue;
+    const c = d / Math.max(2, 0.5 * ref[1]) + Math.abs(rw) + Math.abs(rh) - 0.2 * Math.min(h.sc, 0.5);
+    if (c < bc) { bc = c; best = h; }
+  }
+  return best;
+}
+const ownView = (o, at, t) => { const ref = sizeAt(o, t); return [at[0], clamp(at[1], -82, 82), ref ? clamp(2.4 * Math.max(ref[0], ref[1]), 22, 100) : clamp(9 * (o.rad || 4), 20, 64)]; };
+const outlineAsk = {timer: 0, busy: false, t: -1, since: 0};
+function wantOutlines() {                // the picture stands still: ask the finder for the outlines of the objects in this frame
+  if (outlineAsk.timer || outlineAsk.busy || !video.paused || video.seeking || batchJob || trk || !rot || !gl || !S.finder) return;
+  if (!(finderOn === true || (finderOn === null && S.finder.available && S.finder.ready))) return;      // never fetches the model by itself
+  const lacks = t => objects.filter(o => objectAt(o, t) && !(o.outlines || []).some(x => Math.abs(x.t - t) < 0.02) && !(o.noOutline || []).some(x => Math.abs(x - t) < 0.02));      // of this very frame
+  if (!lacks(shownT()).length) return;
+  // The frame as the camera took it comes a moment after the picture stops, and it is the one to ask about: in the
+  // small preview frame somebody far away is not found, and would be noted as having no outline here.
+  if (outlineAsk.t !== shownT()) { outlineAsk.t = shownT(); outlineAsk.since = performance.now(); }
+  if (fullOK() && !(stillShown() && stillLvl >= 2) && performance.now() - outlineAsk.since < 8000) return;
+  outlineAsk.timer = setTimeout(async () => {
+    outlineAsk.timer = 0;
+    if (!video.paused || video.seeking || batchJob || trk) return;
+    outlineAsk.busy = true;
+    try {
+      if (!await ensureFinder()) return;
+      const t = shownT(), need = lacks(t); if (!need.length || !video.paused || batchJob) return;
+      const views = need.map(o => ownView(o, objectAt(o, t), t));
+      const sets = await findTiles('screen', t, views, FIN_NEAR_PX, DET_HINT);
+      need.forEach((o, k) => {
+        const at = objectAt(o, t), h = ownBox(o, sets[k], at, t);
+        if (h) keepOutline(o, {t: +t.toFixed(3), pts: h.poly, at});
+        else (o.noOutline = o.noOutline || []).push(t);
+      });
+    } catch (e) { /* the finder did not answer: the markers stay circles */ } finally { outlineAsk.busy = false; }
+  }, 350);
+}
+// While the video plays, the outline that is shown is the nearest one the object has, and a path that was followed
+// through a shot has one per key frame, every 0.67 s: for somebody walking it is up to a third of a second old, and
+// arms and legs are elsewhere by then.  (The user took that for the follow losing its object -- "the boundaries not
+// too close to the actual object" -- and asked whether slower playback would help.  The follow itself does not gain
+// from it: on a hiker it looked at 24 of 30 frames a second at 1x and at all 30 at 0.5x, and was 1.7 degrees from
+// him in the middle and 3.2 at worst either way.)  So while the video plays, the finder is asked for the outlines of
+// the frame on screen as fast as it answers, ten times a second at most, for the object that is followed and the
+// one other nearest the middle of the picture (while following: only the followed one); what comes back is shown and kept.  These outlines are as old as
+// the answer takes, in footage time -- so slower playback does give tighter outlines.
+const liveAsk = {busy: false, last: 0};
+function keepOutline(o, line) {
+  const ls = (o.outlines = (o.outlines || []).filter(x => Math.abs(x.t - line.t) > 0.04));
+  ls.push(line); if (ls.length > 1 && ls[ls.length - 2].t > line.t) ls.sort((a, b) => a.t - b.t);
+}
+function wantLive(t, v) {
+  if (liveAsk.busy || video.paused || video.seeking || batchJob || !rot || !gl || !S.finder || performance.now() - liveAsk.last < 100) return;
+  if (finderOn !== true) {               // made ready first (never fetched for this); the frame is another one by then
+    if (finderOn === null && S.finder.available && S.finder.ready) { liveAsk.busy = true; ensureFinder().finally(() => { liveAsk.busy = false; }); }
+    return;
+  }
+  const who = [];
+  for (const o of objects) {
+    const live = trk && trk.o === o, at = live ? [trk.yaw, trk.pitch] : objectAt(o, t); if (!at) continue;
+    const q = project(ypDir(at[0], at[1]), v); if (!q || Math.abs(q[0]) > 1 || Math.abs(q[1]) > 1) continue;
+    if ((o.outlines || []).some(x => Math.abs(x.t - t) < 0.07)) continue;        // made ahead (linesAhead), or the last time through
+    if (lineJob && lineJob.o === o && !lineJob.stop && lineJob.pos > t) continue;     // its outlines are being made ahead of the video: the finder is left to that
+    who.push({o, at, d: live ? -1 : Math.hypot(q[0], q[1])});
+  }
+  if (!who.length) return;
+  // the fewer are asked about at once, the sooner the answer: only the followed one while following, else two
+  who.sort((a, b) => a.d - b.d); who.length = Math.min(who.length, trk ? 1 : 2);
+  liveAsk.busy = true; liveAsk.last = performance.now();
+  findTiles('screen', t, who.map(c => ownView(c.o, c.at, t)), FIN_NEAR_PX, DET_HINT).then(sets => {
+    who.forEach((c, k) => {
+      const h = ownBox(c.o, sets[k], c.at, t);
+      if (h) keepOutline(c.o, {t: +t.toFixed(3), pts: h.poly, at: c.at});
+    });
+  }).catch(() => 0).finally(() => { liveAsk.busy = false; });
+}
+function drawOverlay(t, v) {             // the objects on the picture: their outlines where they are known, a circle else
   const ov = $('ov'), g2 = ov.getContext('2d'), dpr = ov.width / Math.max(1, ov.clientWidth);
   g2.clearRect(0, 0, ov.width, ov.height);
+  if (shaping && (!video.paused || Math.abs(now() - shaping.t) > 0.05 || !objects.includes(shaping.o))) endShaping();
   if (!objects.length || $('tab-objects').className.indexOf('on') < 0 && !trk) return;
-  g2.font = `${12 * dpr}px system-ui,sans-serif`; g2.lineWidth = 2 * dpr;
+  wantOutlines(); wantLive(t, v);
+  g2.font = `${12 * dpr}px system-ui,sans-serif`; g2.lineWidth = 2 * dpr; g2.lineJoin = 'round';
+  const placed = [];
   objects.forEach(o => {
     const at = trk && trk.o === o ? [trk.yaw, trk.pitch] : objectAt(o, t); if (!at) return;
     const q = project(ypDir(at[0], at[1]), v); if (!q || Math.abs(q[0]) > 1 || Math.abs(q[1]) > 1) return;
     const x = (q[0] * 0.5 + 0.5) * ov.width, y = (0.5 - q[1] * 0.5) * ov.height, live = trk && trk.o === o;
-    g2.strokeStyle = live ? (trk.score < 0.33 ? '#ff6b6b' : '#6fdc8c') : '#ffd166'; g2.beginPath(); g2.arc(x, y, (live ? 16 : 11) * dpr, 0, 6.2832); g2.stroke();
-    g2.fillStyle = 'rgba(0,0,0,.6)'; const wd = g2.measureText(o.name).width; g2.fillRect(x + 14 * dpr, y - 9 * dpr, wd + 8 * dpr, 18 * dpr);
-    g2.fillStyle = '#fff'; g2.fillText(o.name, x + 18 * dpr, y + 4 * dpr);
+    const colour = live ? (trk.score < 0.33 ? '#ff6b6b' : '#6fdc8c') : '#ffd166';
+    const line = outlineAt(o, t, at), pp = line ? line.map(w => project(ypDir(w[0], w[1]), v)) : null;
+    let lx = x + 14 * dpr, ly = y - 9 * dpr;
+    if (pp && pp.every(Boolean) && pp.every(w => Math.abs(w[0]) < 3 && Math.abs(w[1]) < 3)) {
+      let top = 1e9, mid = 0;
+      g2.beginPath();
+      pp.forEach((w, k) => { const X = (w[0] * 0.5 + 0.5) * ov.width, Y = (0.5 - w[1] * 0.5) * ov.height; if (k) g2.lineTo(X, Y); else g2.moveTo(X, Y); if (Y < top) top = Y; mid += X / pp.length; });
+      g2.closePath();
+      for (const ring of line.more || []) { const rr = ring.map(w => project(ypDir(w[0], w[1]), v)); if (!rr.every(Boolean)) continue; rr.forEach((w, k) => { const X = (w[0] * 0.5 + 0.5) * ov.width, Y = (0.5 - w[1] * 0.5) * ov.height; if (k) g2.lineTo(X, Y); else g2.moveTo(X, Y); }); g2.closePath(); }
+      g2.fillStyle = live ? 'rgba(111,220,140,.14)' : 'rgba(255,209,102,.14)'; g2.fill(); g2.strokeStyle = colour; g2.stroke();
+      g2.font = `${12 * dpr}px system-ui,sans-serif`; lx = mid - (g2.measureText(o.name).width + 8 * dpr) / 2; ly = top - 24 * dpr;
+    } else { g2.strokeStyle = colour; g2.beginPath(); g2.arc(x, y, (live ? 16 : 11) * dpr, 0, 6.2832); g2.stroke(); }
+    const wd = g2.measureText(o.name).width, bw = wd + 8 * dpr, bh = 18 * dpr;
+    // two things close together: the second name goes above the first instead of across it
+    for (let k = 0; k < 4 && placed.some(r => lx < r[0] + r[2] + 2 * dpr && r[0] < lx + bw + 2 * dpr && ly < r[1] + bh && r[1] < ly + bh); k++) ly -= bh + 2 * dpr;
+    placed.push([lx, ly, bw]);
+    g2.fillStyle = 'rgba(0,0,0,.6)'; g2.fillRect(lx, ly, bw, bh);
+    g2.fillStyle = '#fff'; g2.fillText(o.name, lx + 4 * dpr, ly + 13 * dpr);
   });
 }
 
@@ -2709,7 +3316,7 @@ async function decodeEntryPixels(entry, uploadDetTex) {
   const bm = await createImageBitmap(new Blob([entry.bytes], {type: 'image/jpeg'}));
   try {
     if (uploadDetTex && gl) {
-      if (!detTarget) { detTarget = mkTarget(DET_SZ, DET_SZ); detTex = mkTex(); detBuf = new Uint8Array(DET_SZ * DET_SZ * 4); detCanvas = document.createElement('canvas'); detCanvas.width = detCanvas.height = DET_SZ; }
+      ensureDetTargets();
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, detTex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bm);
       bindTex(0, tex); detTexStill = false;
@@ -2728,6 +3335,9 @@ async function decodeEntryPixels(entry, uploadDetTex) {
 // views are tried: the same hiker scored 0.19 in a view he half filled and 0.4 in a wider one).  Only a
 // person counts at first sight: terraced fields seen from a zipline were an "airplane" at 0.65.
 const DET_HINT = 0.08, DET_CLOSE = 0.35;       // the closer ring: what counts as a hint there, and what a closer view has to say
+// What the finder has to say for a find to count by itself.  Of the people it found in views of 60 degrees, 28 of 29
+// scored 0.5 or more; in five frames of a zipline ride with nobody there, its one find was a "person" at 0.41.
+const finSure = cls => 0.5;
 const DET_MIN = 0.2, detSure = cls => (cls === 'person' ? 0.4 : 2), detAgain = cls => (cls === 'person' ? 0.3 : 0.45), detTry = cls => (cls === 'person' ? DET_MIN : 0.3);
 // Six views of 75 degrees around the horizon.  Wider ones are cheaper and miss more: in the preview-sized frames
 // the shot scan works on, a hiker in the shade scored 0.3-0.6 in 75-degree views and 0.1-0.5 in 90-degree ones;
@@ -2761,19 +3371,24 @@ async function ensureDetector() {
   return out;
 }
 const detLoading = () => (detInst ? '' : 'loading the object detector (the first time it is downloaded: 22 MB) ... ');
-function renderDetTile(srcMode, t, yaw, pitch, fov) {      // a flat view of the sphere (the frame on screen, or the one in detTex)
-  if (!gl || !prog) return null;
+function ensureDetTargets() {
   if (!detTarget) { detTarget = mkTarget(DET_SZ, DET_SZ); detTex = mkTex(); detBuf = new Uint8Array(DET_SZ * DET_SZ * 4); detCanvas = document.createElement('canvas'); detCanvas.width = detCanvas.height = DET_SZ; }
+}
+function drawTile(target, srcMode, t, yaw, pitch, fov) {    // a flat view of the sphere (the frame on screen, or the one in detTex) into a target
   gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, srcMode === 'detTex' ? detTex : tex);
+  gl.bindTexture(gl.TEXTURE_2D, srcMode === 'detTex' ? detTex : srcMode === 'ahead' ? aheadTex : tex);
   const R = rotAt(t), M = mul3(R, v360(yaw, pitch)), hw = Math.tan(fov * D2R * 0.5);
   gl.useProgram(prog);
   gl.uniformMatrix3fv(uni.M, false, new Float32Array([M[0], M[3], M[6], M[1], M[4], M[7], M[2], M[5], M[8]]));
   gl.uniform2f(uni.HW, hw, hw); gl.uniform1f(uni.D, 0); gl.uniform1i(uni.T, 0); gl.uniform1i(uni.LOW, 1); gl.uniform1i(uni.TON, 2);
-  gl.uniformMatrix3fv(uni.CF, false, (srcMode === 'screen' ? stillShown() && stillLvl >= 2 : detTexStill) ? CF_STILL : CF_NONE);
+  gl.uniformMatrix3fv(uni.CF, false, (srcMode === 'screen' ? stillShown() && stillLvl >= 2 : srcMode === 'ahead' ? false : detTexStill) ? CF_STILL : CF_NONE);
   gl.uniform1f(uni.MODE, 0); gl.uniform1f(uni.G, 0); gl.uniform4f(uni.GC, 0, 0, 0, 0);
   bindTex(1, null); bindTex(2, null); gl.activeTexture(gl.TEXTURE0);
-  pass(detTarget);
+  pass(target);
+}
+function renderDetTile(srcMode, t, yaw, pitch, fov) {      // ... as a canvas of DET_SZ px for the detector in the page
+  if (!gl || !prog) return null;
+  ensureDetTargets(); drawTile(detTarget, srcMode, t, yaw, pitch, fov);
   gl.readPixels(0, 0, DET_SZ, DET_SZ, gl.RGBA, gl.UNSIGNED_BYTE, detBuf);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null); bindTex(0, tex); gl.viewport(0, 0, cv.width, cv.height);
   const g2 = detCanvas.getContext('2d'), im = g2.createImageData(DET_SZ, DET_SZ);
@@ -2781,8 +3396,7 @@ function renderDetTile(srcMode, t, yaw, pitch, fov) {      // a flat view of the
   g2.putImageData(im, 0, 0);
   return detCanvas;
 }
-function detectTile(det, srcMode, t, ty, tp, tfov) {       // one view through the detector: its boxes, with their size in degrees
-  const cnv = renderDetTile(srcMode, t, ty, tp, tfov); if (!cnv) return [];
+function tileBoxes(ty, tp, tfov) {       // boxes of one view, with their size in degrees: add(cls, score, x, y, w, h) in DET_SZ px of the view
   const hw = Math.tan(tfov * D2R * 0.5), V = v360(ty, tp), out = [];
   const toW = (x, y) => {
     const nx = (x / DET_SZ * 2 - 1) * hw, ny = (1 - y / DET_SZ * 2) * hw;
@@ -2790,16 +3404,72 @@ function detectTile(det, srcMode, t, ty, tp, tfov) {       // one view through t
     return [w[0] / n, w[1] / n, w[2] / n];
   };
   const between = (a, b) => Math.acos(clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1, 1)) / D2R;
+  const add = (cls, sc, x, y, bw, bh) => {
+    const mx = x + 0.5 * bw, my = y + 0.5 * bh;
+    // its centre and its width and height as angles on the sphere: the same in whichever view the thing was found
+    out.push({cls, sc, x, y, bw, bh, V, hw, toW, c: toW(mx, my), angW: between(toW(x, my), toW(x + bw, my)), angH: between(toW(mx, y), toW(mx, y + bh))});
+    return out[out.length - 1];
+  };
+  return {out, add, toW};
+}
+function detectTile(det, srcMode, t, ty, tp, tfov) {       // one view through the detector in the page: its boxes
+  const cnv = renderDetTile(srcMode, t, ty, tp, tfov); if (!cnv) return [];
+  const {out, add} = tileBoxes(ty, tp, tfov);
   for (const d of det.detect(cnv).detections || []) {
     const cat = d.categories && d.categories[0], b = d.boundingBox; if (!cat || !b) continue;
-    const mx = b.originX + 0.5 * b.width, my = b.originY + 0.5 * b.height;
-    // its centre and its width and height as angles on the sphere: the same in whichever view the thing was found
-    out.push({cls: cat.categoryName, sc: cat.score, x: b.originX, y: b.originY, bw: b.width, bh: b.height, V, hw, toW, c: toW(mx, my),
-              angW: between(toW(b.originX, my), toW(b.originX + b.width, my)), angH: between(toW(mx, b.originY), toW(mx, b.originY + b.height))});
-    if (detLooks) out[out.length - 1].look = boxLook(out[out.length - 1]);
+    const o = add(cat.categoryName, cat.score, b.originX, b.originY, b.width, b.height);
+    if (detLooks) o.look = boxLook(o);
   }
   if (detTap) detTap.push(out);
   return out;
+}
+// The finder: YOLOE-26n on the editor's side (detect.py), which the page hands its views as pixels.  It sees far
+// more than the detector in the page and is no slower.  Of 39 people in 23 test views (most of them far away) it
+// found 25 in the whole 75-degree view, 29 in a view of 60 degrees and 31-33 in a view of their own; the page's
+// detector 14 in the 75-degree view and 27 in a view of their own.  A view takes it 74 ms at 640 px and 40 ms at
+// 448 px on four cores, about twice that while the machine is at other things too; the page's detector 85 ms.
+// (D-FINE-S found 33 and 34 at four times the time: with it the look through a 47 s shot took 150 s.  SAM 3, which
+// was asked for first, found everybody at 33-55 s and 5 GB a view.)  Its boxes come back in the form of the page's
+// detector, so everything that works on boxes works on its.  A wide view that has to show whoever is there gets
+// 640 px and 60 degrees (FIN_RING: eight of them round the horizon), a path's own view 448 px.  If the finder
+// cannot run (no onnxruntime, or its model could not be prepared), the detector in the page does the work as before.
+const FIN_NEAR_PX = 448, FIN_WIDE = 60;       // px of a view narrower than FIN_WIDE degrees
+const FIN_RING = [0, 45, 90, 135, 180, 225, 270, 315].map(y => [y, -8, 60]);
+let finderOn = null, finderWhy = '';
+const finTargets = {};
+async function ensureFinder() {
+  if (finderOn !== null) return finderOn;
+  if (!gl || !S.finder || !S.finder.available) { finderWhy = (S.finder && S.finder.why) || ''; return (finderOn = false); }
+  try { const r = await (await fetch('/api/finder')).json(); finderOn = !!r.ok; finderWhy = r.ok ? '' : (r.error || ''); }
+  catch (e) { finderOn = false; finderWhy = String((e && e.message) || e); }
+  return finderOn;
+}
+const finderLoading = () => (finderOn === null && S.finder && S.finder.available ? 'getting the finder ready (the first time its model is fetched and prepared: 266 MB, a few minutes) ... ' : '');
+async function findTiles(srcMode, t, views, size, lineFrom) {        // several views of one size through the finder in one request -> per view its boxes (lineFrom: outlines from that score up, 0.2 if not given)
+  const FS = size || S.finder.size, n = views.length, px = FS * FS * 4, body = new Uint8Array(n * px), t0 = performance.now();
+  if (!n) return [];
+  ensureDetTargets(); const finTarget = finTargets[FS] || (finTargets[FS] = mkTarget(FS, FS));
+  for (let k = 0; k < n; k++) { drawTile(finTarget, srcMode, t, views[k][0], views[k][1], views[k][2]); gl.readPixels(0, 0, FS, FS, gl.RGBA, gl.UNSIGNED_BYTE, body.subarray(k * px, (k + 1) * px)); }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); bindTex(0, tex); gl.viewport(0, 0, cv.width, cv.height);
+  const t1 = performance.now(), r = await fetch(`/api/find?n=${n}&size=${FS}&flip=1${lineFrom ? '&outline=' + lineFrom : ''}`, {method: 'POST', headers: {'X-Look360': '1', 'Content-Type': 'application/octet-stream'}, body});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.views) throw new Error(j.error || 'the finder did not answer');
+  const fs = window.finderStat || (window.finderStat = {}), e = fs[FS] || (fs[FS] = {views: 0, asks: 0, draw: 0, ask: 0, finder: 0});      // where the time goes, per view size (ms)
+  e.views += n; e.asks++; e.draw += t1 - t0; e.ask += performance.now() - t1; e.finder += j.ms || 0;
+  return j.views.map((list, k) => {
+    const {out, add, toW} = tileBoxes(views[k][0], views[k][1], views[k][2]);
+    for (const [cls, sc, cx, cy, w, h, line, apart] of list) {
+      if (!DET_LABELS[cls] && !LAND_LABELS[cls]) continue;
+      const x0 = clamp(cx - w / 2, 0, 1), y0 = clamp(cy - h / 2, 0, 1), x1 = clamp(cx + w / 2, 0, 1), y1 = clamp(cy + h / 2, 0, 1); if (x1 - x0 < 0.004 || y1 - y0 < 0.004) continue;
+      const o = add(cls, sc, x0 * DET_SZ, y0 * DET_SZ, (x1 - x0) * DET_SZ, (y1 - y0) * DET_SZ);
+      if (detLooks) o.look = boxLook(o, body.subarray(k * px, (k + 1) * px), FS);
+      // the outline of the thing (the finder's mask for the box), as directions in the world like everything else
+      if (line) o.poly = line.map(q => { const yp = dirYP(toW(q[0] * DET_SZ, q[1] * DET_SZ)); return [+yp[0].toFixed(2), +yp[1].toFixed(2)]; });
+      o.sep = apart === undefined ? null : apart;
+    }
+    if (detTap) detTap.push(out);
+    return out;
+  });
 }
 function inBox(h, w, grow) {             // does the world direction w lie in the box h (grown by a share of its size)?
   const V = h.V, pz = V[2] * w[0] + V[5] * w[1] + V[8] * w[2]; if (pz <= 0.05) return false;
@@ -2831,6 +3501,7 @@ function patchAppearHist(px, yaw, pitch, radDeg, R) {    // the colours of a thi
 }
 function bhattSim(a, b) { if (!a || !b) return 0.5; let s = 0; for (let i = 0; i < 512; i++) s += Math.sqrt(a[i] * b[i]); return s; }
 
+const HOLD_OFF = 12;                     // degrees from the camera's handle to the box of whoever holds it, at most
 let skipCam = [];                        // places of the camera's own picture that are not suggested again
 function isSkippedCam(w, R) {
   const cosSkip = Math.cos(12 * D2R);
@@ -2863,13 +3534,30 @@ function sameBox(a, b) {
 // 47-66 tall, up to 0.8).  So: where a box fills a view like that the camera is worn and nobody is the holder;
 // otherwise the holder is the most certain such person with room above the head.  What the detector finds inside
 // a carrier's box (the pack, an arm) stays out too, unless it is clearly a person.
+// Does what the finder drew a line around stand apart from what is around it?  A thing of some size (4.5-30
+// degrees across: smaller ones are cars and roofs), whole in the view, that fills its box (a line around a region of
+// sea or hillside does not), and whose colour differs from the ring around it by LAND_SEP times as much as the ring
+// differs within itself (detect.py: _apart).  Two sea stacks seen from a zipline: 2.8-4.7 in every view, under the
+// names "person", "sea stack", "rock in the sea", "dog", "cow" and "boat" at 0.05-0.5.
+const LAND_SEP = 2.8;
+function standsApart(h) {
+  if (!h.poly || h.sep === null || h.sep === undefined || h.sep < LAND_SEP) return false;
+  const size = Math.max(h.angW, h.angH); if (size < 4.5 || size > 30) return false;
+  if (h.x < 6 || h.y < 6 || h.x + h.bw > DET_SZ - 6 || h.y + h.bh > DET_SZ - 6) return false;
+  return lineArea(h.poly) >= 0.45 * h.angW * h.angH;
+}
 async function detectFrame(det, srcMode, t, tiles, pxSphere, opt) {
   const R = rotAt(t), raw = [], carrier = [], close = [], same = opt.twin || sameBox;
   let worn = false;
+  // opt.finder: the finder looks at all the views in one go; what it is sure of needs no closer view to agree
+  const sets = opt.finder ? await findTiles(srcMode, t, tiles, undefined, opt.land ? 0.05 : undefined) : null;
+  const lands = [];                        // opt.land: what stands apart from its surroundings, whatever the finder calls it
   for (let i = 0; i < tiles.length; i++) {
     if (opt.job && opt.job.stop) break;
-    if (opt.say) { opt.say(i, tiles.length); await new Promise(r => setTimeout(r, 0)); }
-    for (const h of detectTile(det, srcMode, t, tiles[i][0], tiles[i][1], tiles[i][2])) {
+    if (opt.say && !sets) { opt.say(i, tiles.length); await new Promise(r => setTimeout(r, 0)); }
+    for (const h of sets ? sets[i] : detectTile(det, srcMode, t, tiles[i][0], tiles[i][1], tiles[i][2])) {
+      if (opt.land && sets && standsApart(h) && !(DET_LABELS[h.cls] && h.sc >= 0.5) && Math.abs(h.c[1]) < 0.7 && !isSkippedCam(h.c, R)) lands.push(h);
+      if (LAND_LABELS[h.cls]) continue;    // a word for scenery is never believed by its score
       if (h.sc < DET_MIN) continue;        // fainter boxes are only there while a shot is followed (opt.hintOn)
       const cx = h.x + 0.5 * h.bw, w = h.toW(cx, h.y + (h.cls === 'person' ? 0.40 : 0.50) * h.bh), wBot = h.toW(cx, Math.min(DET_SZ, h.y + h.bh));
       const botClip = h.y + h.bh >= DET_SZ - 10;
@@ -2895,9 +3583,11 @@ async function detectFrame(det, srcMode, t, tiles, pxSphere, opt) {
     const note = why => seen.push({cls: r.cls, sc: +r.sc.toFixed(2), yaw: +r.yaw.toFixed(1), pitch: +r.pitch.toFixed(1), why});
     if (r.cls === 'person' ? inCarrier(r.w) && r.sc < 0.5 : nearCarrier(r.w)) { note('carrier'); continue; }      // their pack, a strap, an arm
     const twin = kept.find(k => same(k, r));
+    if (twin && sets && r.cls === 'person' && twin.cls !== 'person' && r.sc >= 0.4) twin.cls = 'person';      // "dog 0.71, person 0.61" on one box
     if (twin) { note('same as the ' + twin.cls + ' at ' + twin.yaw.toFixed(1) + ' / ' + twin.pitch.toFixed(1)); continue; }
     if (opt.known && opt.known(r)) { note('followed already'); continue; }
-    if (r.sc < detSure(r.cls)) {
+    if (sets) { if (r.sc < finSure(r.cls)) { note('low'); continue; } }
+    else if (r.sc < detSure(r.cls)) {
       if (!opt.again(r.cls)) { if (r.sc < opt.min(r.cls)) { note('low'); continue; } }
       else {
         let z = 0;
@@ -2915,7 +3605,7 @@ async function detectFrame(det, srcMode, t, tiles, pxSphere, opt) {
   // of the same frame 0.4-0.75.  So fifteen views of 40 degrees go round just below the horizon, anything they
   // call a person from 0.08 up is a hint, and a hint counts when a closer view says "person" with 0.35 or more
   // (on that clip: hints of 0.09-0.17 came back as 0.63-0.86, hints on rock as 0.09-0.11).
-  if (opt.fine && !(opt.job && opt.job.stop)) {
+  if (opt.fine && !sets && !(opt.job && opt.job.stop)) {
     const hints = [];
     if (!opt.hintOn) await det.setOptions({scoreThreshold: DET_HINT});
     try {
@@ -2962,16 +3652,48 @@ async function detectFrame(det, srcMode, t, tiles, pxSphere, opt) {
   // the people at arm's or stick's length: the most certain one is taken for the holder; another one counts as a
   // person standing close only if their boxes do not touch (the holder is boxed differently from view to view)
   close.sort((a, b) => b.sc - a.sc);
-  const apart = (a, b) => { const A = dirYP(a.h.c), B = dirYP(b.h.c); return Math.abs(wrap180(B[0] - A[0])) * Math.cos(A[1] * D2R) > (a.h.angW + b.h.angW) / 2 || Math.abs(B[1] - A[1]) > (a.h.angH + b.h.angH) / 2; };
-  let holder = null;
+  // With the detector in the page the holder is boxed differently from view to view, so a second person at arm's
+  // length only counts when the two boxes do not touch.  The finder's boxes are cleaner, and that rule cost a woman
+  // walking right beside and behind the holder for ten seconds (her box touches his in every frame): with the finder,
+  // two boxes are two people unless most of one lies inside the other.  opt.holderBox: the holder is followed already
+  // (trackEngine) -- whoever stands close is then either that box again or somebody else, never a new holder.
+  const apart = sets ? (a, b) => boxInside(a, b) < 0.5
+                     : (a, b) => { const A = dirYP(a.h.c), B = dirYP(b.h.c); return Math.abs(wrap180(B[0] - A[0])) * Math.cos(A[1] * D2R) > (a.h.angW + b.h.angW) / 2 || Math.abs(B[1] - A[1]) > (a.h.angH + b.h.angH) / 2; };
+  // Who holds the camera, with the finder: the one whose box holds the camera's handle -- the bottom of its body (-y of
+  // the camera), where the stick leads.  By "the surest person near the camera" a woman walking right behind the
+  // holder was offered as the camera holder (0.88 against his 0.82), and "track shot" from a mark on her followed
+  // whatever stood where a holder stands.  Measured as the angle from the handle to the middle of the box, less half
+  // the box: the holder's boxes -17 ... 8 degrees (two clips, seventeen frames; the handle inside the box in all but
+  // one of his second boxes), everybody else's 28 ... 49.  Nobody at the handle: nobody is the holder (the camera
+  // held to his face, his box 93 degrees tall at 0.48).
+  const hdl = [-R[3], -R[4], -R[5]], off = r => Math.acos(clamp(r.h.c[0] * hdl[0] + r.h.c[1] * hdl[1] + r.h.c[2] * hdl[2], -1, 1)) / D2R - 0.5 * Math.max(r.h.angW, r.h.angH);
+  const atHandle = r => inBox(r.h, hdl, 0.15) || off(r) <= HOLD_OFF;
+  const near = close.map(r => ({sc: +r.sc.toFixed(2), yaw: +r.yaw.toFixed(0), pitch: +r.pitch.toFixed(0), box: [Math.round(r.h.angW), Math.round(r.h.angH)], off: +off(r).toFixed(0), holds: inBox(r.h, hdl, 0.15)}));
+  let holder = opt.holderBox || null;
+  if (sets && !holder && !worn) { const k = close.findIndex(r => !isSkippedCam(r.w, R) && atHandle(r)); if (k >= 0) { const r = close.splice(k, 1)[0]; r.mayHold = true; close.unshift(r); } }
   for (const r of worn ? [] : close) {
-    if (isSkippedCam(r.w, R) || kept.some(k => sameBox(k, r)) || (holder && !apart(holder, r))) continue;
-    if (!holder) { holder = r; r.holder = true; }
+    if (isSkippedCam(r.w, R) || kept.some(k => same(k, r)) || (holder && !apart(holder, r))) continue;
+    if (!holder && (!sets || r.mayHold)) { holder = r; r.holder = true; }
     if (pxSphere) r.hist = patchAppearHist(pxSphere, r.yaw, r.pitch, r.rad, R);
     kept.push(r); seen.push({cls: r.holder ? 'holder' : 'person', sc: +r.sc.toFixed(2), yaw: +r.yaw.toFixed(1), pitch: +r.pitch.toFixed(1), why: 'kept'});
   }
-  window.lastDetect = {t, seen, carrier: carrier.length};
-  return {dets: kept, inCarrier, nearCarrier};
+  window.lastDetect = {t, seen, carrier: carrier.length, near};
+  // What stands apart (opt.land): each such thing once, the clearest first, and only if a closer view of its own
+  // draws it again and it stands apart there too.
+  const stands = [];
+  if (lands.length && !(opt.job && opt.job.stop)) {
+    lands.sort((a, b) => b.sep - a.sep);
+    const one = []; for (const h of lands) if (!nearCarrier(h.c) && !kept.some(k => k.h && boxIoU(k.h, h) > 0.3) && !one.some(k => boxIoU(k, h) > 0.3 || lineInside(k.poly, h.poly) >= LINE_SAME)) one.push(h);
+    const top = one.slice(0, 5), views = top.map(h => { const c = dirYP(h.c); return [c[0], clamp(c[1], -82, 82), clamp(5 * Math.max(h.angW, h.angH), 20, 64)]; });
+    const again = views.length ? await findTiles(srcMode, t, views, FIN_NEAR_PX, 0.05) : [];
+    top.forEach((h, k) => {
+      const x = again[k].filter(q => standsApart(q) && boxIoU(h, q) >= 0.4).sort((a, b) => b.sep - a.sep)[0]; if (!x) return;
+      const c = dirYP(x.c), name = [x, h].map(q => q.cls).find(n => LAND_LABELS[n]);
+      stands.push({t, yaw: c[0], pitch: c[1], w: x.c, rad: clamp(0.55 * Math.sqrt(x.angW * x.angH), 2.6, 10), cls: name || 'landmark', sc: Math.max(x.sc, h.sc), sep: x.sep, h: x});
+    });
+  }
+  window.lastDetect.lands = lands.map(h => ({cls: h.cls, sc: +h.sc.toFixed(2), sep: h.sep, at: dirYP(h.c).map(v => Math.round(v)), deg: [Math.round(h.angW), Math.round(h.angH)]})); window.lastDetect.stands = stands.map(x => ({cls: x.cls, sc: +x.sc.toFixed(2), sep: x.sep, at: [Math.round(x.yaw), Math.round(x.pitch)]}));
+  return {carrier, dets: kept, stands, inCarrier, nearCarrier};
 }
 // Places that stand out, for what the detector has no name for: something compact that differs from what lies
 // around it on every side (not an edge: a ridge against the sky differs on one side only), or that moves against
@@ -3132,7 +3854,7 @@ function detectClassical(t, curPx, nearFrames, farPrevs, inCarrier) {
 }
 function nextNameFor(cls, holder) {
   if (holder && !objects.some(o => o.name === 'Camera holder')) return 'Camera holder';
-  const base = holder ? 'Camera holder' : DET_LABELS[cls] || (cls === 'moving' ? 'Moving thing' : 'Landmark');
+  const base = holder ? 'Camera holder' : DET_LABELS[cls] || LAND_LABELS[cls] || (cls === 'moving' ? 'Moving thing' : 'Landmark');
   let n = holder ? 2 : 1; while (objects.some(o => o.name === `${base} ${n}`)) n++;
   return `${base} ${n}`;
 }
@@ -3152,17 +3874,17 @@ async function suggestObjects() {
     const nearT = [t - 0.45, t + 0.45].filter(x => x >= 0 && x <= S.duration - 0.08);
     const farT = [4, 8].map(d => (t - d >= 0 ? t - d : t + d)).filter(x => x >= 0 && x <= S.duration - 0.1);
     const others = fetchProxyFrames('w=960&ts=' + nearT.concat(farT).map(x => x.toFixed(3)).join(',')).catch(() => null);
-    $('ostat').textContent = detLoading() + 'looking for people, animals and vehicles ...';
-    const det = await ensureDetector();
+    $('ostat').textContent = (finderLoading() || detLoading()) + 'looking for people, animals and vehicles ...';
+    const fin = await ensureFinder(), det = fin ? null : await ensureDetector();
     // The frame as the camera took it, if the editor shows such frames when paused, is worth a moment's wait: a hiker
     // in the shade who scores 0.6-0.7 in it is not found at all in the small preview frame, nor is anyone far away.
-    if (det && fullOK() && !(stillShown() && stillLvl >= 2)) {
+    if ((fin || det) && fullOK() && !(stillShown() && stillLvl >= 2)) {
       $('ostat').textContent = 'waiting for the full-resolution frame ...';
       for (let i = 0; i < 40 && !job.stop && fullOK() && !(stillShown() && stillLvl >= 2); i++) await new Promise(r => setTimeout(r, 200));
     }
     let sem = {dets: [], nearCarrier: () => false};
-    if (det && !job.stop) sem = await detectFrame(det, 'screen', t, DET_RING.concat(DET_LOW, [[v[0], clamp(v[1], -48, 38), 50]]), curPx,
-      {again: () => true, job, fine: stillShown() && stillLvl >= 2, say: (i, n) => { $('ostat').textContent = `looking for people, animals and vehicles (view ${Math.floor(i) + 1} of ${n}) ...`; }});
+    if ((fin || det) && !job.stop) sem = await detectFrame(det, 'screen', t, (fin ? FIN_RING : DET_RING).concat(DET_LOW, [[v[0], clamp(v[1], -48, 38), 50]]), curPx,
+      {again: () => true, job, finder: fin, land: !!fin, fine: stillShown() && stillLvl >= 2, say: (i, n) => { $('ostat').textContent = `looking for people, animals and vehicles (view ${Math.floor(i) + 1} of ${n}) ...`; }});
     if (job.stop) { $('ostat').textContent = 'Stopped.'; return; }
     $('ostat').textContent = 'looking for places that stand out ...';
     const nearFrames = [], farPrevs = [], es = await others;
@@ -3174,6 +3896,7 @@ async function suggestObjects() {
     if (job.stop) { $('ostat').textContent = 'Stopped.'; return; }
     const places = detectClassical(t, curPx, nearFrames, farPrevs, sem.nearCarrier);       // a speck of rock beside the carrier's head is no landmark either
     const picks = sem.dets.filter(d => d.cls === 'person' || !places.fixed(d.w)).slice(0, 7); let extra = 0;
+    for (const c of sem.stands || []) { if (picks.length >= 10) break; if (!picks.some(q => angDistDeg(q.yaw, q.pitch, c.yaw, c.pitch) < 6)) picks.push(c); }
     for (const c of places) {
       if (extra >= (sem.dets.length ? 2 : 3)) break;                       // people first: a frame with some gets few landmarks
       if (picks.some(p => angDistDeg(p.yaw, p.pitch, c.yaw, c.pitch) < 14)) continue;
@@ -3181,9 +3904,10 @@ async function suggestObjects() {
     }
     const kept = picks.filter(p => !knownAt(t, p.yaw, p.pitch, DET_LABELS[p.cls] ? Math.min(3, p.rad) : 6));
     kept.forEach(p => objects.push({name: nextNameFor(p.cls, p.holder), suggested: true, cls: p.cls, holder: !!p.holder, rad: p.rad, points: [[+t.toFixed(3), +p.yaw.toFixed(2), +p.pitch.toFixed(2)]],
-      note: p.holder ? `whoever holds the camera (${Math.round(p.sc * 100)}%)` : DET_LABELS[p.cls] ? `the detector's guess (${Math.round(p.sc * 100)}%)` : (p.cls === 'moving' ? 'moves against the scenery' : 'stands out from what is around it')}));
+      outlines: p.h && p.h.poly ? [{t: +t.toFixed(3), pts: p.h.poly, w: +p.h.angW.toFixed(1), h: +p.h.angH.toFixed(1), key: 1}] : [], shape: !DET_LABELS[p.cls] && !!(p.h && p.h.poly),
+      note: p.holder ? `whoever holds the camera (${Math.round(p.sc * 100)}%)` : DET_LABELS[p.cls] ? `the detector's guess (${Math.round(p.sc * 100)}%)` : (p.cls === 'moving' ? 'moves against the scenery' : p.sep ? 'stands apart from what is around it' : 'stands out from what is around it')}));
     $('ostat').textContent = (kept.length ? `Found ${kept.length}: ${objects.slice(-kept.length).map(o => o.name).join(', ')}.` : 'Nothing new found in this frame.') +
-      (det ? '' : ` The object detector is not available (${detWhy}): these are only places that stand out.`);
+      (fin || det ? '' : ` Neither the finder nor the object detector is available (${finderWhy || detWhy}): these are only places that stand out.`);
     if (kept.length) setDirty(true);
     buildObjects();
   } finally { batchJob = null; setBusyUI(false); }
@@ -3211,7 +3935,13 @@ const TK_HI = 0.3, TK_EVERY_S = 6, TK_SEARCH_S = 10, TK_LINK_S = 12, TK_WEAK_S =
 // 0.60).  So "different" is not near 0: what is not simply a path's next step has to reach 0.65-0.68 (with 0.55 a
 // path on somebody in beige went over to a man in black who stood in front).  Colours do not tell everybody apart:
 // two hikers in grey and blue against the camera holder's light-blue shirt scored 0.78 -- size and place do.
-const TK_SIM_NEAR = 0.4, TK_SIM_AFTER = 0.65, TK_SIM_WEAK = 0.6, TK_SIM_BACK = 0.68;
+const TK_SIM_NEAR = 0.4, TK_SIM_AFTER = 0.65, TK_SIM_WEAK = 0.6, TK_SIM_BACK = 0.68, TK_SIM_ODD = 0.8;
+// Where people look alike, colours decide nothing.  Eight people in the same helmets and suits: two different ones
+// 0.82 alike in the middle (27 of 36 pairs at or over the 0.68 that joins two pieces), one of them against herself
+// 0.90-0.97.  TK_ALIKE: somebody else about looks that much like a path -- then where its box should be counts for
+// more than how the box looks; TK_SIM_OVER: by how much a box has to look more like a path than like somebody else
+// who has no box in the frame, before the colours may say whose it is.
+const TK_ALIKE = 0.75, TK_SIM_OVER = 0.06;
 // Two boxes are one thing (sameBox) only if they are of a size: a hiker far behind, seen beside the camera holder's
 // shoulder, has her centre inside his box -- and was thrown away as "him again" for as long as he stood there.
 function boxInside(a, b) {               // how much of the smaller of two boxes lies in the larger (0 ... 1)
@@ -3219,6 +3949,41 @@ function boxInside(a, b) {               // how much of the smaller of two boxes
   const A = dirYP(big.c), B = dirYP(small.c), dx = wrap180(B[0] - A[0]) * Math.cos(A[1] * D2R), dy = B[1] - A[1];
   const ix = Math.min(big.angW / 2, dx + small.angW / 2) - Math.max(-big.angW / 2, dx - small.angW / 2), iy = Math.min(big.angH / 2, dy + small.angH / 2) - Math.max(-big.angH / 2, dy - small.angH / 2);
   return ix > 0 && iy > 0 ? ix * iy / Math.max(1e-6, small.angW * small.angH) : 0;
+}
+// How much of the smaller of two outlines lies in the larger (0 ... 1; null where one of them has none).  Two boxes
+// of one person -- the upper half and the whole -- have outlines that lie in each other; somebody standing behind
+// has an outline of their own, beside it.  (By boxes, "of a size" kept a second path from being started on the
+// upper half of somebody -- unless the halves differed by more than three times in area: in a line of eight people
+// in the same suits, the nearest one was given a second path that way, it took her boxes, and her first path went
+// on with the next person in the line.)
+function lineInside(pa, pb) {
+  if (!pa || !pb || pa.length < 3 || pb.length < 3) return null;
+  const y0 = pa[0][0], p0 = pa[0][1], c = Math.cos(p0 * D2R), flat = pl => pl.map(q => [wrap180(q[0] - y0) * c, q[1] - p0]);
+  const area = pl => { let a = 0; for (let i = 0, j = pl.length - 1; i < pl.length; j = i++) a += (pl[j][0] - pl[i][0]) * (pl[j][1] + pl[i][1]); return Math.abs(a) / 2; };
+  const has = (pl, x, y) => { let k = false; for (let i = 0, j = pl.length - 1; i < pl.length; j = i++) if ((pl[i][1] > y) !== (pl[j][1] > y) && x < (pl[j][0] - pl[i][0]) * (y - pl[i][1]) / (pl[j][1] - pl[i][1]) + pl[i][0]) k = !k; return k; };
+  let A = flat(pa), B = flat(pb); if (area(A) > area(B)) [A, B] = [B, A];
+  let x0 = 1e9, x1 = -1e9, y1 = -1e9, yy0 = 1e9; for (const q of A) { x0 = Math.min(x0, q[0]); x1 = Math.max(x1, q[0]); yy0 = Math.min(yy0, q[1]); y1 = Math.max(y1, q[1]); }
+  let inA = 0, both = 0; const n = 20;
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) { const x = x0 + (i + 0.5) / n * (x1 - x0), y = yy0 + (j + 0.5) / n * (y1 - yy0); if (has(A, x, y)) { inA++; if (has(B, x, y)) both++; } }
+  return inA >= 8 ? both / inA : null;
+}
+const LINE_SAME = 0.6;                   // of the smaller outline inside the larger: one thing
+const lineArea = pl => { const y0 = pl[0][0], c = Math.cos(pl[0][1] * D2R); let a = 0; for (let i = 0, j = pl.length - 1; i < pl.length; j = i++) a += (wrap180(pl[j][0] - y0) - wrap180(pl[i][0] - y0)) * c * (pl[j][1] + pl[i][1]); return Math.abs(a) / 2; };      // square degrees
+function lineHas(pl, yp) {               // does a direction lie inside an outline?
+  const y0 = pl[0][0], c = Math.cos(pl[0][1] * D2R), x = wrap180(yp[0] - y0) * c, y = yp[1]; let k = false;
+  for (let i = 0, j = pl.length - 1; i < pl.length; j = i++) { const xi = wrap180(pl[i][0] - y0) * c, xj = wrap180(pl[j][0] - y0) * c; if ((pl[i][1] > y) !== (pl[j][1] > y) && x < (xj - xi) * (y - pl[i][1]) / (pl[j][1] - pl[i][1]) + xi) k = !k; }
+  return k;
+}
+function lineBox(rings) {                // the box around outlines: its middle [yaw, pitch], its width and height in degrees
+  const y0 = rings[0][0][0]; let a = 1e9, b = -1e9, lo = 1e9, hi = -1e9;
+  for (const r of rings) for (const q of r) { const x = wrap180(q[0] - y0); a = Math.min(a, x); b = Math.max(b, x); lo = Math.min(lo, q[1]); hi = Math.max(hi, q[1]); }
+  const pc = (lo + hi) / 2; return {c: [wrap180(y0 + (a + b) / 2), pc], w: Math.max(0.2, (b - a) * Math.cos(pc * D2R)), h: Math.max(0.2, hi - lo)};
+}
+function boxIoU(A, B) {                  // two of the detector's boxes: intersection over union, on the sphere around the first
+  const a = dirYP(A.c), b = dirYP(B.c), dx = wrap180(b[0] - a[0]) * Math.cos(a[1] * D2R), dy = b[1] - a[1];
+  const ix = Math.min(A.angW / 2, dx + B.angW / 2) - Math.max(-A.angW / 2, dx - B.angW / 2), iy = Math.min(A.angH / 2, dy + B.angH / 2) - Math.max(-A.angH / 2, dy - B.angH / 2);
+  if (ix <= 0 || iy <= 0) return 0;
+  const inter = ix * iy; return inter / (A.angW * A.angH + B.angW * B.angH - inter);
 }
 const twinBox = (a, b) => { const r = (a.h.angW * a.h.angH) / Math.max(1e-6, b.h.angW * b.h.angH); return r < 3 && r > 1 / 3 && sameBox(a, b); };
 let detLooks = false, detTap = null, detTexStill = false, shotScan = null;
@@ -3228,13 +3993,14 @@ const median = a => { const s = a.slice().sort((x, y) => x - y), n = s.length; r
 // The colours of what a box holds, from the view it was found in (detBuf still holds that view): of a person the
 // trunk, of anything else the middle.  Two histograms: the colours as they are, and the colours without their
 // brightness (somebody walks from the sun into the shade).
-function boxLook(h) {
-  const person = h.cls === 'person', fx = person ? 0.28 : 0.2, fy0 = person ? 0.18 : 0.2, fy1 = person ? 0.56 : 0.8;
-  const x0 = h.x + fx * h.bw, xs = (1 - 2 * fx) * h.bw, y0 = h.y + fy0 * h.bh, ys = (fy1 - fy0) * h.bh;
+function boxLook(h, buf, size) {           // buf, size: the view's pixels as WebGL read them (rows bottom first); the page's detector's view if left out
+  buf = buf || detBuf; size = size || DET_SZ;
+  const person = h.cls === 'person', fx = person ? 0.28 : 0.2, fy0 = person ? 0.18 : 0.2, fy1 = person ? 0.56 : 0.8, k = size / DET_SZ;
+  const x0 = (h.x + fx * h.bw) * k, xs = (1 - 2 * fx) * h.bw * k, y0 = (h.y + fy0 * h.bh) * k, ys = (fy1 - fy0) * h.bh * k;
   const nx = clamp(Math.round(xs / 2), 3, 16), ny = clamp(Math.round(ys / 2), 3, 16), rgb = new Float32Array(216), ch = new Float32Array(100);
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
-    const x = clamp(Math.round(x0 + (i + 0.5) / nx * xs), 0, DET_SZ - 1), y = clamp(Math.round(y0 + (j + 0.5) / ny * ys), 0, DET_SZ - 1);
-    const o = ((DET_SZ - 1 - y) * DET_SZ + x) * 4, r = detBuf[o], g = detBuf[o + 1], b = detBuf[o + 2];
+    const x = clamp(Math.round(x0 + (i + 0.5) / nx * xs), 0, size - 1), y = clamp(Math.round(y0 + (j + 0.5) / ny * ys), 0, size - 1);
+    const o = ((size - 1 - y) * size + x) * 4, r = buf[o], g = buf[o + 1], b = buf[o + 2];
     const fr = r / 255 * 5, fg = g / 255 * 5, fb = b / 255 * 5, r0 = Math.min(4, Math.floor(fr)), g0 = Math.min(4, Math.floor(fg)), b0 = Math.min(4, Math.floor(fb)), ar = fr - r0, ag = fg - g0, ab = fb - b0;
     for (let c = 0; c < 8; c++) rgb[(r0 + (c & 1)) * 36 + (g0 + ((c >> 1) & 1)) * 6 + b0 + (c >> 2)] += ((c & 1) ? ar : 1 - ar) * ((c & 2) ? ag : 1 - ag) * ((c & 4) ? ab : 1 - ab);
     const s = r + g + b + 30, u = clamp(((r - g) / s * 1.6 + 0.5) * 9, 0, 8.999), v = clamp(((b - 0.5 * (r + g)) / s * 1.6 + 0.5) * 9, 0, 8.999), u0 = Math.floor(u), v0 = Math.floor(v), au = u - u0, av = v - v0;
@@ -3249,7 +4015,7 @@ const lookMix = (a, b, k) => ({rgb: a.rgb.map((v, i) => (1 - k) * v + k * b.rgb[
 const lookMean = ls => { ls = ls.filter(Boolean); if (!ls.length) return null; let m = ls[0]; for (let i = 1; i < ls.length; i++) m = lookMix(m, ls[i], 1 / (i + 1)); return m; };
 function boxDet(h, i, t) {               // a box of the detector as a sighting: where to aim, its top, its size
   const cx = h.x + 0.5 * h.bw, aim = dirYP(h.toW(cx, h.y + (h.cls === 'person' ? 0.40 : 0.50) * h.bh)), top = dirYP(h.toW(cx, h.y));
-  return {i, t, cls: h.cls, sc: h.sc, yaw: aim[0], pitch: aim[1], top, head: dirYP(h.toW(cx, h.y + 0.14 * h.bh)), angW: h.angW, angH: h.angH, look: h.look, h, tr: null, under: 0,
+  return {i, t, cls: h.cls, sc: h.sc, yaw: aim[0], pitch: aim[1], top, head: dirYP(h.toW(cx, h.y + 0.14 * h.bh)), angW: h.angW, angH: h.angH, look: h.look, poly: h.poly || null, h, tr: null, under: 0,
           cut: h.x < 6 || h.y < 6 || h.x + h.bw > DET_SZ - 6 || h.y + h.bh > DET_SZ - 6};
 }
 
@@ -3274,7 +4040,7 @@ async function shotFrames(sh) {
       for (let a = 0; a < keys.length; a += PART) parts.push([keys[a], keys[Math.min(keys.length, a + PART) - 1]]);
       const load = k => stripPart(parts[k][0], parts[k][1], every);
       const first = await load(0).catch(() => null);         // cannot be stitched after all: the preview's frames
-      if (first && first.length) return {sharp: true, times: keys, get: async (i, dir) => {
+      if (first && first.length) return {sharp: true, times: keys, every, get: async (i, dir) => {
         const k = Math.floor(i / PART), nx = k + (dir < 0 ? -1 : 1);
         if (nx >= 0 && nx < parts.length) load(nx).catch(() => 0);
         const es = await load(k); return es.find(e => Math.abs(e.t - keys[i]) < 0.02) || null;
@@ -3286,7 +4052,7 @@ async function shotFrames(sh) {
   return {sharp: false, times: es.map(e => e.t), get: async i => es[i] || null};
 }
 function showBitmap(bm, sharp) {             // a frame into the texture the detector's views are cut from
-  if (!detTarget) { detTarget = mkTarget(DET_SZ, DET_SZ); detTex = mkTex(); detBuf = new Uint8Array(DET_SZ * DET_SZ * 4); detCanvas = document.createElement('canvas'); detCanvas.width = detCanvas.height = DET_SZ; }
+  ensureDetTargets();
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, detTex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bm);
   bindTex(0, tex); detTexStill = !!sharp;
@@ -3313,40 +4079,101 @@ function trkPredict(tr, t) {
   const k = Math.min(dt, 3);
   return [wrap180(last.yaw + st.v[0] * k), clamp(last.pitch + st.v[1] * k, -85, 85)];
 }
-function trkSize(tr, d, dt) {             // is the box of the path's size?  -> how far off (log), null: no
+function trkSize(tr, d, dt, both) {       // is the box of the path's size?  -> how far off (log), null: no
   const rh = Math.log(Math.max(1, d.angH) / Math.max(1, tr.size)), rw = Math.log(Math.max(0.5, d.angW) / Math.max(0.5, tr.wid)), lim = Math.min(1.0, 0.5 + 0.08 * dt);
   if (d.cut ? Math.min(rh, rw) > lim : Math.min(Math.abs(rh), Math.abs(rw)) > lim) return null;
+  // both: as tall *and* as wide (a box that is not a path's plain next step: a man 9 x 20 degrees was "found again" for
+  // a woman of 22 x 37, his height within the allowance 2.7 s after she was lost and his width not asked about)
+  if (both && !d.cut && Math.max(Math.abs(rh), Math.abs(rw)) > lim) return null;
   return Math.min(Math.abs(rh), Math.abs(rw));
 }
+// What a path is called is voted from its sightings as it goes -- "person" as soon as three tenths of the score says
+// so, as at the end -- and a name that carries a fifth of the score so far is one of its names too: somebody seen
+// from above is "person", "dog", "bear" and "cat" in turn, and a path that began on a "dog" box of her was looked for
+// among dogs once it was lost.  A name it was surely called twice (0.5) is one of its names as well: marked where she
+// was "dog", she had been "person" at 0.89 and 0.86 and a tenth short of a fifth of the score.
+const trkVote = names => { let tot = 0, top = null; for (const k in names) { tot += names[k]; if (top === null || names[k] > names[top]) top = k; } return (names.person || 0) >= 0.3 * tot ? 'person' : top; };
+const trkNamed = (tr, cls) => { if (cls === tr.cls || (tr.sureAs && tr.sureAs[cls] >= 2)) return true; const n = tr.names; if (!n) return false; let tot = 0; for (const k in n) tot += n[k]; return (n[cls] || 0) >= 0.2 * tot; };
+const oneBox = (a, b) => sameBox({h: a.h, cls: ''}, {h: b.h, cls: ''});       // the same box, whatever the two are called
 // Does a sighting fit a path?  Place (within what the thing can have moved), size, colours; a faint box has to
 // look more like it than a sure one.  back: the path was lost and is looked for again, anywhere it can have got to.
-function trkFit(tr, d, t, back) {
-  if (d.cls !== tr.cls || d.tr || (d.no && d.no.includes(tr))) return null;
-  const st = tr.st, dt = Math.abs(t - st.last.t), to = tr.holder && !d.holder ? d.head : [d.yaw, d.pitch], dist = angDistDeg(st.p[0], st.p[1], to[0], to[1]);
-  if (tr.holder) return d.angH >= 14 && dist <= 30 ? {cost: dist / 30 - d.sc, dist, sim: 1} : null;
+function trkFit(tr, d, t, back, plain) {
+  if (d.tr || (d.no && d.no.includes(tr))) return null;
+  // Another name on the path's own box is the same thing misnamed: a woman walking in front of the camera, seen from
+  // above and behind (dark hair, dark jacket), was "person" at 0.69, then "dog" at 0.71 and "bear" at 0.52, the box on
+  // her every time -- and her path, which only took boxes of its own name, ended after four seconds.  So the name
+  // does not count where a box is the path's plain next step; anywhere else it still has to be the path's.
+  const named = trkNamed(tr, d.cls);
+  const st = tr.st, dt = Math.abs(t - st.last.t), to = tr.holder && !d.holder ? d.head : [d.yaw, d.pitch];
+  // The holder: any tall box where the holder is in the camera's own picture -- the one that looks most like them,
+  // whole rather than cut.  (By place and score alone, a piece of the holder cut by the view's edge was taken, the
+  // whole of him was followed as "somebody else", and at the next frame the holder's path took the box of the woman
+  // standing next to him.)
+  // d.grip (set with the finder): the box holds the camera's handle, or lies at it -- as the holder's boxes do
+  // (detectFrame).  The holder's path takes no other box, and is given its box first (assign); a box at the handle
+  // that lies in the holder's box, or any such box while the holder has none, is the holder's and no other path's
+  // (d.hold) -- not every box at the handle: somebody who walks under a camera held up on a stick is at the handle
+  // too, and a woman's own box was refused her there while a piece of the holder beside it was not.  Before that:
+  // without that a woman's path took the holder's box in every frame in which she had none of her own (once for the
+  // rest of the shot), and the holder's path took hers when he had none.
+  if (tr.holder ? d.grip === false : d.hold && !(2 * (tr.grips || 0) > tr.obs.length)) return null;
+  if (tr.holder) {
+    // (not a faint box: one of 0.07, cut by the view, 29 degrees off was taken in the second frame, the holder's place
+    // was wrong from then on, and nobody held his boxes when the woman next to him was followed)
+    const dist = angDistDeg(st.p[0], st.p[1], to[0], to[1]); if (d.angH < 14 || dist > 30 || d.sc < 0.2) return null;
+    const sim = tr.look0 && d.look ? Math.max(lookSim(tr.look0, d.look), lookSim(tr.lookA, d.look)) : 1;
+    return {cost: dist / 30 - d.sc + 1.2 * (1 - sim) + (d.cut ? 0.25 : 0), dist, sim};
+  }
+  // How far from where it should be: from the stretch between where it was and where it would be had it kept moving.
+  // Somebody near the camera stops and starts (she walked up to him at 28 degrees a second and stood still: two frames
+  // later her path expected her 27 degrees further on and gave her up).
+  let dist = 1e9;
+  if (st.c) dist = angDistDeg(st.p[0], st.p[1], to[0], to[1]);       // followed there through the frames in between (carry): that is the place
+  else { const dy = wrap180(st.p[0] - st.last.yaw), dp = st.p[1] - st.last.pitch; for (let k = 0; k <= 4; k++) dist = Math.min(dist, angDistDeg(st.last.yaw + dy * k / 4, clamp(st.last.pitch + dp * k / 4, -89, 89), to[0], to[1])); }
   if (dist > st.g) return null;
+  // How far beside its expected place a path's plain next step may lie: seven tenths of the thing's size -- but where
+  // somebody who looks like it is that near (tr.crowd, set in assign), six tenths of its width: in a line of people in
+  // the same suits the nearest one's path took the next one's box, 14 degrees off, in every frame in which the finder
+  // had no box of her (her own boxes lay 1-7 degrees from where she was expected, she is 20 degrees wide and 41 tall).
+  // There a box that is no plain next step is nobody's: neither colours nor place can say whose.
+  const near = tr.crowd ? Math.max(3, 0.6 * tr.wid) : Math.max(2.5, 0.7 * Math.max(tr.size, tr.wid));
+  if (!named && (back || st.miss > 1 || dist > near)) return null;
   // a faint box only where the path's own box should be, and only while the path is fresh (a hiker's path went on
   // to a rock face 12 degrees away on boxes of 0.2 and 0.09 after the hiker behind her had covered her)
   const faint = d.sc < TK_HI;
-  if (faint && !back && (st.miss > 1 || dist > Math.max(2.5, 0.7 * Math.max(tr.size, tr.wid)))) return null;
+  if (faint && !back && (st.miss > 1 || dist > near)) return null;
   // the size: height or width as before, give or take.  A box the view's edge cut can only be too small -- one that
   // is larger all the same is somebody nearer (the camera holder's face in a view of hikers far behind)
-  const rs = trkSize(tr, d, dt); if (rs === null) return null;
+  const rs = trkSize(tr, d, dt, back || st.miss > 1); if (rs === null) return null;
   // A small box inside the box of somebody much nearer is a part of them, or lies behind them: a hiker in blue who
   // had gone out of sight was "found again" on the camera holder's light-blue shirt, by its colours.  Only a sure box
   // right where a fresh path expects its own counts there (she walks past his shoulder).
-  if (d.under > 22 && d.under > 1.8 * tr.size && (back || faint || st.miss > 1 || dist > Math.max(2.5, 0.7 * Math.max(tr.size, tr.wid)))) return null;
+  if (d.under > 22 && d.under > 1.8 * tr.size && (back || faint || st.miss > 1 || dist > near)) return null;
   const sim = Math.max(lookSim(tr.look0, d.look), lookSim(tr.lookA, d.look));
-  const step1 = st.miss <= 1 && dist <= Math.max(2.5, 0.7 * Math.max(tr.size, tr.wid));       // the path's plain next step
-  if (sim < (back ? TK_SIM_BACK : faint ? TK_SIM_WEAK : step1 ? TK_SIM_NEAR : TK_SIM_AFTER)) return null;
+  const step1 = st.miss <= 1 && dist <= near;       // the path's plain next step
+  // (faint and under another name at once -- "cat 0.15" on the same woman, right under the camera: only if it looks much like the path)
+  if (sim < (back ? TK_SIM_BACK : faint && !named ? TK_SIM_ODD : faint || !named ? TK_SIM_WEAK : step1 ? TK_SIM_NEAR : TK_SIM_AFTER)) return null;
+  // plain: the plain next steps are given out first (assign), and a box that is not one -- beside where it was
+  // expected, after a gap, found again -- only then: by that time whoever has a box in this frame has it.  If somebody
+  // else who has none can have got here, is of the size, and looks as much like the box, the colours cannot say whose
+  // it is, and it stays nobody's: the path ends there and whoever it is gets a new one from the rings.
+  if (plain !== undefined && plain !== step1) return null;
+  if (tr.crowd && (back || !step1)) return null;
+  if (!step1 || back) for (const x of tr.peers || []) {
+    const xs = x.st; if (!xs || xs.done || xs.hit || x.dead || !xs.p) continue;
+    if (Math.max(lookSim(x.look0, d.look), lookSim(x.lookA, d.look)) < sim - TK_SIM_OVER) continue;
+    if (angDistDeg(xs.p[0], xs.p[1], d.yaw, d.pitch) <= xs.g && trkSize(x, d, Math.abs(t - xs.last.t)) !== null) return null;
+  }
   if (back) return {cost: -sim + 0.25 * dist / st.g, dist, sim};
+  // (somebody about looks like this path: then the place and the size say whose box it is, the colours next to nothing)
+  if ((tr.rival || 0) >= TK_ALIKE) return {cost: dist / near + 0.25 * (1 - sim) + rs - 0.2 * Math.min(d.sc, 0.6), dist, sim};
   return {cost: dist / st.g + 1.2 * (1 - sim) + 0.5 * rs - 0.4 * Math.min(d.sc, 0.6), dist, sim};
 }
 
 // opt.seed {t, yaw, pitch, rad}: follow the one thing there, forward and backward (null: nothing the detector knows).
 // Without a seed: everybody and everything the rings find anywhere in the shot.
 async function trackEngine(sh, opt) {
-  const det = opt.det, job = opt.job, say = opt.say || (() => 0), t00 = performance.now();
+  const det = opt.det, fin = !!opt.fin, job = opt.job, say = opt.say || (() => 0), t00 = performance.now();
   const F = await shotFrames(sh), N = F.times.length;
   if (N < 2) return null;
   const gapT = (F.times[N - 1] - F.times[0]) / (N - 1), tracks = [], log = [], at = F.times.map(() => []), stat = {views: 0, decode: 0, frames: 0, sharp: F.sharp};
@@ -3372,20 +4199,36 @@ async function trackEngine(sh, opt) {
   const whole = h => !(h.bw > 0.85 * DET_SZ && h.bh > 0.85 * DET_SZ);            // "the whole view is one": says nothing
   let bigs = [];                           // the frame's boxes of people near the camera, those that fill a view among them
   const sift = (hs, i) => { const out = []; for (const h of hs) { const d = boxDet(h, i, F.times[i]); if (h.cls === 'person' && h.sc >= TK_HI && (h.angH > 22 || !whole(h))) bigs.push(d); if (whole(h)) out.push(d); } return out; };
-  const lookAt = (i, yaw, pitch, fov) => { stat.views++; return sift(detectTile(det, 'detTex', F.times[i], yaw, pitch, fov), i); };
-  const pour = (pool, ds) => { for (const d of ds) { const k = pool.findIndex(p => p.cls === d.cls && twinBox(p, d)); if (k < 0) pool.push(d); else if (!pool[k].tr && (pool[k].cut && !d.cut || (pool[k].cut === d.cut && d.sc > pool[k].sc))) pool[k] = d; } };
+  // views are looked at by the finder when it is there (several in one request), else by the detector in the page
+  const lookMany = async (i, vs) => {
+    stat.views += vs.length;
+    if (!fin) return vs.map(v => sift(detectTile(det, 'detTex', F.times[i], v[0], v[1], v[2]), i));
+    const out = new Array(vs.length);
+    for (const wide of [false, true]) {          // the narrow views in one request, the wide ones in another
+      const idx = vs.map((v, k) => k).filter(k => (vs[k][2] >= FIN_WIDE) === wide); if (!idx.length) continue;
+      (await findTiles('detTex', F.times[i], idx.map(k => vs[k]), wide ? S.finder.size : FIN_NEAR_PX, DET_HINT)).forEach((hs, j) => { out[idx[j]] = sift(hs, i); });
+    }
+    return out;
+  };
+  const lookAt = async (i, yaw, pitch, fov) => (await lookMany(i, [[yaw, pitch, fov]]))[0];
+  const pour = (pool, ds) => { for (const d of ds) { const k = pool.findIndex(p => (p.cls === d.cls ? twinBox(p, d) : sameBox(p, d))); if (k < 0) pool.push(d); else if (!pool[k].tr && (pool[k].cut && !d.cut || (pool[k].cut === d.cut && d.sc > pool[k].sc))) pool[k] = d; } };
   const cover = pool => { for (const d of pool) { d.under = 0; for (const B of bigs) if (B.h !== d.h && B.angH > 1.5 * d.angH && inBox(B.h, d.h.c, 0)) d.under = Math.max(d.under, B.angH); } };
   const state = (tr, dir) => {
     const o = tr.obs, last = dir > 0 ? o[o.length - 1] : o[0], nxt = dir > 0 ? o[o.length - 2] : o[1];
     let v = [0, 0];
     if (nxt && Math.abs(last.t - nxt.t) < 2.5 * gapT) { const dt = Math.abs(last.t - nxt.t); v = [wrap180(last.yaw - nxt.yaw) / dt, (last.pitch - nxt.pitch) / dt]; }
     const strong = (dir > 0 ? o.slice().reverse() : o).find(x => x.sc >= TK_HI) || last;
+    // (the size it has at the end it goes on from: followed forward to where she stood 54 degrees tall and then taken up
+    // backward from where she was 34, a woman's path allowed its next step anywhere within 38 degrees)
+    const good = o.filter(x => !x.cut && x.sc >= TK_HI), end = dir > 0 ? good.slice(-5) : good.slice(0, 5);
+    if (end.length && !tr.holder) { tr.size = median(end.map(x => x.angH)); tr.wid = median(end.map(x => x.angW)); }
     return {dir, last, v, miss: 0, strong, done: false, hit: null, p: null, g: 0};
   };
   const see = (tr, d, dir) => {
-    d.tr = tr;
+    d.tr = tr; if (d.grip) tr.grips = (tr.grips || 0) + 1;
+    if (!tr.holder) { (tr.names = tr.names || {})[d.cls] = (tr.names[d.cls] || 0) + d.sc; tr.cls = trkVote(tr.names); if (d.sc >= 0.5) (tr.sureAs = tr.sureAs || {})[d.cls] = (tr.sureAs[d.cls] || 0) + 1; }
     if (tr.holder && !d.holder) { d.yaw = d.head[0]; d.pitch = d.head[1]; }
-    const o = {i: d.i, t: d.t, yaw: d.yaw, pitch: d.pitch, top: d.top, sc: d.sc, angW: d.angW, angH: d.angH, cut: d.cut, look: d.look, h: d.h, cls: tr.cls, how: d.how || ''};
+    const o = {i: d.i, t: d.t, yaw: d.yaw, pitch: d.pitch, top: d.top, sc: d.sc, angW: d.angW, angH: d.angH, cut: d.cut, look: d.look, poly: d.poly, h: d.h, cls: tr.cls, said: d.cls, how: d.how || ''};
     if (dir > 0) tr.obs.push(o); else tr.obs.unshift(o);
     at[d.i].push({tr, o});
     const st = tr.st;
@@ -3408,18 +4251,94 @@ async function trackEngine(sh, opt) {
       else tr.lookA = lookMix(tr.lookA, o.look, 0.25);
     }
   };
-  const start = (d, dir) => { const tr = {id: tracks.length, cls: d.cls, holder: !!d.holder, obs: [], look0: null, lookA: null, sure: false, size: d.angH, wid: d.angW, st: null, dead: false}; tracks.push(tr); see(tr, d, dir); tr.st = state(tr, dir); return tr; };
+  const start = (d, dir) => { const tr = {id: tracks.length, cls: d.cls, holder: !!d.holder, obs: [], look0: null, lookA: null, sure: false, size: d.angH, wid: d.angW, st: null, dead: false}; tracks.push(tr); if (fin && d.grip === undefined) d.grip = grip(d, d.t); see(tr, d, dir); tr.st = state(tr, dir); return tr; };
+  // Between two key frames (carry).  Where people look alike, a path can only be told from its neighbour's by where
+  // its box is -- and from one key frame to the next, 0.67 s, a person moves half the width of their box in the
+  // middle and more than the whole width one time in ten: the next person in a line is then as good a "next step"
+  // as the person.  So for a path that has a look-alike within reach (tr.crowd), and is large enough to be seen in
+  // the preview (MID_MIN), the box is followed through the preview's frames in between, every fourth (0.13 s: a tenth
+  // of a width a frame), by how much each frame's box lies on the last one, as trackers that work on every frame of a
+  // video do.  It arrives at the next key frame with the place its box should have there (st.c), and the narrow
+  // allowance for the next step (trkFit) is then safe.  Only those paths, only with the finder; a look through a shot
+  // with nobody alike costs nothing more.
+  const MID_MIN = 12, midParts = new Map();
+  const midFrames = async (ta, tb) => {
+    const ka = F.times.findIndex(x => Math.abs(x - ta) < 0.02); if (ka < 0) return [];
+    const k0 = ka - (ka % 9);
+    let pr = midParts.get(k0);
+    if (!pr) {
+      pr = fetchProxyFrames(`t0=${F.times[k0].toFixed(4)}&t1=${(F.times[Math.min(N - 1, k0 + 9)] + 0.5 / S.fps).toFixed(4)}&fps=${(S.fps / 4).toFixed(3)}&w=1664`).catch(() => []);
+      midParts.set(k0, pr); if (midParts.size > 3) midParts.delete(midParts.keys().next().value);
+    }
+    return (await pr).filter(e => e.t > ta + 0.02 && e.t < tb - 0.02);
+  };
+  const carry = async (cs, i, j) => {
+    for (const tr of cs) tr.st.c = null;
+    if (!fin || !cs.length || F.every > 1 || !F.sharp) return;
+    const ta = Math.min(F.times[i], F.times[j]), tb = Math.max(F.times[i], F.times[j]); if (tb - ta > 1.2) return;
+    let es = await midFrames(ta, tb); if (!es.length) return;
+    if (j < i) es = es.slice().reverse();
+    const cur = new Map(cs.map(tr => [tr, {box: tr.st.last.h, miss: 0}]));
+    for (const e of es) {
+      if (job.stop) return;
+      const on = cs.filter(tr => cur.get(tr)); if (!on.length) break;
+      const bm = await createImageBitmap(new Blob([e.bytes], {type: 'image/jpeg'})).catch(() => null); if (!bm) continue;
+      if (!aheadTex) aheadTex = mkTex();
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, aheadTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bm); bindTex(0, tex); bm.close();
+      const views = on.map(tr => { const b = cur.get(tr).box, c = dirYP(b.c); return [c[0], clamp(c[1], -82, 82), clamp(2.4 * Math.max(b.angW, b.angH), 22, 100)]; });
+      const sets = await findTiles('ahead', e.t, views, FIN_NEAR_PX); stat.views += views.length; stat.mid = (stat.mid || 0) + 1;
+      // each path the box that lies most on its last one and is of its size; a box goes to one path
+      const pairs = [];
+      on.forEach((tr, k) => { const b = cur.get(tr).box; for (const x of sets[k]) {
+        if (x.sc < DET_HINT) continue;
+        const cut = x.x < 6 || x.y < 6 || x.x + x.bw > DET_SZ - 6 || x.y + x.bh > DET_SZ - 6, rw = Math.log(x.angW / b.angW), rh = Math.log(x.angH / b.angH);
+        if (cut ? Math.max(rw, rh) > 0.35 : Math.max(Math.abs(rw), Math.abs(rh)) > 0.35) continue;
+        const u = boxIoU(b, x); if (u >= (cut ? 0.2 : 0.35)) pairs.push({tr, x, u, cut});
+      } });
+      pairs.sort((p, q) => q.u - p.u);
+      const got = new Set(), used = [];
+      for (const p of pairs) { if (got.has(p.tr) || used.some(y => boxIoU(y, p.x) > 0.6)) continue; got.add(p.tr); used.push(p.x); const c = cur.get(p.tr); c.miss = 0; if (!p.cut) c.box = p.x; }
+      for (const tr of on) if (!got.has(tr) && ++cur.get(tr).miss > 1) cur.set(tr, null);
+    }
+    for (const tr of cs) { const c = cur.get(tr); if (c && c.box !== tr.st.last.h) { const b = c.box, aim = dirYP(b.toW(b.x + 0.5 * b.bw, b.y + (b.cls === 'person' ? 0.40 : 0.50) * b.bh)); tr.st.c = {yaw: aim[0], pitch: aim[1], box: b}; stat.carried = (stat.carried || 0) + 1; } else if (!c) stat.dropped = (stat.dropped || 0) + 1; }
+  };
+  const grip = (d, t) => { const R = rotAt(t), g = [-R[3], -R[4], -R[5]]; return inBox(d.h, g, 0.15) || Math.acos(clamp(d.h.c[0] * g[0] + d.h.c[1] * g[1] + d.h.c[2] * g[2], -1, 1)) / D2R - 0.5 * Math.max(d.angW, d.angH) <= HOLD_OFF; };
+  // the holder's box in the frame of time t: what the holder's path was just given, or has there from an earlier pass
+  const holderBox = t => { const hh = tracks.find(tr => tr.holder && !tr.dead && tr.st && tr.st.hit), k = F.times.indexOf(t), was = !hh && k >= 0 ? at[k].find(x => x.tr.holder && !x.tr.dead) : null; return hh ? hh.st.hit : was ? was.o : null; };
+  const held = (x, t) => { if (!fin || !(x.grip === undefined ? grip(x, t) : x.grip)) return false; const H = holderBox(t); return !H || x === H || boxInside(x, H) >= 0.5; };
   const assign = (trs, pool, t, back) => {
-    const pairs = []; cover(pool);
-    for (const tr of trs) for (const d of pool) { const f = trkFit(tr, d, t, back); if (f) pairs.push({tr, d, f}); }
-    pairs.sort((a, b) => a.f.cost - b.f.cost);
-    for (const p of pairs) if (!p.tr.st.hit && !p.d.tr) { p.tr.st.hit = p.d; p.d.tr = p.tr; p.d.fit = p.f; p.d.how = back ? 'back' : p.d.how; }
+    cover(pool);
+    if (fin) for (const d of pool) if (d.grip === undefined) d.grip = grip(d, t);
+    if (!back) {                           // whoever holds the camera first
+      const pairs = [];
+      for (const tr of trs) if (tr.holder && !tr.st.hit) for (const d of pool) { if (d.tr) continue; const f = trkFit(tr, d, t, false); if (f) pairs.push({tr, d, f}); }
+      pairs.sort((a, b) => a.f.cost - b.f.cost);
+      for (const p of pairs) if (!p.tr.st.hit && !p.d.tr) { p.tr.st.hit = p.d; p.d.tr = p.tr; p.d.fit = p.f; }
+    }
+    for (const d of pool) d.hold = held(d, t);
+    // who looks like whom (the holder apart: the holder's boxes are told by the handle)
+    const folk = tracks.filter(x => !x.dead && !x.holder && x.lookA && x.obs.length && x.obs[0].t - TK_LINK_S <= t && t <= x.obs[x.obs.length - 1].t + TK_LINK_S);
+    for (const tr of trs) {
+      tr.peers = folk.filter(x => x !== tr && x.st && !x.side); tr.rival = tr.holder || !tr.lookA ? 0 : Math.max(0, ...folk.filter(x => x !== tr).map(x => lookSim(tr.lookA, x.lookA)));
+      // crowd: somebody who looks like this path is expected within its usual reach (or was last seen there) -- for a
+      // path that can be followed between key frames (carry); a smaller one would only be cut into pieces by the narrow
+      // allowance (two hikers 8-10 degrees tall who walk together came out as three pieces, differently divided)
+      const R = Math.max(2.5, 0.7 * Math.max(tr.size, tr.wid)), P = tr.st.p;
+      tr.crowd = !tr.holder && !!tr.lookA && !!P && Math.max(tr.size, tr.wid) >= MID_MIN && folk.some(x => x !== tr && lookSim(tr.lookA, x.lookA) >= TK_ALIKE && (() => { const q = x.st && x.st.p ? x.st.p : (() => { let b = x.obs[0]; for (const o of x.obs) if (Math.abs(o.t - t) < Math.abs(b.t - t)) b = o; return Math.abs(b.t - t) <= 2 ? [b.yaw, b.pitch] : null; })(); return q && angDistDeg(q[0], q[1], P[0], P[1]) <= R + 0.5 * Math.max(x.size, x.wid); })());
+    }
+    for (const plain of back ? [undefined] : [true, false]) {
+      const pairs = [];
+      for (const tr of trs) if (!tr.st.hit) for (const d of pool) { if (d.tr) continue; const f = trkFit(tr, d, t, back, plain); if (f) pairs.push({tr, d, f}); }
+      pairs.sort((a, b) => a.f.cost - b.f.cost);
+      for (const p of pairs) if (!p.tr.st.hit && !p.d.tr) { p.tr.st.hit = p.d; p.d.tr = p.tr; p.d.fit = p.f; p.d.how = back ? 'back' : p.d.how; }
+    }
   };
   const join = (a, b, why) => {            // b is a's continuation
     const end = a.obs[a.obs.length - 1].i, more = b.obs.filter(x => x.i > end);
     log.push({joined: [a.id, b.id], why, t: +(more.length ? more[0].t : 0).toFixed(2)});
     a.obs = a.obs.concat(more); b.dead = true; if (b.st) b.st.done = true;
     if (b.holder) a.holder = true;           // followed backward into somebody who turns out to hold the camera
+    if (b.names && !a.holder) { a.names = a.names || {}; for (const k in b.names) a.names[k] = (a.names[k] || 0) + b.names[k]; a.cls = trkVote(a.names); a.sureAs = a.sureAs || {}; for (const k in b.sureAs || {}) a.sureAs[k] = (a.sureAs[k] || 0) + b.sureAs[k]; }
     for (const fr of at) for (const x of fr) if (x.tr === b) x.tr = a;
     if (a.lookA && b.lookA) a.lookA = lookMix(a.lookA, b.lookA, 0.5);
     if (!a.look0) a.look0 = b.look0;
@@ -3429,10 +4348,16 @@ async function trackEngine(sh, opt) {
     if (!await show(i, dir)) return;
     const t = F.times[i], pool = [], views = [], entry = {i, t: +t.toFixed(2), dir, hits: [], miss: [], born: []};
     log.push(entry); bigs = [];
-    const view = (yaw, pitch, fov) => { pitch = clamp(pitch, -82, 82); views.push([yaw, pitch, fov]); const ds = lookAt(i, yaw, pitch, fov); pour(pool, ds); return ds; };
-    const seen = (p, fov) => views.some(v => v[2] >= 0.7 * fov && v[2] <= 1.7 * fov && angDistDeg(v[0], v[1], p[0], p[1]) < 0.2 * v[2]);
+    const viewAll = async vs => { if (!vs.length) return; vs.forEach(v => views.push(v)); (await lookMany(i, vs)).forEach(ds => pour(pool, ds)); };
+    const holds = (v, p, fov) => v[2] >= 0.7 * fov && v[2] <= 1.7 * fov && angDistDeg(v[0], v[1], p[0], p[1]) < 0.2 * v[2];
+    const seen = (p, fov) => views.some(v => holds(v, p, fov));
+    // a view around p, unless one that was looked through (or is asked for in the same go) holds the place already
+    const want = (q, p, fov, pitch) => { if (!seen(p, fov) && !q.some(v => holds(v, p, fov))) q.push([p[0], clamp(pitch === undefined ? p[1] : pitch, -82, 82), fov]); };
     const live = trs.filter(tr => !tr.dead && !tr.st.done);
-    for (const tr of live) { const st = tr.st; st.p = trkPredict(tr, t); st.g = trkGate(tr, Math.abs(t - st.last.t)); st.hit = null; }
+    { const cs = i - dir >= 0 && i - dir < N ? live.filter(tr => tr.crowd && !tr.holder && !tr.side && tr.st.last.i === i - dir && tr.st.last.h && Math.max(tr.size, tr.wid) >= MID_MIN) : [];
+      for (const tr of live) if (!cs.includes(tr)) tr.st.c = null;
+      await carry(cs, i - dir, i); }
+    for (const tr of live) { const st = tr.st; st.p = st.c ? [st.c.yaw, st.c.pitch] : trkPredict(tr, t); st.g = trkGate(tr, Math.abs(t - st.last.t)); st.hit = null; }
     // Its own view for as long as the place is known well enough for one view: by how fast it was moving, not by how
     // fast something of its size could (somebody standing at the top of a stair, covered for a second and a half by
     // an arm in front, was given up at once: 13 degrees tall, so "could be anywhere within 40 degrees")
@@ -3441,32 +4366,49 @@ async function trackEngine(sh, opt) {
     // of their own but keep their own boxes: of two hikers walking together, the one that was marked stays the one.
     const mates = live.filter(tr => tr.side);
     const follow = live.filter(tr => !tr.side && (tr.holder || tr.st.miss < 2 || reach(tr) <= 30));
-    for (const tr of follow) { const p = tr.st.p, fov = trkFov(tr); if (!seen(p, fov)) view(p[0], tr.holder ? p[1] - 14 : p[1], fov); }
+    { const q = []; for (const tr of follow) want(q, tr.st.p, trkFov(tr), tr.holder ? tr.st.p[1] - 14 : undefined); await viewAll(q); }
     for (const x of at[i]) if (!x.tr.dead && x.o.cls === 'person' && x.o.angH > 22 && !live.includes(x.tr)) bigs.push(x.o);     // who is known to stand near the camera in this frame
     if (o2.merge) for (const d of pool) {        // going backward: is this somebody a path already has in this frame?
       const twin = at[i].find(x => !x.tr.dead && x.o.cls === d.cls && twinBox(x.o, d));
       if (twin) { if (twin.tr.obs[twin.tr.obs.length - 1].i > i) d.tr = twin.tr; else d.ends = twin.tr; }
     }
-    assign(follow.concat(mates), pool, t, false);
-    for (const tr of follow) if (!tr.st.hit && !tr.holder) { const fov = clamp(2.0 * trkFov(tr), 34, 75); if (!seen(tr.st.p, fov)) view(tr.st.p[0], tr.st.p[1], fov); }
-    assign(follow.concat(mates).filter(tr => !tr.st.hit), pool, t, false);
+    // What lies mostly inside the holder's box and is a piece of that size -- head and shoulders from another view, the
+    // rest of a box the view cut -- is the holder's and nobody else's (somebody far away seen past his shoulder is
+    // much smaller, and somebody standing next to him is mostly outside).  A path that was just given such a piece
+    // gives it back if the piece is cut and lies beside where the path expected its own box: a woman next to the
+    // holder was given his head and shoulders, 23 degrees from her, in a frame in which the finder had no box of her.
+    // (Tried: the holder's box and its pieces before anybody else's -- with the camera at his face his box holds
+    // everybody near, her box was "a piece of him" for the last three seconds, and her path took the man behind.)
+    const pieces = () => {
+      const hh = live.find(tr => tr.holder && tr.st.hit), H = hh && hh.st.hit; if (!H) return;
+      for (const d of pool) {
+        if (d === H || d.angH < 0.33 * H.angH || boxInside(d, H) < 0.5) continue;
+        if (!d.tr) { if (d.cut || d.angW * d.angH <= H.angW * H.angH) { d.tr = hh; d.part = true; } }
+        else if (!d.tr.holder && d.tr.st && d.tr.st.hit === d && d.cut && d.angH >= 0.5 * H.angH && boxInside(d, H) >= 0.6 && d.fit && d.fit.dist > 0.35 * Math.max(d.tr.size, d.tr.wid)) { d.tr.st.hit = null; d.tr = hh; d.part = true; }
+      }
+    };
+    assign(follow.concat(mates), pool, t, false); pieces();
+    { const q = []; for (const tr of follow) if (!tr.st.hit && !tr.holder) want(q, tr.st.p, clamp(2.0 * trkFov(tr), 34, 75)); await viewAll(q); }
+    assign(follow.concat(mates).filter(tr => !tr.st.hit), pool, t, false); pieces();
     for (const tr of follow) {             // a box the view's edge cut: once more with the whole of it in view
       const d = tr.st.hit; if (!d || !d.cut || tr.holder) continue;
-      const c = dirYP(d.h.c), k = pool.indexOf(d), ds = lookAt(i, c[0], c[1], clamp(3.2 * Math.max(d.angH, d.angW), 16, 64)), w = ds.find(x => !x.cut && x.cls === d.cls && sameBox(x, d) && trkSize(tr, x, Math.abs(t - tr.st.last.t)) !== null);
+      const c = dirYP(d.h.c), k = pool.indexOf(d), ds = await lookAt(i, c[0], c[1], clamp(3.2 * Math.max(d.angH, d.angW), 16, 100)), w = ds.find(x => !x.cut && (x.cls === d.cls || trkNamed(tr, x.cls)) && oneBox(x, d) && x.angH >= 0.8 * d.angH && x.angW >= 0.8 * d.angW && boxInside(x, d) >= 0.7 && !held(x, t) && trkSize(tr, x, Math.abs(t - tr.st.last.t)) !== null);      // the whole of it: no smaller, the cut box inside it, and not the holder's (her cut box became the holder's whole one twice in 370 sightings)
       if (w && k >= 0) { w.tr = tr; w.fit = d.fit; w.ends = d.ends; pool[k] = w; tr.st.hit = w; }
     }
+    pieces();
     let kept = [];
     if (o2.rings) {                        // the rings: who is there at all
       detTap = [];
       // whoever holds the camera is followed already: the four views that look down for them are left out, and what
       // the rings find inside their box is theirs (the pack, an arm), as in detectFrame
       const hh = live.find(tr => tr.holder && tr.st.hit), hb = hh && hh.st.hit.h;
-      const res = await detectFrame(det, 'detTex', t, hb ? DET_RING : DET_RING.concat(DET_LOW), null, {again: F.sharp ? () => true : cls => cls !== 'person', min: () => 0.3, fine: F.sharp, hintOn: true, quick: true, twin: twinBox, job,
-                                    known: r => pool.some(p => p.tr && p.cls === r.cls && twinBox(p, r)) || (hb && (r.cls === 'person' ? r.sc < 0.5 && inBox(hb, r.w, 0.08) : inBox(hb, r.w, 0.35)))});
+      const ring = fin ? FIN_RING : DET_RING;
+      const res = await detectFrame(det, 'detTex', t, hb ? ring : ring.concat(DET_LOW), null, {again: F.sharp ? () => true : cls => cls !== 'person', min: () => 0.3, fine: F.sharp, hintOn: true, quick: true, twin: twinBox, finder: fin, holderBox: hh ? hh.st.hit : null, job,
+                                    known: r => pool.some(p => p.tr && ((p.cls === r.cls ? twinBox(p, r) : sameBox(p, r)) || lineInside(p.poly, r.h.poly) >= LINE_SAME)) || (hb && (r.cls === 'person' ? r.sc < 0.5 && inBox(hb, r.w, 0.08) : inBox(hb, r.w, 0.35)))});
       const taps = detTap; detTap = null; stat.views += taps.length;
       pour(pool, sift([].concat(...taps), i));
       for (const r of res.dets) {
-        let d = pool.find(p => p.h === r.h) || pool.find(p => p.cls === r.cls && twinBox(p, r));
+        let d = pool.find(p => p.h === r.h) || pool.find(p => (p.cls === r.cls ? twinBox(p, r) : sameBox(p, r))) || pool.find(p => p.tr && lineInside(p.poly, r.h.poly) >= LINE_SAME);
         if (!d) { d = boxDet(r.h, i, t); pool.push(d); }
         if (d.tr) continue;
         d.yaw = r.yaw; d.pitch = r.pitch; d.sc = Math.max(d.sc, r.sc); d.holder = !!r.holder; d.how = 'ring'; d.sure = true; kept.push(d);
@@ -3480,11 +4422,14 @@ async function trackEngine(sh, opt) {
     }
     const lost = live.filter(tr => !tr.st.hit && !tr.holder && !tr.side && tr.st.miss >= 1);
     if (o2.search && lost.length) {        // out of sight: look where it can have got to
+      const q = [];
       for (const tr of lost) {
         const st = tr.st, dt = Math.abs(t - st.last.t); if (st.miss < 2 || (dt > 4 && (i & 1))) continue;
-        if (tr.size >= 11) { for (const v of DET_RING) if (Math.abs(wrap180(v[0] - st.p[0])) <= st.g + 40) { const pv = [v[0], Math.abs(st.p[1] - v[1]) > 20 ? clamp(st.p[1], -30, 25) : v[1]]; if (!seen(pv, v[2])) view(pv[0], pv[1], v[2]); } }
-        else for (let y = 0; y < 360; y += 24) if (Math.abs(wrap180(y - st.p[0])) <= st.g + 22) { const pv = [y, clamp(st.p[1], -40, 30)]; if (!seen(pv, 40)) view(pv[0], pv[1], 40); }
+        // wide views for somebody near (and for the finder, which sees small people in them); closer ones else
+        if (fin || tr.size >= 11) { for (const v of fin ? FIN_RING : DET_RING) if (Math.abs(wrap180(v[0] - st.p[0])) <= st.g + 0.55 * v[2]) want(q, [v[0], Math.abs(st.p[1] - v[1]) > 0.27 * v[2] ? clamp(st.p[1], -30, 25) : v[1]], v[2]); }
+        else for (let y = 0; y < 360; y += 24) if (Math.abs(wrap180(y - st.p[0])) <= st.g + 22) want(q, [y, clamp(st.p[1], -40, 30)], 40);
       }
+      await viewAll(q);
     }
     if (lost.length && o2.search) for (let round = 0; round < 3; round++) {
       const need = lost.filter(tr => !tr.st.hit); if (!need.length) break;
@@ -3492,9 +4437,11 @@ async function trackEngine(sh, opt) {
       let again = false;
       for (const tr of need) {             // found again by its colours: a closer view has to agree; if not, the next best
         const d = tr.st.hit; if (!d || d.sure) continue;
-        const c = dirYP(d.h.c), k = pool.indexOf(d), ds = lookAt(i, c[0], c[1], clamp(3.2 * Math.max(d.angH, d.angW), 16, 64)), w = ds.filter(x => x.cls === d.cls && sameBox(x, d)).sort((a, b) => b.sc - a.sc)[0];
+        const c = dirYP(d.h.c), k = pool.indexOf(d), ds = await lookAt(i, c[0], c[1], clamp(3.2 * Math.max(d.angH, d.angW), 16, 64)), w = ds.filter(x => trkNamed(tr, x.cls) && oneBox(x, d)).sort((a, b) => b.sc - a.sc)[0];
         if (w) cover([w]);
-        const ok = w && w.sc >= TK_HI && trkSize(tr, w, Math.abs(t - tr.st.last.t)) !== null && !(w.under > 22 && w.under > 1.8 * tr.size) && Math.max(lookSim(tr.look0, w.look), lookSim(tr.lookA, w.look)) >= TK_SIM_BACK;
+        // (and it is the box that was found, not a larger one around it, nor the holder's: looked at closer, "her box" was the holder's whole one)
+        const ok = w && w.sc >= TK_HI && trkSize(tr, w, Math.abs(t - tr.st.last.t), true) !== null && !(w.under > 22 && w.under > 1.8 * tr.size) && boxInside(w, d) >= 0.5 && !(!tr.holder && held(w, t) && !(2 * (tr.grips || 0) > tr.obs.length)) &&
+                   Math.max(lookSim(tr.look0, w.look), lookSim(tr.lookA, w.look)) >= TK_SIM_BACK;
         entry.back = (entry.back || []).concat({id: tr.id, sc: +d.sc.toFixed(2), sim: +d.fit.sim.toFixed(2), dist: +d.fit.dist.toFixed(1), close: w ? +w.sc.toFixed(2) : 0, ok: !!ok});
         if (ok) { w.tr = tr; w.fit = d.fit; w.how = 'back'; if (k >= 0) pool[k] = w; tr.st.hit = w; }
         else { d.tr = null; (d.no = d.no || []).push(tr); tr.st.hit = null; again = true; }
@@ -3508,7 +4455,7 @@ async function trackEngine(sh, opt) {
       const d = tr.st.hit, st = tr.st; if (!d || tr.holder || tr.side || d.sure || !d.fit) continue;
       if (!(st.miss > 1 || d.how === 'back' || d.fit.dist > Math.max(2.5, 0.7 * Math.max(tr.size, tr.wid)))) continue;
       const c = dirYP(d.h.c);
-      if (!views.some(v => v[2] >= 70 && angDistDeg(v[0], v[1], c[0], c[1]) < 22)) view(c[0], c[1] - 8, 80);
+      if (!views.some(v => v[2] >= 70 && angDistDeg(v[0], v[1], c[0], c[1]) < 22)) await viewAll([[c[0], clamp(c[1] - 8, -82, 82), 80]]);
       cover([d]);
       if (d.under > 22 && d.under > 1.8 * tr.size) { d.tr = null; (d.no = d.no || []).push(tr); st.hit = null; entry.near = (entry.near || []).concat({id: tr.id, sc: +d.sc.toFixed(2), under: +d.under.toFixed(0)}); }
     }
@@ -3528,8 +4475,10 @@ async function trackEngine(sh, opt) {
     }
     cover(kept);
     if (o2.births) for (const d of kept) if (!d.tr && !(d.under > 22 && d.under > 1.8 * d.angH && d.sc < 0.5 && !d.holder)) { const tr = start(d, dir); entry.born.push({id: tr.id, cls: d.holder ? 'holder' : d.cls, sc: +d.sc.toFixed(2), yaw: +d.yaw.toFixed(1), pitch: +d.pitch.toFixed(1)}); }
-    // (only in a frame in which the marked thing itself was seen: an unclaimed box could be its own otherwise)
-    if (o2.sides && live.some(tr => !tr.side && tr.obs.some(x => x.i === i))) for (const d of pool) if (!d.tr && d.sc >= 0.5 && !d.cut && !(d.under > 22 && d.under > 1.8 * d.angH)) start(d, dir).side = true;
+    // (only in a frame in which the marked thing itself was seen: an unclaimed box could be its own otherwise; and
+    // not a second box of somebody who has one in this frame -- two views box a person differently, and the "somebody
+    // else" born from her second box took her boxes from then on, while her own path looked for her for ten seconds)
+    if (o2.sides && live.some(tr => !tr.side && tr.obs.some(x => x.i === i))) for (const d of pool) if (!d.tr && d.sc >= 0.5 && !d.cut && !(d.under > 22 && d.under > 1.8 * d.angH) && !pool.some(q => q.tr && q !== d && (twinBox({h: q.h, cls: ''}, {h: d.h, cls: ''}) || lineInside(q.poly, d.poly) >= LINE_SAME))) start(d, dir).side = true;
     entry.views = views.length; entry.pool = pool.length;
   };
 
@@ -3559,46 +4508,62 @@ async function trackEngine(sh, opt) {
     }
   };
   detLooks = true;
-  await det.setOptions({scoreThreshold: DET_HINT});
+  if (det) await det.setOptions({scoreThreshold: DET_HINT});
   try {
     if (opt.seed) {
       // the one thing that was marked: the box the marked place lies in, in the key frame nearest to that moment
       let i0 = 0; for (let i = 1; i < N; i++) if (Math.abs(F.times[i] - opt.seed.t) < Math.abs(F.times[i0] - opt.seed.t)) i0 = i;
-      let d0 = null;
+      let d0 = null, hold0 = null;
       for (const i of [i0, i0 + 1, i0 - 1]) {
         if (i < 0 || i >= N || d0 || !await show(i, 1)) continue;
         const pl = opt.seed.at(F.times[i]) || [opt.seed.yaw, opt.seed.pitch], w = ypDir(pl[0], pl[1]);
         for (const fov of [clamp(9 * (opt.seed.rad || 4), 22, 56), 40, 22]) {
           // of the boxes the marked place lies in, the one that is aimed at nearest to it (of two hikers one behind
-          // the other, the front one's box holds the other's chest as well, and is the surer box)
-          const worth = d => d.sc - 0.35 * angDistDeg(d.yaw, d.pitch, pl[0], pl[1]) / Math.max(2, 0.5 * d.angH);
-          const ds = lookAt(i, pl[0], pl[1], fov).filter(d => d.sc >= 0.2 && inBox(d.h, w, 0.12)).sort((a, b) => worth(b) - worth(a));
+          // the other, the front one's box holds the other's chest as well, and is the surer box: marked on the
+          // chest of the one behind -- 0.53, half a degree from where her box is aimed -- the one in front was
+          // taken, 0.83 and 5.5 degrees off, while the score counted in full and the distance for 0.35)
+          const worth = d => Math.min(d.sc, 0.6) - 0.6 * angDistDeg(d.yaw, d.pitch, pl[0], pl[1]) / Math.max(2, 0.5 * d.angH);
+          const ds = (await lookAt(i, pl[0], pl[1], fov)).filter(d => d.sc >= 0.2 && inBox(d.h, w, 0.12)).sort((a, b) => worth(b) - worth(a));
           if (ds[0] && (!d0 || worth(ds[0]) > worth(d0))) d0 = ds[0];
           if (d0 && d0.sc >= 0.4) break;
         }
-        if (d0 && d0.cut) { const c = dirYP(d0.h.c), w2 = lookAt(i, c[0], c[1], clamp(3.2 * Math.max(d0.angH, d0.angW), 16, 64)).find(x => !x.cut && x.cls === d0.cls && sameBox(x, d0)); if (w2) d0 = w2; }
-        if (d0 && d0.cls === 'person' && (d0.angH > 20 || pl[1] < -30)) {      // is it whoever holds the camera?
-          const hd = (await detectFrame(det, 'detTex', F.times[i], DET_RING.concat(DET_LOW), null, {again: () => false, min: () => 0.3, hintOn: true, job})).dets.find(x => x.holder);
-          if (hd && inBox(hd.h, w, 0.12)) { d0 = boxDet(hd.h, i, F.times[i]); d0.yaw = hd.yaw; d0.pitch = hd.pitch; d0.holder = true; }
+        if (d0 && d0.cut) { const c = dirYP(d0.h.c), w2 = (await lookAt(i, c[0], c[1], clamp(3.2 * Math.max(d0.angH, d0.angW), 16, 100))).filter(x => !x.cut && oneBox(x, d0) && x.angH >= 0.8 * d0.angH && x.angW >= 0.8 * d0.angW && boxInside(x, d0) >= 0.7).sort((a, b) => b.sc - a.sc)[0]; if (w2) d0 = w2; }      // (the whole of a cut box is no smaller than the cut box: marked where she filled the view, a man 13 degrees tall behind her was "the whole of it")
+        // Somebody near the camera: is it whoever holds it?  Only if the holder's box is the marked one -- that the
+        // mark lies in it is not enough (somebody walking right behind the holder).  And if somebody else holds the
+        // camera, that one is followed along (hold0), so that their boxes are theirs: marked where she stood next to
+        // him, a woman's path went over to the holder and stayed there for eight seconds.
+        if (d0 && ((d0.cls === 'person' && pl[1] < -30) || d0.angH > 20)) {
+          const ring = await detectFrame(det, 'detTex', F.times[i], (fin ? FIN_RING : DET_RING).concat(DET_LOW), null, {again: () => false, min: () => 0.3, hintOn: true, finder: fin, job});
+          const hd = ring.dets.find(x => x.holder), R0 = rotAt(F.times[i]), hdl = [-R0[3], -R0[4], -R0[5]];
+          // (no sure box of a holder -- the camera at his face: then the box at the handle, whatever it scores)
+          const hh = hd ? hd.h : fin ? ring.carrier.filter(h => h.sc >= 0.3 && inBox(h, hdl, 0.15)).sort((p, q) => q.sc - p.sc)[0] : null;
+          const hb = hh && boxDet(hh, i, F.times[i]); if (hb) { hb.yaw = hd ? hd.yaw : hb.head[0]; hb.pitch = hd ? hd.pitch : hb.head[1]; hb.holder = true; }
+          if (hb && inBox(hh, w, 0.12) && boxInside(hb, d0) >= 0.5) d0 = hb; else hold0 = hb;
         }
       }
       if (!d0) return {tracks: [], log, stat, none: true};
-      const tr = start(d0, 1), iA = d0.i;
+      const tr = start(d0, 1), iA = d0.i, th = hold0 && hold0.i === iA ? start(hold0, 1) : null;
+      if (th) th.extra = true;
+      // the holder who is followed along has no boxes for two seconds: the rings look for them again (every three
+      // seconds at most), as they do when everybody is looked for
+      let ringAt = -99; const K3 = Math.max(2, Math.round(3 / gapT));
+      const ring = i => (th && !th.st.done && th.st.miss >= 3 && Math.abs(i - ringAt) >= K3 ? (ringAt = i, true) : false);
       for (let i = iA + 1; i < N && !tr.st.done; i++) {
         if (job.stop) return null;
         say(0.5 * (i - iA) / Math.max(1, N - 1 - iA)); await tick();
-        await step(i, 1, tracks, {search: true, sides: true});
+        await step(i, 1, tracks, {search: true, sides: true, rings: ring(i)});
       }
       tracks.forEach(x => { if (x.side) x.dead = true; });
-      tr.st = state(tr, -1);
+      tr.st = state(tr, -1); if (th) th.st = state(th, -1);
+      ringAt = -99;
       for (let i = iA - 1; i >= 0 && !tr.st.done; i--) {
         if (job.stop) return null;
         say(0.5 + 0.5 * (iA - i) / Math.max(1, iA)); await tick();
-        await step(i, -1, tracks, {search: true, sides: true});
+        await step(i, -1, tracks, {search: true, sides: true, rings: ring(i)});
       }
       tracks.forEach(x => { if (x.side) x.dead = true; });
       purify();                                    // of the pieces, the one that was marked
-      const mine = tracks.find(x => x.obs.some(o => o.i === iA)) || tr;
+      const mine = tracks.find(x => !x.extra && x.obs.some(o => o.i === iA)) || tr;
       tracks.forEach(x => { x.dead = x !== mine; });
     } else {
       const K = Math.max(2, Math.round(TK_EVERY_S / gapT));
@@ -3619,21 +4584,34 @@ async function trackEngine(sh, opt) {
       }
       purify();
       // Pieces of one path: one ends, the other begins within seconds where the first can have got to, the same size
-      // and colours.  The best pair first; a piece has one continuation.
+      // and colours.  The best pair first; a piece has one continuation.  Not where another pair with one of the two
+      // pieces fits about as well -- who goes with whom is then a guess --, and where somebody else about looks as
+      // much like them only over a short gap, where the path itself would have looked: in the line of people in the
+      // same suits a piece was joined to one that began 50 degrees away 9.3 s later (0.75 alike, as any two of them
+      // are), and a path was two people and the holder's face.
+      const present = (x, a, b) => x.obs.length && x.obs[0].t <= b + 3 && x.obs[x.obs.length - 1].t >= a - 3;
       for (;;) {
-        let best = null;
+        let best = null; const cand = [];
         const alive = tracks.filter(tr => !tr.dead && tr.obs.length);
         for (const a of alive) for (const b of alive) {
-          if (a === b || a.cls !== b.cls || a.holder !== b.holder) continue;
+          if (a === b || a.holder !== b.holder) continue;
           const ea = a.obs[a.obs.length - 1], sb = b.obs[0], gap = sb.t - ea.t; if (gap <= 0) continue;
           if (a.holder) { if (!best || 9 - 0.01 * gap > best.score) best = {a, b, score: 9 - 0.01 * gap, sim: 1, gap, dist: 0}; continue; }
           if (gap > TK_LINK_S) continue;
           const g = trkGate(a, gap), dist = angDistDeg(ea.yaw, ea.pitch, sb.yaw, sb.pitch); if (dist > g) continue;
           const rs = Math.min(Math.abs(Math.log(b.size / a.size)), Math.abs(Math.log(b.wid / a.wid))); if (rs > Math.min(1.0, 0.5 + 0.08 * gap) || (a.apart && a.apart.includes(b)) || (b.apart && b.apart.includes(a))) continue;
           const tail = lookMean(a.obs.filter(x => x.sc >= TK_HI && !x.cut).slice(-3).map(x => x.look)), head = lookMean(b.obs.filter(x => x.sc >= TK_HI && !x.cut).slice(0, 3).map(x => x.look));
-          const sim = Math.max(lookSim(tail, head), lookSim(a.lookA, b.lookA)); if (sim < TK_SIM_BACK) continue;
-          const score = sim - 0.25 * dist / g - 0.01 * gap;
-          if (!best || score > best.score) best = {a, b, score, sim, gap, dist};
+          const sim = Math.max(lookSim(tail, head), lookSim(a.lookA, b.lookA)); if (sim < (a.cls === b.cls ? TK_SIM_BACK : 0.78)) continue;      // pieces under two names: only if they look much alike
+          cand.push({a, b, score: sim - 0.25 * dist / g - 0.01 * gap, sim, gap, dist});
+        }
+        if (!best) for (const p of cand) {
+          if (cand.some(q => q !== p && (q.a === p.a || q.b === p.b) && q.score >= p.score - 0.08)) continue;
+          const riv = Math.max(0, ...alive.filter(x => x !== p.a && x !== p.b && !x.holder && x.lookA && present(x, p.a.obs[p.a.obs.length - 1].t, p.b.obs[0].t)).map(x => Math.max(lookSim(p.a.lookA, x.lookA), lookSim(p.b.lookA, x.lookA))));
+          if (riv >= p.sim - TK_SIM_OVER) {
+            const o = p.a.obs, n = o.length, v = n > 1 && o[n - 1].t - o[n - 2].t < 2.5 * gapT ? angDistDeg(o[n - 1].yaw, o[n - 1].pitch, o[n - 2].yaw, o[n - 2].pitch) / (o[n - 1].t - o[n - 2].t) : 0;
+            if (p.gap > 3 || p.dist > Math.max(3, 0.6 * p.a.size) + (1.5 * v + 3) * p.gap) continue;
+          }
+          if (!best || p.score > best.score) best = p;
         }
         if (!best) break;
         join(best.a, best.b, `fits (${best.sim.toFixed(2)}, ${best.dist.toFixed(0)} deg after ${best.gap.toFixed(1)} s)`);
@@ -3643,13 +4621,13 @@ async function trackEngine(sh, opt) {
       // share are one thing; the shorter goes.  (Somebody far behind is in a nearer person's box for moments, not for
       // most of their path.)
       for (const a of tracks) for (const b of tracks) {
-        if (a === b || a.dead || b.dead || a.cls !== b.cls || a.holder || b.holder || a.obs.length < b.obs.length) continue;
+        if (a === b || a.dead || b.dead || a.holder || b.holder || a.obs.length < b.obs.length) continue;
         const bi = new Map(b.obs.map(o => [o.i, o])); let both = 0, on = 0;
         for (const o of a.obs) { const q = bi.get(o.i); if (!q) continue; both++; if (boxInside(o, q) >= 0.8) on++; }
         if (both >= 2 && on >= 0.7 * both && both >= 0.6 * b.obs.length) { b.dead = true; log.push({twice: [a.id, b.id], shared: both, inside: on}); }
       }
     }
-  } finally { detLooks = false; detTap = null; for (const b of pics.values()) b.then(x => x && x.close()); await det.setOptions({scoreThreshold: DET_MIN}); }
+  } finally { detLooks = false; detTap = null; for (const b of pics.values()) b.then(x => x && x.close()); if (det) await det.setOptions({scoreThreshold: DET_MIN}); }
   // what is offered: a path that begins and ends with a sure sighting and was seen three times
   const out = [];
   for (const tr of tracks) {
@@ -3657,18 +4635,31 @@ async function trackEngine(sh, opt) {
     const o = tr.obs.slice();
     while (o.length && o[0].sc < TK_HI) o.shift();
     while (o.length && o[o.length - 1].sc < TK_HI) o.pop();
+    // a faint sighting well off the line between its neighbours is left out, and the path is straight there: next to
+    // the holder, one faint box in forty was a leg of his, 20 degrees from her, and the mark went there for a second
+    for (let k = o.length - 2; k >= 1; k--) {
+      const x = o[k], a = o[k - 1], b = o[k + 1]; if (x.sc >= TK_HI || tr.holder || b.t - a.t > 2.5) continue;
+      const u = (x.t - a.t) / (b.t - a.t);
+      if (angDistDeg(x.yaw, x.pitch, a.yaw + wrap180(b.yaw - a.yaw) * u, a.pitch + (b.pitch - a.pitch) * u) > Math.max(6, 0.35 * Math.max(a.angH, b.angH))) o.splice(k, 1);
+    }
     const best = Math.max(0, ...o.map(x => x.sc));
     if (!opt.seed && (o.length < 3 || best < 0.4)) continue;
     if (!o.length) continue;
+    // What it is: the name its sightings carry most (by score) -- but a person as soon as three tenths of them say
+    // so: people are called dogs and bears from odd angles far more often than the other way round.
+    const votes = {}; o.forEach(x => { votes[x.said || tr.cls] = (votes[x.said || tr.cls] || 0) + x.sc; });
+    const total = Object.values(votes).reduce((a, b) => a + b, 0), cls = (votes.person || 0) >= 0.3 * total ? 'person' : Object.keys(votes).sort((a, b) => votes[b] - votes[a])[0];
     // where to aim: a person's chest, measured down from the top of the box by their usual height -- the top stays
-    // where it is when a rock covers the legs, the middle of the box does not
+    // where it is when a rock covers the legs, the middle of the box does not.  Not for somebody seen from above
+    // (35 degrees and more below the horizon): how tall they look changes with the angle from one second to the next,
+    // and "the usual height" below the top of a short box was a place beside her, on the camera holder.
     const pts = o.map(x => {
-      if (tr.cls !== 'person' || tr.holder || x.cut) return [+x.t.toFixed(3), +x.yaw.toFixed(2), +x.pitch.toFixed(2)];
+      if (cls !== 'person' || tr.holder || x.cut || x.pitch < -35) return [+x.t.toFixed(3), +x.yaw.toFixed(2), +x.pitch.toFixed(2)];
       const near = o.filter(y => Math.abs(y.t - x.t) <= 2 && !y.cut && y.sc >= TK_HI).map(y => y.angH), H = near.length ? median(near) : x.angH;
       return [+x.t.toFixed(3), +x.top[0].toFixed(2), +clamp(x.top[1] - 0.4 * Math.max(H, x.angH), -89, 89).toFixed(2)];
     });
     const gaps = []; for (let k = 1; k < o.length; k++) if (o[k].t - o[k - 1].t > 2.5 * gapT) gaps.push([o[k - 1].t, o[k].t]);      // one missed frame is not "out of sight"
-    out.push({id: tr.id, cls: tr.cls, holder: tr.holder, obs: o, pts, gaps, best, rad: clamp(0.55 * Math.sqrt(median(o.map(x => x.angW)) * median(o.map(x => x.angH))), 2.6, 10),
+    out.push({id: tr.id, cls, holder: tr.holder, obs: o, pts, gaps, best, votes, outlines: o.filter(x => x.poly).map(x => ({t: +x.t.toFixed(3), pts: x.poly, w: +x.angW.toFixed(1), h: +x.angH.toFixed(1), key: 1})), rad: clamp(0.55 * Math.sqrt(median(o.map(x => x.angW)) * median(o.map(x => x.angH))), 2.6, 10),
               mean: o.reduce((a, x) => a + x.sc, 0) / o.length});
   }
   stat.ms = Math.round(performance.now() - t00); stat.decode = Math.round(stat.decode); stat.n = N; stat.gap = +gapT.toFixed(3);
@@ -3684,15 +4675,19 @@ async function suggestAcrossShot() {
   video.pause();
   const job = {stop: false}; batchJob = job; setBusyUI(true, 'Stop');
   try {
-    $('ostat').textContent = detLoading() + 'reading the frames of the shot ...';
-    const det = await ensureDetector();
-    if (!det) { $('ostat').textContent = `The object detector is not available (${detWhy}): a shot can only be looked through with it.`; return; }
-    const res = await trackEngine(sh, {det, job, say: u => { $('ostat').textContent = `looking through the shot: ${Math.round(100 * u)}% ...`; }});
+    $('ostat').textContent = finderLoading() || (detLoading() + 'reading the frames of the shot ...');
+    const fin = await ensureFinder(), det = fin ? null : await ensureDetector();
+    if (!fin && !det) { $('ostat').textContent = `Neither the finder (${finderWhy || 'not installed'}) nor the object detector (${detWhy}) is available: a shot can only be looked through with one of them.`; return; }
+    const res = await trackEngine(sh, {det, fin, job, say: u => { $('ostat').textContent = `looking through the shot: ${Math.round(100 * u)}% ...`; }});
     if (!res) { $('ostat').textContent = job.stop ? 'Stopped.' : 'The frames of the shot could not be read.'; return; }
+    if (fin && !job.stop) {              // and what stands apart: a sea stack, a rock, a peak
+      $('ostat').textContent = 'looking for things that stand apart ...';
+      res.tracks.push(...await landmarksIn(sh, job, u => { $('ostat').textContent = `following what stands apart: ${Math.round(100 * u)}% ...`; }));
+    }
     const key = shotKey(sh);
     window.lastScan = res; shotScan = {key, tracks: res.tracks};
     objects = objects.filter(o => !(o.suggested && o.traced === key));         // what an earlier look through this shot offered
-    const ranked = res.tracks.slice().sort((a, b) => (b.holder - a.holder) || ((b.pts[b.pts.length - 1][0] - b.pts[0][0] + 1.5) * b.mean - (a.pts[a.pts.length - 1][0] - a.pts[0][0] + 1.5) * a.mean)).slice(0, 8);
+    const ranked = res.tracks.filter(x => !x.shape).sort((a, b) => (b.holder - a.holder) || ((b.pts[b.pts.length - 1][0] - b.pts[0][0] + 1.5) * b.mean - (a.pts[a.pts.length - 1][0] - a.pts[0][0] + 1.5) * a.mean)).slice(0, 8).concat(res.tracks.filter(x => x.shape));
     let added = 0;
     for (const tr of ranked) {
       // Somebody the person has marked already keeps their object; "track shot" on it takes this path.  The same: most
@@ -3700,14 +4695,17 @@ async function suggestAcrossShot() {
       // within three degrees of his head, and were left out as "him").
       const a = tr.pts[0][0], b = tr.pts[tr.pts.length - 1][0];
       if (objects.some(o => { const qs = o.points.filter(q => q[0] >= a - 0.5 && q[0] <= b + 0.5), on = qs.filter(q => { const w = pathAt(tr.pts, q[0]); return w && angDistDeg(w[0], w[1], q[1], q[2]) < Math.max(3, 0.6 * tr.rad); }); return qs.length && on.length >= 0.6 * qs.length; })) continue;
-      objects.push({name: nextNameFor(tr.cls, tr.holder), note: `followed from ${a.toFixed(1)} to ${b.toFixed(1)} s` + gapsNote(tr.gaps), suggested: true, cls: tr.cls, holder: tr.holder, rad: tr.rad, points: tr.pts, traced: key});
+      objects.push({name: nextNameFor(tr.cls, tr.holder), note: `followed from ${a.toFixed(1)} to ${b.toFixed(1)} s` + gapsNote(tr.gaps), suggested: true, cls: tr.cls, holder: tr.holder, shape: !!tr.shape, rad: tr.rad, points: tr.pts, outlines: tr.outlines, traced: key});
       added++;
     }
     $('ostat').textContent = (added ? `Found ${added}, each with its path through the shot: ${objects.slice(-added).map(o => o.name).join(', ')}. "track shot" puts the camera on one.`
                                     : res.tracks.length ? 'Nobody new: everyone found is in the list already.' : 'Nobody and nothing was found in this shot.') +
-                             (res.stat.sharp ? '' : ' (Only the small preview frames could be used: people far away are missed.)');
+                             (res.stat.sharp ? '' : ' (Only the small preview frames could be used: people far away are missed.)') +
+                             (fin ? '' : ` (The finder is not available${finderWhy ? ': ' + finderWhy : ''}; the smaller detector in the browser was used.)`);
     if (added) setDirty(true);
     buildObjects();
+  } catch (e) {                          // (without this the line stayed at "looking through the shot: 40% ..." and nothing came)
+    console.error(e); $('ostat').textContent = 'The look through the shot stopped on an error: ' + (e && e.message || e) + '.';
   } finally { batchJob = null; setBusyUI(false); }
 }
 
@@ -3754,17 +4752,126 @@ function applyTrackedShotKeyframes(sh, pts, calmS) {
 // "track shot".  Somebody or something the detector knows is followed by it (trackEngine): through the shot's key
 // frames, forward and backward from where it is marked, looked for again by its colours after it was covered.  A path
 // that a look through the shot has found already is taken as it is.  Anything else is followed by its picture.
+// A thing with an outline but no name the finder is sure of -- outlined by hand, or offered because it stands apart
+// (a sea stack, a rock, a peak) -- is followed through the shot's key frames by its shape (o.shape): in each frame
+// the box, under whatever name and from 0.05, that lies on where its box was and is as wide and as tall.  Scenery
+// crosses the sphere slowly and keeps its shape, so that is enough, and nothing about the box's name or score is
+// asked: the finder calls a sea stack "person" at 0.36, "sea stack" at 0.32 and "dog" at 0.09 in three frames in a row
+// and draws the same outline each time.  Up to six seconds without a box are bridged.
+// -> {pts, outlines} like a path of trackEngine; null if it was seen in fewer than three key frames.
+async function trackShape(o, sh, mark, job, say) {
+  const F = await shotFrames(sh), N = F.times.length; if (N < 3) return null;
+  const lines = (o.outlines || []).filter(x => x.key && x.t >= sh.start - 0.02 && x.t <= sh.end + 0.02); if (!lines.length) return null;
+  const L0 = lines.reduce((a, b) => (Math.abs(b.t - mark[0]) < Math.abs(a.t - mark[0]) ? b : a)), b0 = lineBox([L0.pts].concat(L0.more || []));
+  let i0 = 0; for (let i = 1; i < N; i++) if (Math.abs(F.times[i] - L0.t) < Math.abs(F.times[i0] - L0.t)) i0 = i;
+  const seen = new Map(); let done = 0;
+  const lookFor = async (i, exp) => {
+    const e = await F.get(i, 1); if (!e) return null;
+    const bm = await createImageBitmap(new Blob([e.bytes], {type: 'image/jpeg'})).catch(() => null); if (!bm) return null;
+    showBitmap(bm, F.sharp); bm.close();
+    const hs = (await findTiles('detTex', F.times[i], [[exp.c[0], clamp(exp.c[1], -82, 82), clamp(3.2 * Math.max(exp.w, exp.h), 26, 100)]], FIN_NEAR_PX, 0.05))[0];
+    const ref = {c: ypDir(exp.c[0], exp.c[1]), angW: exp.w, angH: exp.h}; let best = null, bu = 0;
+    for (const x of hs) {
+      if (!x.poly || x.x < 6 || x.y < 6 || x.x + x.bw > DET_SZ - 6 || x.y + x.bh > DET_SZ - 6) continue;
+      if (Math.max(Math.abs(Math.log(x.angW / exp.w)), Math.abs(Math.log(x.angH / exp.h))) > 0.45) continue;
+      const u = boxIoU(ref, x) + 0.02 * x.sc; if (u > bu) { bu = u; best = x; }
+    }
+    return bu >= 0.25 ? best : null;
+  };
+  const run = async dir => {
+    // where it should be by now: from how it moved over the last seconds (from one key frame to the next the middle of
+    // a box wobbles by more than scenery moves, and a speed taken from two neighbours sent the next look past the
+    // thing: a sea stack was lost after 6 s of a ride of 50), and, if it is not there, where it was last seen
+    let cur = {c: b0.c.slice(), w: b0.w, h: b0.h}, at = L0.t; const trail = [];
+    for (let i = dir > 0 ? i0 : i0 - 1; i >= 0 && i < N; i += dir) {
+      if (job.stop) return;
+      const t = F.times[i], dt = t - at;
+      let v = [0, 0]; { const old = trail.find(q => Math.abs(at - q.t) >= 1.5) || null; if (old) { const d = at - old.t; v = [wrap180(cur.c[0] - old.c[0]) / d, (cur.c[1] - old.c[1]) / d]; } }
+      const exp = {c: [wrap180(cur.c[0] + v[0] * dt), clamp(cur.c[1] + v[1] * dt, -85, 85)], w: cur.w, h: cur.h};
+      let x = await lookFor(i, exp);
+      if (!x && angDistDeg(exp.c[0], exp.c[1], cur.c[0], cur.c[1]) > 0.25 * Math.min(cur.w, cur.h)) x = await lookFor(i, cur);
+      if (x) {
+        const c = dirYP(x.c);
+        trail.unshift({t, c}); while (trail.length > 1 && Math.abs(t - trail[trail.length - 2].t) >= 4) trail.pop();
+        cur = {c, w: 0.7 * cur.w + 0.3 * x.angW, h: 0.7 * cur.h + 0.3 * x.angH}; at = t;
+        seen.set(i, {t, yaw: c[0], pitch: c[1], w: x.angW, h: x.angH, poly: x.poly});
+      } else if (Math.abs(dt) > 6) break;
+      done++; if (say) say(Math.min(1, done / N));
+      await new Promise(r => setTimeout(r, 0));
+    }
+  };
+  await run(1); await run(-1);
+  if (job.stop || seen.size < 3) return null;
+  const obs = [...seen.keys()].sort((a, b) => a - b).map(i => seen.get(i));
+  const hand = lines.filter(x => x.hand && !obs.some(q => Math.abs(q.t - x.t) < 1e-3));
+  return {pts: obs.map(q => [+q.t.toFixed(3), +q.yaw.toFixed(2), +q.pitch.toFixed(2)]), shape: true,
+          outlines: obs.map(q => ({t: +q.t.toFixed(3), pts: q.poly, w: +q.w.toFixed(1), h: +q.h.toFixed(1), key: 1})).concat(hand).sort((a, b) => a.t - b.t)};
+}
+// What stands apart in a shot (sea stacks, a rock, a peak): looked for at three moments, each such thing followed by
+// its shape and kept if that holds for six seconds -- something that only stood apart in one frame is not scenery.
+async function landmarksIn(sh, job, say) {
+  const F = await shotFrames(sh), N = F.times.length, out = []; if (N < 9 || !F.sharp) return out;
+  for (const part of [0.5, 0.2, 0.8]) {
+    if (job.stop || out.length >= 3) break;
+    const i = Math.round(part * (N - 1)), t = F.times[i], e = await F.get(i, 1); if (!e) continue;
+    const bm = await createImageBitmap(new Blob([e.bytes], {type: 'image/jpeg'})).catch(() => null); if (!bm) continue;
+    showBitmap(bm, F.sharp); bm.close();
+    const found = (await detectFrame(null, 'detTex', t, FIN_RING, null, {again: () => false, min: () => 9, finder: true, land: true, job})).stands || [];
+    for (const c of found) {
+      if (job.stop || out.length >= 3) break;
+      if (out.some(tr => { const w = pathAt(tr.pts, t); return w && angDistDeg(w[0], w[1], c.yaw, c.pitch) < Math.max(3, 0.6 * tr.rad); })) continue;
+      const tmp = {name: 'it', rad: c.rad, shape: true, points: [[t, c.yaw, c.pitch]], outlines: [{t: +t.toFixed(3), pts: c.h.poly, w: +c.h.angW.toFixed(1), h: +c.h.angH.toFixed(1), key: 1}]};
+      const got = await trackShape(tmp, sh, [t, c.yaw, c.pitch], job, say);
+      if (got && got.pts[got.pts.length - 1][0] - got.pts[0][0] >= 6) out.push({id: 900 + out.length, cls: c.cls, holder: false, shape: true, pts: got.pts, outlines: got.outlines, gaps: [], rad: c.rad, mean: 0.5, best: c.sc, obs: got.pts});
+    }
+  }
+  return out;
+}
+// An object's path through a shot as the finder's boxes give it (or the browser detector's, where the finder cannot
+// run): what a look through the shot has found at the marked place, else the engine from the mark, forward and
+// backward.  -> {pts, outlines, cls, holder}; null: nothing the detector knows there; false: stopped.
+async function tracePath(o, sh, mark, stopLabel) {
+  const key = shotKey(sh);
+  if (shotScan && shotScan.key === key) {
+    const tr = shotScan.tracks.find(x => { const w = pathAt(x.pts, mark[0]); return w && mark[0] >= x.pts[0][0] - 0.5 && mark[0] <= x.pts[x.pts.length - 1][0] + 0.5 && angDistDeg(w[0], w[1], mark[1], mark[2]) < Math.max(3, 0.6 * x.rad); });
+    if (tr) return tr;
+  }
+  video.pause();
+  const job0 = {stop: false, o}; batchJob = job0; setBusyUI(true, stopLabel); buildObjects();
+  let res = null;
+  try {
+    $('ostat').textContent = (finderLoading() || detLoading()) + `looking for "${o.name}" ...`;
+    const fin = await ensureFinder(), det = fin ? null : await ensureDetector();
+    if (fin && o.shape && !job0.stop) { const p = await trackShape(o, sh, mark, job0, u => { $('ostat').textContent = `following "${o.name}" through the shot by its shape: ${Math.round(100 * u)}% ...`; }); if (p) res = {tracks: [p]}; }
+    if (!res && (fin || det) && !job0.stop) res = await trackEngine(sh, {det, fin, job: job0, seed: {t: mark[0], yaw: mark[1], pitch: mark[2], rad: o.rad, at: t => objectAt(o, t)},
+                                                         say: u => { $('ostat').textContent = `following "${o.name}" through the shot: ${Math.round(100 * u)}% ...`; }});
+    if (job0.stop) { $('ostat').textContent = 'Tracking stopped.'; return false; }
+  } catch (e) {
+    console.error(e); $('ostat').textContent = `Looking for "${o.name}" stopped on an error: ` + (e && e.message || e) + '.'; return false;
+  } finally { batchJob = null; setBusyUI(false); buildObjects(); }
+  window.lastTrace = res;
+  const got = res && res.tracks[0];
+  return got && got.pts.length >= 3 ? got : null;
+}
+// The path becomes the object's: its points over that stretch, its outlines, and what else was suggested along it goes.
+function keepPath(o, key, got) {
+  const full = got.pts, lines = got.outlines;
+  if (got.cls !== undefined) { o.cls = got.cls; o.holder = got.holder; }
+  if (lines) o.outlines = (o.outlines || []).filter(x => x.t < full[0][0] - 1e-3 || x.t > full[full.length - 1][0] + 1e-3).concat(lines).sort((x, y) => x.t - y.t);
+  const a = full[0][0], b = full[full.length - 1][0], gaps = [], usual = median(full.slice(1).map((q, k) => q[0] - full[k][0]));
+  for (let k = 1; k < full.length; k++) if (full[k][0] - full[k - 1][0] > Math.max(1.2, 2.5 * usual)) gaps.push([full[k - 1][0], full[k][0]]);
+  o.points = o.points.filter(q => q[0] < a - 1e-3 || q[0] > b + 1e-3).concat(full.map(q => q.slice())).sort((p1, p2) => p1[0] - p2[0]);
+  o.suggested = false; o.traced = key;
+  objects = objects.filter(x => x === o || !x.suggested || !x.points.every(q => { const w = objectAt(o, q[0]); return w && angDistDeg(w[0], w[1], q[1], q[2]) < 3; }));
+  return {a, b, gaps};
+}
 async function trackAcrossShot(o) {
   if (batchJob || trk) return;
   const sh = shot(); if (!sh || !rot) return;
   const curT = now(), inShot = o.points.filter(p => p[0] >= sh.start - 1e-3 && p[0] <= sh.end + 1e-3), key = shotKey(sh);
   if (!inShot.length) { $('ostat').textContent = `"${o.name}" is not marked inside this shot.`; return; }
-  const put = full => {
-    const a = full[0][0], b = full[full.length - 1][0], gaps = [], ends = [], usual = median(full.slice(1).map((q, k) => q[0] - full[k][0]));
-    for (let k = 1; k < full.length; k++) if (full[k][0] - full[k - 1][0] > Math.max(1.2, 2.5 * usual)) gaps.push([full[k - 1][0], full[k][0]]);
-    o.points = o.points.filter(q => q[0] < a - 1e-3 || q[0] > b + 1e-3).concat(full.map(q => q.slice())).sort((p1, p2) => p1[0] - p2[0]);
-    o.suggested = false; o.traced = key;
-    objects = objects.filter(x => x === o || !x.suggested || !x.points.every(q => { const w = objectAt(o, q[0]); return w && angDistDeg(w[0], w[1], q[1], q[2]) < 3; }));
+  const put = got => {
+    const full = got.pts, {a, b, gaps} = keepPath(o, key, got), ends = [];
     if (freeLook) setLook(false);
     video.pause();
     const nKf = applyTrackedShotKeyframes(sh, full, 0.8);
@@ -3773,27 +4880,14 @@ async function trackAcrossShot(o) {
     $('ostat').textContent = `Followed "${o.name}" from ${a.toFixed(1)} to ${b.toFixed(1)} s and wrote ${nKf} keyframes` + (ends.length ? `; ${ends.join(' and ')} it is not there or covered` : ' (the whole shot)') +
       gapsNote(gaps) + (gaps.length ? ' (the camera travels on to where it comes out)' : '') + '. Undo takes the keyframes back.';
     buildObjects();
+    linesAhead(o, sh);
   };
-  if (o.traced === key && inShot.length >= 3) return put(inShot);
+  if (o.traced === key && inShot.length >= 3) return put({pts: inShot});
   const here = curT >= sh.start && curT <= sh.end ? objectAt(o, curT) : null;
   const mark = here ? [curT, here[0], here[1]] : inShot.reduce((a, b) => (Math.abs(b[0] - curT) < Math.abs(a[0] - curT) ? b : a)).slice();
-  if (shotScan && shotScan.key === key) {
-    const tr = shotScan.tracks.find(x => { const w = pathAt(x.pts, mark[0]); return w && mark[0] >= x.pts[0][0] - 0.5 && mark[0] <= x.pts[x.pts.length - 1][0] + 0.5 && angDistDeg(w[0], w[1], mark[1], mark[2]) < Math.max(3, 0.6 * x.rad); });
-    if (tr) { o.cls = tr.cls; o.holder = tr.holder; return put(tr.pts); }
-  }
-  video.pause();
-  const job0 = {stop: false, o}; batchJob = job0; setBusyUI(true, 'Stop tracking'); buildObjects();
-  let res = null;
-  try {
-    $('ostat').textContent = detLoading() + `looking for "${o.name}" ...`;
-    const det = await ensureDetector();
-    if (det && !job0.stop) res = await trackEngine(sh, {det, job: job0, seed: {t: mark[0], yaw: mark[1], pitch: mark[2], rad: o.rad, at: t => objectAt(o, t)},
-                                                         say: u => { $('ostat').textContent = `following "${o.name}" through the shot: ${Math.round(100 * u)}% ...`; }});
-    if (job0.stop) { $('ostat').textContent = 'Tracking stopped.'; return; }
-  } finally { batchJob = null; setBusyUI(false); buildObjects(); }
-  window.lastTrace = res;
-  const got = res && res.tracks[0];
-  if (got && got.pts.length >= 3) { o.cls = got.cls; o.holder = got.holder; return put(got.pts); }
+  const got = await tracePath(o, sh, mark, 'Stop tracking');
+  if (got === false) return;
+  if (got) return put(got);
   return trackByPicture(o);
 }
 async function trackByPicture(o) {
@@ -3809,7 +4903,9 @@ async function trackByPicture(o) {
   const job = {stop: false, o}; batchJob = job; setBusyUI(true, 'Stop tracking'); buildObjects();
   try {
     $('ostat').textContent = `reading frames for "${o.name}" ...`;
-    const feed = shotFeed(sh, TRK_RATE, FW, 12), detP = ensureDetector();
+    // (with the finder, whatever the detector has a name for went to trackEngine: what is left has none, and the
+    // detector in the page need not be fetched to say so)
+    const feed = shotFeed(sh, TRK_RATE, FW, 12), detP = finderOn ? Promise.resolve(null) : ensureDetector();
     const first = await feed.load(feed.partOf(anchor[0]));
     if (!first.length) { $('ostat').textContent = 'the frames of the shot could not be read'; return; }
     const e0 = first.reduce((a, b) => (Math.abs(b.t - anchor[0]) < Math.abs(a.t - anchor[0]) ? b : a)), tA = e0.t, det = await detP;
@@ -3997,13 +5093,16 @@ $('fxall').onclick = () => {
   shots.forEach(o => { o.fx = Object.assign({}, sh.fx); }); say('All ' + shots.length + ' shots now have these corrections.');
 };
 
-function refresh() { buildShots(); buildShotForm(); buildLook(); buildFx(); buildObjects(); buildKeyTable(); $('zshot').className = zoomShot ? 'on' : ''; $('zclip').className = zoomShot ? '' : 'on'; }
+function refresh() { buildShots(); buildShotForm(); buildCuts(); buildLook(); buildFx(); buildObjects(); buildKeyTable(); $('zshot').className = zoomShot ? 'on' : ''; $('zclip').className = zoomShot ? '' : 'on'; }
 function shotField(fn) { return () => { const sh = shot(); if (!sh) return; pushUndo(); fn(sh); refresh(); }; }
 $('sname').onchange = shotField(sh => { sh.name = $('sname').value.trim() || sh.name; });
-$('sstart').onchange = shotField(sh => { sh.start = clamp(parseFloat($('sstart').value) || 0, 0, sh.end - 0.1); });
-$('send').onchange = shotField(sh => { sh.end = clamp(parseFloat($('send').value) || 0, sh.start + 0.1, S.duration); });
-$('sstartp').onclick = shotField(sh => { sh.start = +clamp(now(), 0, sh.end - 0.1).toFixed(3); });
-$('sendp').onclick = shotField(sh => { sh.end = +clamp(now(), sh.start + 0.1, S.duration).toFixed(3); });
+// the cuts stay inside the shot: a start or end that lands in a cut moves on to where that cut ends or begins
+const spanField = fn => () => { const sh = shot(); if (!sh) return; const before = snapshot(), [a, b] = fn(sh); if (setSpan(sh, a, b)) undoTo(before); else say('That would leave nothing of the shot.'); refresh(); };
+$('sstart').onchange = spanField(sh => [clamp(parseFloat($('sstart').value) || 0, 0, sh.end - 0.1), sh.end]);
+$('send').onchange = spanField(sh => [sh.start, clamp(parseFloat($('send').value) || 0, sh.start + 0.1, S.duration)]);
+$('sstartp').onclick = spanField(sh => [+clamp(goal(), 0, sh.end - 0.1).toFixed(3), sh.end]);
+$('sendp').onclick = spanField(sh => [sh.start, +clamp(goal(), sh.start + 0.1, S.duration).toFixed(3)]);
+$('tin').onclick = () => setMark(0); $('tout').onclick = () => setMark(1); $('tcut').onclick = cutOut; $('tkeep').onclick = keepOnly;
 $('sspeed').onchange = shotField(sh => { if ($('sspeed').value === '') return; const v = spVal($('sspeed').value); sh.keyframes.forEach(k => { k[6] = v; }); });
 $('sease').onchange = shotField(sh => { const v = $('sease').value; if (!v) return; sh.keyframes.forEach(k => { k[5] = v; }); if (v === 'spline' || v === 'smoothstep') sh.ease = v; });
 $('zshot').onclick = () => { zoomShot = true; refresh(); };
@@ -4014,7 +5113,7 @@ $('newshot').onclick = () => {
   const end = +Math.min(S.duration, next !== undefined ? next : t + 10, t + 30).toFixed(3);
   if (end - t < 0.5) { say('Not enough room after the playhead for a new shot.'); return; }
   pushUndo();
-  shots.push({src: null, name: `shot_${shots.length + 1}`, start: +t.toFixed(3), end, ease: cur ? cur.ease : 'spline',
+  shots.push({src: null, name: `shot_${shots.length + 1}`, start: +t.toFixed(3), end, cuts: [], ease: cur ? cur.ease : 'spline',
               look: cur ? cur.look : '', grade: Object.assign({}, cur ? cur.grade : S.looks.original.values),
               fx: Object.assign({}, cur && cur.fx ? cur.fx : S.fx_default),
               keyframes: [[+t.toFixed(3), v[0], v[1], v[2], v[3], cur ? cur.ease : 'spline', 1], [end, v[0], v[1], v[2], v[3], cur ? cur.ease : 'spline', 1]]});
@@ -4062,6 +5161,8 @@ addEventListener('keydown', e => {
   else if (e.key === '[') stepKey(-1); else if (e.key === ']') stepKey(1);
   else if (e.key.toLowerCase() === 'k') addKey();
   else if (e.key.toLowerCase() === 'l') userLook(!freeLook);
+  else if (e.key.toLowerCase() === 'i') setMark(0); else if (e.key.toLowerCase() === 'o') setMark(1);
+  else if (e.key.toLowerCase() === 'x') cutOut();
   else if (e.key.toLowerCase() === 'b') showBefore = true;
   else if (e.key === 'Delete' || e.key === 'Backspace') { const i = selK >= 0 ? selK : keyAt(now(), false); if (i >= 0) removeKey(i); }
 });
@@ -4091,7 +5192,7 @@ async function api(path, body) {
 async function save(name) {
   try {
     const j = await api('/api/save', {shots, name: name || null, aspect: S.aspect_name, objects: objects.map(o => ({name: o.name, note: o.note, points: o.points}))});
-    shots = j.shots; S.plan_name = j.plan_name; sel = clamp(sel, 0, shots.length - 1); $('title').textContent = 'Plan: ' + j.plan_name;
+    shots = withCuts(j.shots); S.plan_name = j.plan_name; sel = clamp(sel, 0, shots.length - 1); $('title').textContent = 'Plan: ' + j.plan_name;
     setDirty(false); refresh(); say('Saved ' + j.saved);
   } catch (e) { say('Not saved: ' + e.message, 6000); }
 }
@@ -4149,10 +5250,24 @@ function putStill(source, t, lvl, sig) {
   try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source); stillT = video.currentTime; stillLvl = lvl; stillSig = sig; } catch (e) { /* frame not ready */ }
 }
 v2.addEventListener('seeked', () => putStill(v2, v2.currentTime, 1, ''));
+// The fog map of a shot is measured once, over the whole shot (half a minute and more): while a paused frame
+// waits for it the page asks how far the measurement is and says so, in the read-out and under the fog control.
+let fogProg = null, fogPoll = null;      // {done, total} of a running measurement | null
+function fogWatch(on) {
+  clearInterval(fogPoll); fogPoll = null;
+  const show = st => {
+    fogProg = st && st.state === 'measuring' ? st : null;
+    $('fogstat').textContent = fogProg ? `measuring the lens fog of this shot: ${fogProg.total ? Math.round(100 * fogProg.done / fogProg.total) + '% (' + fogProg.done + ' of ' + fogProg.total + ' key frames)' : '...'}` : '';
+  };
+  if (!on) { show(null); return; }
+  const tick = async () => { try { const st = await api('/api/fog'); if (fogPoll) show(st); } catch (e) { /* server gone */ } };
+  fogPoll = setInterval(tick, 700); tick();
+}
 function loadFull(t, sig, q) {
   fullBusy = true; const img = new Image();
+  if (/&defog=(?!0&)/.test(q)) fogWatch(true);          // this frame has its fog removed: its map may have to be measured first
   const done = ok => {
-    fullBusy = false;
+    fullBusy = false; fogWatch(false);
     if (!ok) { if (++fullBad >= 2) say('Full-resolution frames could not be made for this clip; the preview stays as it is.', 8000); return; }
     fullBad = 0;
     if (sig === stillWanted(video.currentTime)) putStill(img, t, 2, sig);       // still the frame and the settings on screen
@@ -4268,6 +5383,7 @@ $('rshot').onclick = () => render(sel); $('rall').onclick = () => render(null);
 $('rframe').onclick = async () => {      // the frame on screen as a picture
   const sh = shot(), t = shownT(), [w, h] = $('size').value.split('x').map(Number);
   if (!sh || t < sh.start - 0.02 || t > sh.end + 0.02) { say('The playhead is outside this shot: move it to the frame you want a picture of.'); return; }
+  if (cutAt(sh, frameTime(t))) { say('This frame is cut out of the shot: move the playhead to a frame that is kept, or put the stretch back.'); return; }
   video.pause();
   try { await api('/api/frame', {shots, only: sel, t, w, h}); pollJob(); }
   catch (e) { say('Picture not started: ' + e.message, 6000); }
@@ -4303,7 +5419,7 @@ async function start() {
   S = await api('/api/state');
   const left = S.library && S.draft && Array.isArray(S.draft.shots) ? S.draft : null;       // how this clip was left
   if (left && left.aspect) { S.aspect_name = left.aspect; S.aspect = shapeRatio(left.aspect); }
-  shots = left ? left.shots : S.shots; $('title').textContent = 'Plan: ' + S.plan_name; setDirty(left ? !!left.dirty : false);
+  shots = withCuts(left ? left.shots : S.shots); $('title').textContent = 'Plan: ' + S.plan_name; setDirty(left ? !!left.dirty : false);
   objects = left && Array.isArray(left.objects) ? left.objects : (S.objects || []).map(o => ({name: o.name, note: o.note || '', points: o.points}));
   if (left) sel = clamp(left.sel | 0, 0, Math.max(0, shots.length - 1));
   $('lib').style.display = S.library ? '' : 'none';

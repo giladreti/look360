@@ -8,10 +8,37 @@ version = "1.0.0"
 description = "Stitch, stabilise and reframe Insta360 X4 footage with a virtual camera: a web editor and a plan-file CLI on top of ffmpeg."
 readme = "README.md"
 requires-python = ">=3.9"
-# Zero runtime dependencies: ffmpeg/ffprobe do all the pixel work.
+# ffmpeg/ffprobe do the pixel work of a render; numpy, onnxruntime and OpenCV run the editor's finder (detect.py)
+dependencies = [
+    "numpy>=2.0.2",
+    "onnxruntime>=1.20.1",
+    "opencv-python>=4.8",        # outlines of the finder's masks, and cutting a marked thing out by its colours (GrabCut)
+]
+
+[project.optional-dependencies]
+# Prepares the finder's model, once (detect.py: the names it looks for are baked in on first use).
+# ultralytics is AGPL-3.0 and brings torch; without it the editor uses the detector in the browser.
+finder = [
+    "ultralytics>=8.4.0",
+    "torch",
+    "torchvision",
+    "onnx>=1.15",                 # the export for onnxruntime
+    # the tokenizer of the text encoder; named here so that ultralytics does not install it by itself at first use
+    "clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40",
+]
 
 [project.scripts]
 look360 = "look360.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# torch without the CUDA libraries (2 GB less): the export runs once, on the CPU
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+torchvision = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

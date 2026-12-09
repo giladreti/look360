@@ -15,8 +15,8 @@ from .media import MediaInfo, inspect, paired_proxy, resolve_card_path
 from .metadata import FIELDS as METADATA_FIELDS, SETTABLE as METADATA_SETTABLE
 from .plan import make_plan, summarise
 from .render import sheet_png, still_png, view_png
-from .shots import (ensure_plan_master, frame_picture, join_clips, load_plan, parse_shot, plan_direct_insv, reframe,
-                    render_plan, save_plan, verify_stability)
+from .shots import (ensure_plan_master, frame_picture, join_clips, load_plan, parse_shot, parse_span, plan_direct_insv,
+                    reframe, render_plan, save_plan, trim_plan, verify_stability)
 from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC,
                      DEFAULT_DIVE_WATER_FOV, MASTER_SIZE,
                      PROXY_SIZE, PROJECTION_NAMES, PROJECTIONS, stitch_one)
@@ -213,6 +213,13 @@ def cmd_render(args):
     if args.insv:
         plan = {**plan, "insv": args.insv}
     show = not args.quiet
+    if args.cut or args.keep:
+        # trimming for this run: stretches left out of, or alone kept of, whatever shots they fall into
+        plan, gone = trim_plan(plan, cuts=[parse_span(c) for c in args.cut or []],
+                               keeps=[parse_span(k) for k in args.keep or []])
+        if show:
+            for name in gone:
+                print(f"nothing is kept of '{name}': left out of this run")
     # A plan with an .insv renders straight from the lenses (one GPU pass, no equirect master):
     # always for dive-case footage, and for bare lenses when no master has been stitched --
     # unless the two-step master route is asked for.
@@ -628,6 +635,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--join", metavar="FILM.mp4",
                    help="also join the rendered shots into one film (picture stream-copied; sound faded "
                         "like each shot's own \"fade\")")
+    p.add_argument("--cut", action="append", default=None, metavar="FROM-TO",
+                   help="direct renders: leave this stretch of the clip out of whatever shot it falls into, for this "
+                        "run (seconds or m:ss, e.g. --cut 12.5-20 --cut 1:02-1:30; may be repeated). A shot with "
+                        "cuts is still one clip: its pieces are joined. Adds to the plan's own \"cuts\"")
+    p.add_argument("--keep", action="append", default=None, metavar="FROM-TO",
+                   help="direct renders: keep only these stretches of the clip (may be repeated); everything else "
+                        "is cut out of the shots, and a shot nothing is kept of is left out")
     p.add_argument("--look", default=None, metavar="NAME",
                    help="direct renders: colour filter for every shot -- " + ", ".join(LOOKS) + " (original = as the "
                         "camera recorded it). Replaces the plan's \"look\" and \"grade\"; see `look360 looks`")

@@ -91,8 +91,8 @@ times in the clip, not in the shot.
 - `"curve": 1` with a field of view of 130 to 150 is the wide, action-camera view.
   It is the default to reach for, because of sharpness (next section).
 
-Everything else a plan can say (transitions per keyframe, speed, small world, looks,
-corrections, fades, dive-case footage, objects) is in `references/plan-format.md`.
+Everything else a plan can say (transitions per keyframe, speed, cuts inside a shot,
+small world, looks, corrections, fades, dive-case footage, objects) is in `references/plan-format.md`.
 Read it before you use a key you have not used in this session.
 
 ### 4. Check before the long render
