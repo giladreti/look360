@@ -40,6 +40,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
+import numpy as np
+
 from .calib import (
     DEFAULT_DIVE_AIR_FOV,
     DEFAULT_DIVE_WATER_CUBIC,
@@ -51,10 +53,12 @@ from .calib import (
     SeamFlowSolution,
     _dive_case_on,
     dive_case_solution,
+    dive_rim_positions,
     dive_water_lens_lut,
     dive_water_true_angle,
     measure_dive_rims,
     parse_insv_calibration,
+    raw_frames,
     solve_clip_seam_flow,
     steady_seam_flow,
 )
@@ -194,6 +198,21 @@ def _feather_mask(src: str, w: int, h: int, fov: float,
             f"[my][mu][mv]mergeplanes=0x001020:yuv420p[mk]")
 
 
+@functools.lru_cache(maxsize=4)
+def _seam_band(w: int, h: int) -> np.ndarray:
+    """The pixels of a ``w`` x ``h`` equirect picture that lie 87.5-92.5 degrees from the front lens
+    axis, as positions row by row.  Where the band ends is decided with ``math`` (a pixel on its
+    edge must not change sides with numpy's arc cosine), once per size."""
+    band = []
+    for y in range(h):
+        sin_c = math.sin(math.pi * y / h)
+        for x in range(w):
+            cc = max(-1.0, min(1.0, sin_c * math.cos(math.pi * (2.0 * x / w - 1.0))))
+            if 87.5 <= math.degrees(math.acos(cc)) <= 92.5:
+                band.append(y * w + x)
+    return np.array(band, dtype=np.intp)
+
+
 @functools.lru_cache(maxsize=32)
 def _calibrate_color_cached(path_str: str, kind: str, width: int, height: int,
                             duration: float, fov: float,
@@ -228,32 +247,16 @@ def _calibrate_color_cached(path_str: str, kind: str, width: int, height: int,
     plane = w * h
     if len(raw) < 6 * plane:
         return "", ""
-    y0, y1 = raw[0:plane], raw[plane:2 * plane]
-    u0, u1 = raw[2 * plane:3 * plane], raw[3 * plane:4 * plane]
-    v0, v1 = raw[4 * plane:5 * plane], raw[5 * plane:6 * plane]
-    y_ratios: list[float] = []
-    u_diffs: list[int] = []
-    v_diffs: list[int] = []
-    for y in range(h):
-        sin_c = math.sin(math.pi * y / h)
-        for x in range(w):
-            cc = max(-1.0, min(1.0, sin_c * math.cos(math.pi * (2.0 * x / w - 1.0))))
-            ang = math.degrees(math.acos(cc))
-            if 87.5 <= ang <= 92.5:
-                idx = y * w + x
-                yv0, yv1 = y0[idx], y1[idx]
-                if 25 < yv0 < 230 and 25 < yv1 < 230:
-                    y_ratios.append(yv1 / yv0)
-                    u_diffs.append(u1[idx] - u0[idx])
-                    v_diffs.append(v1[idx] - v0[idx])
-    if len(y_ratios) < 50:
+    # the six planes (Y, U, V; the front lens' sphere above the rear's) where both lenses see the seam
+    planes = np.frombuffer(raw, dtype=np.uint8, count=6 * plane).reshape(6, plane)
+    y0, y1, u0, u1, v0, v1 = planes[:, _seam_band(w, h)].astype(np.int64)
+    lit = (25 < y0) & (y0 < 230) & (25 < y1) & (y1 < 230)
+    n_lit = int(lit.sum())
+    if n_lit < 50:
         return "", ""
-    y_ratios.sort()
-    u_diffs.sort()
-    v_diffs.sort()
-    med_yr = y_ratios[len(y_ratios) // 2]
-    med_ud = u_diffs[len(u_diffs) // 2]
-    med_vd = v_diffs[len(v_diffs) // 2]
+    med_yr = float(np.sort(y1[lit] / y0[lit])[n_lit // 2])
+    med_ud = int(np.sort(u1[lit] - u0[lit])[n_lit // 2])
+    med_vd = int(np.sort(v1[lit] - v0[lit])[n_lit // 2])
     gy0 = max(0.85, min(1.18, math.sqrt(med_yr)))
     gy1 = 1.0 / gy0
     du = max(-14.0, min(14.0, med_ud * 0.5))
@@ -2035,15 +2038,20 @@ def _dive_rim_table_cached(resolved_src: str, mtime_ns: int, kind: str, calib: D
                   f"[0:v:0]fps={rim_fps:g},scale=832:832:flags=bilinear[b];[a][b]hstack=inputs=2,format=gray"]
     else:
         rim_in = ["-i", str(src), "-vf", f"fps={rim_fps:g},scale=1664:832:flags=bilinear,format=gray"]
+    # Of every frame only the pixels the measurement looks at are kept (8640 of 1.4 million): all the
+    # frames of a 7-minute clip at once were 1.2 GB.
+    places = np.maximum(dive_rim_positions(1664, 832, calib, swap=swap), 0)
+    kept = []
     try:
-        rim_raw = subprocess.check_output(
-            ["ffmpeg", "-v", "error"] + hwaccel_input_args() + rim_in + ["-f", "rawvideo", "-"])
+        for frame in raw_frames(["ffmpeg", "-v", "error"] + hwaccel_input_args() + rim_in + ["-f", "rawvideo", "-"],
+                                1664 * 832):
+            kept.append(np.frombuffer(frame, dtype=np.uint8)[places])
     except Exception:
-        rim_raw = b""
-    n_rim = len(rim_raw) // (1664 * 832)
+        kept = []
+    n_rim = len(kept)
     rims = measure_dive_rims(
-        rim_raw, 1664, 832, [i / rim_fps for i in range(n_rim)], calib,
-        swap=swap, water_segments=list(water_segments),
+        np.array(kept, dtype=np.uint8).reshape(n_rim, len(places)), 1664, 832,
+        [i / rim_fps for i in range(n_rim)], calib, swap=swap, water_segments=list(water_segments),
     )
     return (tuple(rims["air"][0]), tuple(rims["air"][1]), tuple(rims["water"][0]), tuple(rims["water"][1]))
 
@@ -2420,6 +2428,7 @@ def flow_filter_graph(
     quiet: bool = False,
     seam_row: tuple[list[float], list[float]] | None = None,
     extra_inputs: list[str] | None = None,
+    seam_rows: list[tuple[list[float], list[float]]] | None = None,
 ) -> tuple[str, list[str]]:
     """Bare-lens counterpart of :func:`dive_filter_graph`: the factory-calibrated seam-flow stitch
     (1D epipolar parallax, optimal seam, multi-band seam belt) for exactly ``n_frames`` frames
@@ -2435,7 +2444,9 @@ def flow_filter_graph(
     of solving them here: they are fed to the kernels as a data image, which is a second ffmpeg
     input -- its arguments are appended to ``extra_inputs`` and belong after the camera file's
     ``-i``.  The kernel text then is the same for every frame, so the driver's kernel cache makes
-    every frame after the first start at once.
+    every frame after the first start at once.  ``seam_rows`` does the same for ``n_frames`` frames
+    that need not follow each other (the key frames of a stretch, see :func:`look360.shots.sphere_strip`):
+    one row per frame, in the order the frames arrive.
     """
     if info.kind != "dual2":
         zero_copy = False            # the two lenses have to be cropped out of one frame first
@@ -2443,14 +2454,16 @@ def flow_filter_graph(
     f_k0 = max(0, frame_base - 6)                       # first seam keyframe: a few frames of lead
     fps = Fraction(fps_f).limit_denominator(1001)
     fl_lines: list[str] = []
-    if seam_row is not None:
+    rows_in = list(seam_rows) if seam_rows else ([seam_row] if seam_row is not None else None)
+    if rows_in is not None:
         # the frame's seam parameters as data: nothing frame-specific in the kernel text
-        n_bins = len(seam_row[0])
+        n_bins = len(rows_in[0][0])
         flow = SeamFlowSolution(n_keys=1, n_bins=n_bins, key_step_frames=1.0, shifts_rad=[0.0] * n_bins,
                                 seam_delta_rad=[0.0] * n_bins, color_gains=[], rad_scales=[1.0], water_probs=[0.0])
-        data, dw, dh = seam_row_image(seam_row[0], seam_row[1])
+        blobs = [seam_row_image(r[0], r[1]) for r in rows_in]
+        dw, dh = blobs[0][1], blobs[0][2]
         row_path = td / f"seam_row_{os.getpid()}_{threading.get_ident()}.nv12"       # data, not kernel text
-        row_path.write_bytes(data)
+        row_path.write_bytes(b"".join(b[0] for b in blobs))
         if extra_inputs is None:
             raise LookError("seam_row needs extra_inputs for the data image's ffmpeg input")
         extra_inputs += ["-f", "rawvideo", "-pixel_format", "nv12", "-video_size", f"{dw}x{dh}",
@@ -2472,7 +2485,7 @@ def flow_filter_graph(
     cl_path.write_text(_format_flow_cl(
         flow, w, front_cal, rear_cal, calib.crop_ratio,
         key_base=float(frame_base - f_k0), view_mats=view_mats, view_curve=view_curve,
-        limited_out=limited_out and rng_main == "pc", rolling=rolling, flow_img=seam_row is not None))
+        limited_out=limited_out and rng_main == "pc", rolling=rolling, flow_img=rows_in is not None))
     down_path = td / "mb_down.cl"
     down_path.write_text(_OPENCL_MB_DOWN_SRC)
     util_path = td / "gpu_util.cl"

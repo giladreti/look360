@@ -32,6 +32,8 @@ import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+import numpy as np
+
 from .gyro import INSV_MAGIC, Mat3, matmul, matvec
 from .media import MediaInfo, inspect, paired_proxy
 from .util import hwaccel_input_args
@@ -158,19 +160,34 @@ def _parse_calib_cached(resolved_path: str, mtime_ns: int) -> DualCalib | None:
             f.seek(sz - 78)
             rec_id, rec_len = struct.unpack("<HI", f.read(6))
             if rec_id != 0 or rec_len < 10 or rec_len > extra_size - 78:
-                return None
-            f.seek(sz - 78 - rec_len)
-            tbl = f.read(rec_len)
-            r101 = None
-            for off in range(0, len(tbl) - 9, 10):
-                rid, rlen, roff = struct.unpack("<HII", tbl[off:off + 10])
-                if rid == 0x0101 and 0 < rlen <= extra_size:
-                    r101 = (rlen, roff)
-                    break
-            if r101 is None:
-                return None
-            f.seek(start_meta + r101[1])
-            data = f.read(r101[0])
+                # No record directory: a photo (.insp) chains its records backwards from the footer,
+                # each followed by its id and length.  Record 0x0101 is the same there.
+                data, pos = b"", sz - 72
+                while pos - 6 > start_meta:
+                    f.seek(pos - 6)
+                    rid, rlen = struct.unpack("<HI", f.read(6))
+                    if rlen <= 0 or pos - 6 - rlen < start_meta:
+                        break
+                    if rid == 0x0101:
+                        f.seek(pos - 6 - rlen)
+                        data = f.read(rlen)
+                        break
+                    pos -= 6 + rlen
+                if not data:
+                    return None
+            else:
+                f.seek(sz - 78 - rec_len)
+                tbl = f.read(rec_len)
+                r101 = None
+                for off in range(0, len(tbl) - 9, 10):
+                    rid, rlen, roff = struct.unpack("<HII", tbl[off:off + 10])
+                    if rid == 0x0101 and 0 < rlen <= extra_size:
+                        r101 = (rlen, roff)
+                        break
+                if r101 is None:
+                    return None
+                f.seek(start_meta + r101[1])
+                data = f.read(r101[0])
     except OSError:
         return None
 
@@ -407,10 +424,35 @@ def dive_water_lens_lut(water_fov: float = DEFAULT_DIVE_WATER_FOV,
 
 
 DIVE_RIM_BINS = 72             # 5-deg image-azimuth bins of the per-lens usable-rim tables
+_DIVE_RIM_RADII = [1150.0 + 6.0 * k for k in range(60)]       # px (2880 grid) along each azimuth
+
+
+def dive_rim_positions(width: int, height: int, calib: DualCalib, *, swap: bool = False) -> list[int]:
+    """Where :func:`measure_dive_rims` looks in a gray ``[rear | front]`` frame of ``width`` x
+    ``height``: the pixel (as an offset into the frame) at every 5-deg image azimuth and every
+    radius of ``_DIVE_RIM_RADII``, front lens first, ``-1`` where that lies off the lens image.
+    8640 pixels of a frame of 1.4 million: only these need keeping while a clip is read."""
+    w2 = width // 2
+    front_cal = calib.rear if swap else calib.front
+    rear_cal = calib.front if swap else calib.rear
+    scale = w2 / 2880.0
+    out: list[int] = []
+    for lens, x_off in ((front_cal, w2), (rear_cal, 0)):
+        crop_h = lens.ref_h * calib.crop_ratio
+        cx = (0.5 + lens.cx_off / crop_h) * 2880.0
+        cy = (0.5 + lens.cy_off / crop_h) * 2880.0
+        for j in range(DIVE_RIM_BINS):
+            az = (j + 0.5) * (2.0 * math.pi / DIVE_RIM_BINS)
+            ca, sa = math.cos(az), math.sin(az)
+            for r in _DIVE_RIM_RADII:
+                x = int((cx + r * ca) * scale)
+                y = int((cy + r * sa) * scale)
+                out.append(y * width + x_off + x if 1 <= x < w2 - 1 and 1 <= y < height - 1 else -1)
+    return out
 
 
 def measure_dive_rims(
-    frames: bytes,
+    frames: "bytes | np.ndarray",
     width: int,
     height: int,
     frame_times: list[float],
@@ -423,14 +465,21 @@ def measure_dive_rims(
 ) -> dict[str, tuple[list[float], list[float]]]:
     """Per-medium, per-lens usable image radius (2880-grid px) for every 5-deg image azimuth.
 
-    ``frames`` are gray ``[rear | front]`` side-by-side frames sampled through the clip.  In air,
-    a pixel that stays dark (90th percentile over all in-air frames below 90% of the same
+    ``frames`` are gray ``[rear | front]`` side-by-side frames sampled through the clip -- whole
+    frames one after another (bytes), or of every frame only the pixels at
+    :func:`dive_rim_positions` (an array ``[frames, positions]``, which is all that is looked at).
+    In air, a pixel that stays dark (90th percentile over all in-air frames below 90% of the same
     azimuth's interior level) is not scene but a part of the dive case / grip intruding into the
     view: each azimuth's limit is the first persistently dark radius minus a safety margin, capped
     at ``default_rim_air``.  Azimuths that are dark everywhere are uninformative and keep the cap.
     """
-    n_frames = len(frames) // (width * height)
-    w2 = width // 2
+    places = dive_rim_positions(width, height, calib, swap=swap)
+    if isinstance(frames, np.ndarray):
+        samples = frames
+    else:
+        whole = np.frombuffer(frames, dtype=np.uint8, count=(len(frames) // (width * height)) * width * height)
+        samples = whole.reshape(-1, width * height)[:, np.maximum(places, 0)]
+    n_frames = len(samples)
     probs = water_weights(frame_times[:n_frames], water_segments)
     groups = {
         "air": [i for i in range(n_frames) if probs[i] <= 0.02],
@@ -438,33 +487,21 @@ def measure_dive_rims(
         # (the deep-water antisolar shadow, a hull), not hardware.
         "water": [],
     }
-    front_cal = calib.rear if swap else calib.front
-    rear_cal = calib.front if swap else calib.rear
-    radii = [1150.0 + 6.0 * k for k in range(60)]
-    scale = w2 / 2880.0
+    radii = _DIVE_RIM_RADII
     out: dict[str, tuple[list[float], list[float]]] = {}
     for medium, idxs in groups.items():
         tables: list[list[float]] = []
         cap = default_rim_air if medium == "air" else default_rim
-        for lens, x_off in ((front_cal, w2), (rear_cal, 0)):
+        # each pixel's 90th percentile over the medium's frames (the value a sorted list has there)
+        kth = (len(idxs) * 9) // 10
+        dark = np.partition(samples[idxs], kth, axis=0)[kth].tolist() if len(idxs) >= 10 else []
+        for lens in range(2):                                           # front, rear
             limits = [cap] * DIVE_RIM_BINS
             if len(idxs) >= 10:
-                crop_h = lens.ref_h * calib.crop_ratio
-                cx = (0.5 + lens.cx_off / crop_h) * 2880.0
-                cy = (0.5 + lens.cy_off / crop_h) * 2880.0
                 for j in range(DIVE_RIM_BINS):
-                    az = (j + 0.5) * (2.0 * math.pi / DIVE_RIM_BINS)
-                    ca, sa = math.cos(az), math.sin(az)
-                    p90: list[float | None] = []
-                    for r in radii:
-                        x = int((cx + r * ca) * scale)
-                        y = int((cy + r * sa) * scale)
-                        if not (1 <= x < w2 - 1 and 1 <= y < height - 1):
-                            p90.append(None)
-                            continue
-                        pos = y * width + x_off + x
-                        vals = sorted(frames[i * width * height + pos] for i in idxs)
-                        p90.append(float(vals[(len(vals) * 9) // 10]))
+                    at = (lens * DIVE_RIM_BINS + j) * len(radii)
+                    p90: list[float | None] = [float(dark[at + k]) if places[at + k] >= 0 else None
+                                               for k in range(len(radii))]
                     inner = sorted(v for r, v in zip(radii, p90) if r <= 1240.0 and v is not None)
                     if not inner or inner[len(inner) // 2] < 30.0:
                         continue
@@ -530,6 +567,208 @@ def water_weights(
     return out
 
 
+def raw_frames(cmd: list, frame_bytes: int):
+    """The frames of the raw video an ffmpeg command writes to its standard output, one ``bytes``
+    object of ``frame_bytes`` at a time.  Raises ``subprocess.CalledProcessError`` at the end if the
+    command failed, like ``subprocess.check_output`` -- which held the whole stream at once: 3.6 GB
+    for the seam samples of a 7-minute clip, 1.2 GB for its dive-case rim frames."""
+    proc = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE)
+    whole = False
+    try:
+        while True:
+            frame = proc.stdout.read(frame_bytes)
+            if len(frame) < frame_bytes:
+                whole = True
+                break
+            yield frame
+    finally:
+        proc.stdout.close()
+        if not whole:                       # the reader gave up: ffmpeg need not finish
+            proc.kill()
+        code = proc.wait()
+    if code != 0:
+        raise subprocess.CalledProcessError(code, cmd)
+
+
+# The seam solver's search grids
+_NCC_SHIFTS_DEG = [d * 0.25 for d in range(-2, 16)]       # parallax candidates: -0.50 deg to +3.75 deg (18 steps)
+_NCC_AZ_OFFS = [math.radians(a) for a in (-2.0, -1.0, 0.0, 1.0, 2.0)]
+_NCC_DT_OFFS = [math.radians(t) for t in (-0.6, 0.0, 0.6)]
+_DP_DELTAS_DEG = [d * 0.5 for d in range(-8, 9)]          # seam offsets: -4.0 .. +4.0 deg (17 states)
+_DP_SHIFTS_DEG = [d * 0.25 for d in range(-1, 13)]        # parallax levels of the seam cost: -0.25 .. +3.00 deg (14)
+_DP_WIN_PTS = [(0.0, 0.0), (-0.75, 0.0), (0.75, 0.0), (0.0, -1.0), (0.0, 1.0)]
+
+
+@dataclass(frozen=True, eq=False)
+class _SeamLuts:
+    """Where the solver looks in a sampled frame (``[front; rear]`` stacked, see
+    :func:`solve_clip_seam_flow`): pixel positions per azimuth bin, as index arrays."""
+    ncc_ok: np.ndarray       # [bins, candidates]: the parallax candidates whose 15 points lie inside both lenses,
+    ncc_s: np.ndarray        #   in the order they are tried; their shift (rad),
+    ncc_pen: np.ndarray      #   the penalty on it,
+    ncc_i0: np.ndarray       #   [bins, candidates, 15] and the points in the front lens
+    ncc_i1: np.ndarray       #   and in the rear lens
+    color: tuple             # per bin: (front y, rear y, front uv, rear uv) of the colour samples
+    dp_pen: np.ndarray       # [bins, seam offsets, parallax levels]: static cost of putting the seam there
+    dp_idx: np.ndarray       # [bins, seam offsets, parallax levels, 5, 6]: a point and its two neighbours, front and rear
+    valid_m: tuple           # the seam offsets that stay inside the real overlap
+
+
+@functools.lru_cache(maxsize=8)
+def _seam_luts(front_cal: LensCalib, rear_cal: LensCalib, crop_ratio: float, rad_scale: float, is_water: bool,
+               n_bins: int, S: int) -> _SeamLuts:
+    """The solver's pixel positions for one pair of lenses at one refraction scale.  They depend on
+    the calibration alone, not on the frames: kept, so that a render of many shots (a seam solve
+    each) and the editor's single frames build them once (0.3 s) instead of every time.  Worked out
+    one ray at a time with ``math``: a position is the integer part of a projection, and numpy's
+    cosines are not promised to round the same way."""
+    S2 = S // 2
+    cands_deg = _NCC_SHIFTS_DEG
+    cands_rad = [math.radians(d) for d in cands_deg]
+    az_offs, dt_offs = _NCC_AZ_OFFS, _NCC_DT_OFFS
+    deltas_deg = _DP_DELTAS_DEG
+    M = len(deltas_deg)
+    dp_s_rad = [math.radians(d) for d in _DP_SHIFTS_DEG]
+    win_pts = _DP_WIN_PTS
+
+    lut = []
+    color_lut = []
+    dp_lut = []
+    # Measure actual 90-deg radius at this rad_scale to bound Viterbi seam carving
+    # strictly within the real overlap (prevents carving into underwater subjects when
+    # underwater FOV is ~181-182 deg and overlap margin is narrow).
+    _, _, r90 = project_lens_norm(
+        front_cal, 1.0, 0.0, 0.0, crop_ratio=crop_ratio, rad_scale=rad_scale,
+    )
+    r_rim_cap = 1436.0 if is_water else min(1400.0, 1398.0 * rad_scale)
+    r_valid_ncc = min(1434.0, 1422.0 * rad_scale)
+    r_valid_col = 1432.0 if is_water else min(1395.0, 1395.0 * rad_scale)
+    r_rim_dp = r_rim_cap
+    r_nadir_dp = min(1410.0, 1352.0 * rad_scale)
+    max_dd = 4.0 if r90 <= 1370.0 else max(0.0, min(4.0, (r_rim_cap - r90) / 16.0))
+    valid_m = [m for m, dd in enumerate(deltas_deg) if abs(dd) <= max_dd + 1e-6] or [M // 2]
+
+    # Radial band just inside 90 deg on each lens for robust 1D Poisson YUV boundary matching
+    col_thetas = (
+        [math.radians(a) for a in (85.0, 86.2, 87.3, 88.2, 89.0)]
+        if is_water
+        else [math.radians(a) for a in (86.5, 87.5, 88.5, 89.2)]
+    )
+
+    for bi in range(n_bins):
+        az = (bi + 0.5) * (2.0 * math.pi / n_bins)
+        is_nadir = (math.sin(az) < -0.82)
+        bin_entries = []
+        bin_col: list[tuple[int, int, int, int]] = []
+        if math.sin(az) >= -0.91:
+            for ci, (s_deg, s_rad) in enumerate(zip(cands_deg, cands_rad)):
+                idx0 = []
+                idx1 = []
+                valid = True
+                for da in az_offs:
+                    aa = az + da
+                    ca, sa = math.cos(aa), math.sin(aa)
+                    for dt in dt_offs:
+                        th = math.pi * 0.5 + dt
+                        st, ct = math.sin(th), math.cos(th)
+                        dx, dy, dz = st * ca, st * sa, ct
+                        u0, v0, r0 = project_lens_norm(
+                            front_cal, dx, -dy, dz,
+                            crop_ratio=crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
+                        )
+                        u1, v1, r1 = project_lens_norm(
+                            rear_cal, -dx, -dy, -dz,
+                            crop_ratio=crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
+                        )
+                        if (r0 > r_valid_ncc or r1 > r_valid_ncc or
+                                not (0.01 < u0 < 0.99 and 0.01 < v0 < 0.99 and
+                                     0.01 < u1 < 0.99 and 0.01 < v1 < 0.99)):
+                            valid = False
+                            break
+                        idx0.append(int(v0 * S) * S + int(u0 * S))
+                        idx1.append((S + int(v1 * S)) * S + int(u1 * S))
+                    if not valid:
+                        break
+                if valid:
+                    bin_entries.append((s_rad, 0.005 * abs(s_deg), tuple(idx0), tuple(idx1)))
+
+            if not is_nadir:
+                ca, sa = math.cos(az), math.sin(az)
+                for th_c in col_thetas:
+                    st_c, ct_c = math.sin(th_c), math.cos(th_c)
+                    u0, v0, r0 = project_lens_norm(
+                        front_cal, st_c * ca, -st_c * sa, ct_c,
+                        crop_ratio=crop_ratio, rad_scale=rad_scale,
+                    )
+                    u1, v1, r1 = project_lens_norm(
+                        rear_cal, -st_c * ca, -st_c * sa, ct_c,
+                        crop_ratio=crop_ratio, rad_scale=rad_scale,
+                    )
+                    if r0 <= r_valid_col and r1 <= r_valid_col and (
+                        0.008 < u0 < 0.992 and 0.008 < v0 < 0.992
+                        and 0.008 < u1 < 0.992 and 0.008 < v1 < 0.992
+                    ):
+                        y0_i = int(v0 * S) * S + int(u0 * S)
+                        y1_i = (S + int(v1 * S)) * S + int(u1 * S)
+                        uv0_i = int(v0 * S2) * S2 + int(u0 * S2)
+                        uv1_i = (S2 + int(v1 * S2)) * S2 + int(u1 * S2)
+                        bin_col.append((y0_i, y1_i, uv0_i, uv1_i))
+        lut.append(bin_entries)
+        color_lut.append(tuple(bin_col))
+
+        # Viterbi DP cost LUT for this bin
+        bi_m_list = []
+        for m, dd in enumerate(deltas_deg):
+            m_s_list = []
+            for s_rad in dp_s_rad:
+                pts_idx = []
+                rim_acc = 0.0
+                for d_th, d_az in win_pts:
+                    th = math.pi * 0.5 + math.radians(dd + d_th)
+                    st, ct = math.sin(th), math.cos(th)
+                    aa = az + math.radians(d_az)
+                    ca, sa = math.cos(aa), math.sin(aa)
+                    u0, v0, r0 = project_lens_norm(
+                        front_cal, st * ca, -st * sa, ct,
+                        crop_ratio=crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
+                    )
+                    u1, v1, r1 = project_lens_norm(
+                        rear_cal, -st * ca, -st * sa, -ct,
+                        crop_ratio=crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
+                    )
+                    x0 = max(1, min(S - 3, int(u0 * S)))
+                    y0 = max(1, min(S - 3, int(v0 * S)))
+                    x1 = max(1, min(S - 3, int(u1 * S)))
+                    y1 = max(1, min(S - 3, int(v1 * S)))
+                    i0 = y0 * S + x0
+                    i1 = (S + y1) * S + x1
+                    pts_idx.append((i0, i0 + 2, i0 + 2 * S, i1, i1 + 2, i1 + 2 * S))
+                    rim_acc += 5.0 * max(0.0, r0 - r_rim_dp) + 5.0 * max(0.0, r1 - r_rim_dp)
+                    if is_nadir:
+                        rim_acc += 8.0 * max(0.0, r0 - r_nadir_dp)
+                static_pen = (rim_acc / len(win_pts)) + 0.35 * abs(dd)
+                m_s_list.append((static_pen, tuple(pts_idx)))
+            bi_m_list.append(m_s_list)
+        dp_lut.append(bi_m_list)
+
+    # The same tables as arrays, so that a frame is read at all of a step's positions in one go
+    n_c, n_p = len(cands_deg), len(az_offs) * len(dt_offs)
+    ncc_ok = np.zeros((n_bins, n_c), dtype=bool)
+    ncc_s = np.zeros((n_bins, n_c))
+    ncc_pen = np.zeros((n_bins, n_c))
+    ncc_i0 = np.zeros((n_bins, n_c, n_p), dtype=np.intp)
+    ncc_i1 = np.zeros((n_bins, n_c, n_p), dtype=np.intp)
+    for bi, entries in enumerate(lut):
+        for c, (s_rad, pen, idx0, idx1) in enumerate(entries):      # in the order they are tried
+            ncc_ok[bi, c], ncc_s[bi, c], ncc_pen[bi, c] = True, s_rad, pen
+            ncc_i0[bi, c], ncc_i1[bi, c] = idx0, idx1
+    dp_pen = np.array([[[e[0] for e in m_s] for m_s in bi_m] for bi_m in dp_lut])
+    dp_idx = np.array([[[e[1] for e in m_s] for m_s in bi_m] for bi_m in dp_lut], dtype=np.intp)
+    for a in (ncc_ok, ncc_s, ncc_pen, ncc_i0, ncc_i1, dp_pen, dp_idx):
+        a.flags.writeable = False
+    return _SeamLuts(ncc_ok, ncc_s, ncc_pen, ncc_i0, ncc_i1, tuple(color_lut), dp_pen, dp_idx, tuple(valid_m))
+
+
 def solve_clip_seam_flow(
     info: MediaInfo,
     calib: DualCalib,
@@ -559,6 +798,16 @@ def solve_clip_seam_flow(
     209 deg) except inside the explicit ``water_segments`` ``[(start, end), ...]``
     (seconds), which use ``water_fov`` (default 181.5 deg). Boundaries cross-fade
     over 0.4 s. There is no automatic water detection.
+
+    The sampled frames are read from ffmpeg one at a time (all of a 7-minute clip at once were
+    3.6 GB).  Per frame, the two steps that read the most pixels -- the parallax match (72 bins x
+    18 candidates x 15 points in each lens) and the cost of every seam position (72 x 17 x 5
+    points with their neighbours) -- read them with numpy: 6-8 ms of Python a frame became 2 ms.
+    The results are the scalar code's, number for number: sums are added in its order (a loop over
+    the 15 points, arrays across bins and candidates), and whatever takes ``math.exp`` or ``**``
+    (the bilateral smoothing) and the short loops over a ring of 72 bins (the path through the
+    seam costs, the colour medians) are left as they were.  Most of a solve is ffmpeg decoding the
+    preview file, which none of this changes.
     """
     src_info = info
     if info.kind == "dual2":
@@ -591,178 +840,35 @@ def solve_clip_seam_flow(
               f"[f0][f1]vstack=inputs=2[o]")
 
     seek = ["-ss", f"{max(0.0, window[0]):.6f}", "-t", f"{max(0.05, window[1]):.6f}"] if window else []
-    raw = subprocess.check_output(
-        ["ffmpeg", "-v", "error"] + hwaccel_input_args() + seek
-        + ["-i", str(src_info.path), "-filter_complex", fc,
-           "-map", "[o]", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]
-    )
+    cmd = (["ffmpeg", "-v", "error"] + hwaccel_input_args() + seek
+           + ["-i", str(src_info.path), "-filter_complex", fc,
+              "-map", "[o]", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
 
     y_plane = S * (2 * S)
     uv_plane = S2 * S
     frame_bytes = y_plane + 2 * uv_plane
-    n_keys = max(1, len(raw) // frame_bytes)
 
     front_cal = calib.rear if swap else calib.front
     rear_cal = calib.front if swap else calib.rear
 
     # --- Explicit dive-case refraction (per-segment, from the plan / CLI) ---
     dive_case_active = _dive_case_on(dive_case)
-    water_probs = [0.0] * n_keys
-    rad_scales = [1.0] * n_keys
-    submerged_frac = 0.0
     water_scale = 1.0
     air_scale = 1.0
-
     if dive_case_active:
-        key_times = [k * key_step / fps_video for k in range(n_keys)]
-        water_probs = water_weights(key_times, water_segments)
-        submerged_frac = sum(1 for wp in water_probs if wp >= 0.5) / max(1, n_keys)
         water_scale = FACTORY_REF_FOV / max(176.0, float(water_fov))
         air_scale = FACTORY_REF_FOV / max(176.0, float(air_fov))
-        for k in range(n_keys):
-            rad_scales[k] = air_scale + (water_scale - air_scale) * water_probs[k]
 
-    # --- Precomputed LUT builders (for water_scale / air_scale) ---
-    cands_deg = [d * 0.25 for d in range(-2, 16)]  # -0.50 deg to +3.75 deg (18 steps)
-    cands_rad = [math.radians(d) for d in cands_deg]
-    az_offs = [math.radians(a) for a in (-2.0, -1.0, 0.0, 1.0, 2.0)]
-    dt_offs = [math.radians(t) for t in (-0.6, 0.0, 0.6)]
-
-    deltas_deg = [d * 0.5 for d in range(-8, 9)]  # -4.0 .. +4.0 deg (17 states)
+    # --- Precomputed LUTs (for water_scale / air_scale) ---
+    deltas_deg = _DP_DELTAS_DEG
     M = len(deltas_deg)
-    dp_s_deg = [d * 0.25 for d in range(-1, 13)]  # -0.25 .. +3.00 deg (14 levels)
-    dp_s_rad = [math.radians(d) for d in dp_s_deg]
-    n_dp_s = len(dp_s_deg)
-    win_pts = [(0.0, 0.0), (-0.75, 0.0), (0.75, 0.0), (0.0, -1.0), (0.0, 1.0)]
-
-    def _build_luts(rad_scale: float, *, is_water: bool = False):
-        lut = []
-        color_lut = []
-        dp_lut = []
-        # Measure actual 90-deg radius at this rad_scale to bound Viterbi seam carving
-        # strictly within the real overlap (prevents carving into underwater subjects when
-        # underwater FOV is ~181-182 deg and overlap margin is narrow).
-        _, _, r90 = project_lens_norm(
-            front_cal, 1.0, 0.0, 0.0, crop_ratio=calib.crop_ratio, rad_scale=rad_scale,
-        )
-        r_rim_cap = 1436.0 if is_water else min(1400.0, 1398.0 * rad_scale)
-        r_valid_ncc = min(1434.0, 1422.0 * rad_scale)
-        r_valid_col = 1432.0 if is_water else min(1395.0, 1395.0 * rad_scale)
-        r_rim_dp = r_rim_cap
-        r_nadir_dp = min(1410.0, 1352.0 * rad_scale)
-        max_dd = 4.0 if r90 <= 1370.0 else max(0.0, min(4.0, (r_rim_cap - r90) / 16.0))
-        valid_m = [m for m, dd in enumerate(deltas_deg) if abs(dd) <= max_dd + 1e-6] or [M // 2]
-
-        # Radial band just inside 90 deg on each lens for robust 1D Poisson YUV boundary matching
-        col_thetas = (
-            [math.radians(a) for a in (85.0, 86.2, 87.3, 88.2, 89.0)]
-            if is_water
-            else [math.radians(a) for a in (86.5, 87.5, 88.5, 89.2)]
-        )
-
-        for bi in range(n_bins):
-            az = (bi + 0.5) * (2.0 * math.pi / n_bins)
-            is_nadir = (math.sin(az) < -0.82)
-            bin_entries = []
-            bin_col: list[tuple[int, int, int, int]] = []
-            if math.sin(az) >= -0.91:
-                for ci, (s_deg, s_rad) in enumerate(zip(cands_deg, cands_rad)):
-                    idx0 = []
-                    idx1 = []
-                    valid = True
-                    for da in az_offs:
-                        aa = az + da
-                        ca, sa = math.cos(aa), math.sin(aa)
-                        for dt in dt_offs:
-                            th = math.pi * 0.5 + dt
-                            st, ct = math.sin(th), math.cos(th)
-                            dx, dy, dz = st * ca, st * sa, ct
-                            u0, v0, r0 = project_lens_norm(
-                                front_cal, dx, -dy, dz,
-                                crop_ratio=calib.crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
-                            )
-                            u1, v1, r1 = project_lens_norm(
-                                rear_cal, -dx, -dy, -dz,
-                                crop_ratio=calib.crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
-                            )
-                            if (r0 > r_valid_ncc or r1 > r_valid_ncc or
-                                    not (0.01 < u0 < 0.99 and 0.01 < v0 < 0.99 and
-                                         0.01 < u1 < 0.99 and 0.01 < v1 < 0.99)):
-                                valid = False
-                                break
-                            idx0.append(int(v0 * S) * S + int(u0 * S))
-                            idx1.append((S + int(v1 * S)) * S + int(u1 * S))
-                        if not valid:
-                            break
-                    if valid:
-                        bin_entries.append((s_rad, 0.005 * abs(s_deg), tuple(idx0), tuple(idx1)))
-
-                if not is_nadir:
-                    ca, sa = math.cos(az), math.sin(az)
-                    for th_c in col_thetas:
-                        st_c, ct_c = math.sin(th_c), math.cos(th_c)
-                        u0, v0, r0 = project_lens_norm(
-                            front_cal, st_c * ca, -st_c * sa, ct_c,
-                            crop_ratio=calib.crop_ratio, rad_scale=rad_scale,
-                        )
-                        u1, v1, r1 = project_lens_norm(
-                            rear_cal, -st_c * ca, -st_c * sa, ct_c,
-                            crop_ratio=calib.crop_ratio, rad_scale=rad_scale,
-                        )
-                        if r0 <= r_valid_col and r1 <= r_valid_col and (
-                            0.008 < u0 < 0.992 and 0.008 < v0 < 0.992
-                            and 0.008 < u1 < 0.992 and 0.008 < v1 < 0.992
-                        ):
-                            y0_i = int(v0 * S) * S + int(u0 * S)
-                            y1_i = (S + int(v1 * S)) * S + int(u1 * S)
-                            uv0_i = int(v0 * S2) * S2 + int(u0 * S2)
-                            uv1_i = (S2 + int(v1 * S2)) * S2 + int(u1 * S2)
-                            bin_col.append((y0_i, y1_i, uv0_i, uv1_i))
-            lut.append(bin_entries)
-            color_lut.append(tuple(bin_col))
-
-            # Viterbi DP cost LUT for this bin
-            bi_m_list = []
-            for m, dd in enumerate(deltas_deg):
-                m_s_list = []
-                for s_rad in dp_s_rad:
-                    pts_idx = []
-                    rim_acc = 0.0
-                    for d_th, d_az in win_pts:
-                        th = math.pi * 0.5 + math.radians(dd + d_th)
-                        st, ct = math.sin(th), math.cos(th)
-                        aa = az + math.radians(d_az)
-                        ca, sa = math.cos(aa), math.sin(aa)
-                        u0, v0, r0 = project_lens_norm(
-                            front_cal, st * ca, -st * sa, ct,
-                            crop_ratio=calib.crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
-                        )
-                        u1, v1, r1 = project_lens_norm(
-                            rear_cal, -st * ca, -st * sa, -ct,
-                            crop_ratio=calib.crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
-                        )
-                        x0 = max(1, min(S - 3, int(u0 * S)))
-                        y0 = max(1, min(S - 3, int(v0 * S)))
-                        x1 = max(1, min(S - 3, int(u1 * S)))
-                        y1 = max(1, min(S - 3, int(v1 * S)))
-                        i0 = y0 * S + x0
-                        i1 = (S + y1) * S + x1
-                        pts_idx.append((i0, i0 + 2, i0 + 2 * S, i1, i1 + 2, i1 + 2 * S))
-                        rim_acc += 5.0 * max(0.0, r0 - r_rim_dp) + 5.0 * max(0.0, r1 - r_rim_dp)
-                        if is_nadir:
-                            rim_acc += 8.0 * max(0.0, r0 - r_nadir_dp)
-                    static_pen = (rim_acc / len(win_pts)) + 0.35 * abs(dd)
-                    m_s_list.append((static_pen, tuple(pts_idx)))
-                bi_m_list.append(m_s_list)
-            dp_lut.append(bi_m_list)
-        return lut, color_lut, dp_lut, valid_m
-
+    dp_s_rad = [math.radians(d) for d in _DP_SHIFTS_DEG]
+    n_dp_s = len(dp_s_rad)
     if dive_case_active:
-        lut_water, col_water, dp_water, vm_water = _build_luts(water_scale, is_water=True)
-        lut_air, col_air, dp_air, vm_air = _build_luts(air_scale, is_water=False)
+        luts_water = _seam_luts(front_cal, rear_cal, calib.crop_ratio, water_scale, True, n_bins, S)
+        luts_air = _seam_luts(front_cal, rear_cal, calib.crop_ratio, air_scale, False, n_bins, S)
     else:
-        lut_water, col_water, dp_water, vm_water = _build_luts(1.0, is_water=False)
-        lut_air, col_air, dp_air, vm_air = lut_water, col_water, dp_water, vm_water
+        luts_water = luts_air = _seam_luts(front_cal, rear_cal, calib.crop_ratio, 1.0, False, n_bins, S)
 
     sp_w = [math.exp(-0.5 * (d / 1.6) ** 2) for d in range(9)]
     seam_sp_w = [math.exp(-0.5 * (d / 1.1) ** 2) for d in range(4)]
@@ -772,63 +878,57 @@ def solve_clip_seam_flow(
     start_b = n_bins // 4  # zenith sky (az = 90 deg) for clean circular wrap
     order = [(start_b + idx) % n_bins for idx in range(n_bins)]
 
-    n_pts = len(az_offs) * len(dt_offs)
+    n_pts = len(_NCC_AZ_OFFS) * len(_NCC_DT_OFFS)
     inv_n = 1.0 / n_pts
-    inv_w = 1.0 / len(win_pts)
+    inv_w = 1.0 / len(_DP_WIN_PTS)
+    bins = np.arange(n_bins)
+    bins_col, m_row = bins[:, None], np.arange(M)[None, :]
+    s_caps = np.array([max(0.0, 3.0 - abs(dd)) for dd in deltas_deg])[None, :]
+    dp_s_rad_a = np.array(dp_s_rad)
 
-    frame_s = [[0.0] * n_bins for _ in range(n_keys)]
-    frame_seam = [[0.0] * n_bins for _ in range(n_keys)]
+    frame_s: list[list[float]] = []
+    frame_seam: list[list[float]] = []
     # Per-keyframe, per-azimuth-bin [n_keys][n_col_bins] -> Poisson (dy_norm, du_norm, dv_norm)
-    frame_gains = [[(0.0, 0.0, 0.0)] * n_col_bins for _ in range(n_keys)]
+    frame_gains: list[list[tuple[float, float, float]]] = []
 
-    for k in range(n_keys):
-        base = k * frame_bytes
-        yb = memoryview(raw)[base: base + y_plane]
-        ub = memoryview(raw)[base + y_plane: base + y_plane + uv_plane]
-        vb = memoryview(raw)[base + y_plane + uv_plane: base + frame_bytes]
+    for k, frame in enumerate(raw_frames(cmd, frame_bytes)):
+        planes = memoryview(frame)
+        yb = planes[:y_plane]
+        ub = planes[y_plane: y_plane + uv_plane]
+        vb = planes[y_plane + uv_plane:]
+        ya = np.frombuffer(frame, dtype=np.uint8, count=y_plane)
 
-        use_water = (not dive_case_active) or (water_probs[k] >= 0.5)
-        lut = lut_water if use_water else lut_air
-        color_lut = col_water if use_water else col_air
-        dp_lut = dp_water if use_water else dp_air
-        valid_m = vm_water if use_water else vm_air
+        use_water = (not dive_case_active) or (
+            water_weights([k * key_step / fps_video], water_segments)[0] >= 0.5)
+        luts = luts_water if use_water else luts_air
+        color_lut = luts.color
+        valid_m = luts.valid_m
         valid_m_set = set(valid_m)
 
-        # 1. Per-bin raw parallax NCC match
-        raw_s = [0.0] * n_bins
-        conf = [0.0] * n_bins
-        for bi in range(n_bins):
-            entries = lut[bi]
-            if not entries:
-                continue
-            best_score = -1.0
-            best_s = 0.0
-            best_ncc = 0.0
-            for _ci_local, (s_rad, pen, idx0, idx1) in enumerate(entries):
-                a0 = [yb[i] for i in idx0]
-                a1 = [yb[i] for i in idx1]
-                m0 = sum(a0) * inv_n
-                m1 = sum(a1) * inv_n
-                v0 = 0.0
-                v1 = 0.0
-                cov = 0.0
-                for p0, p1 in zip(a0, a1):
-                    d0 = p0 - m0
-                    d1 = p1 - m1
-                    v0 += d0 * d0
-                    v1 += d1 * d1
-                    cov += d0 * d1
-                if v0 < 144.0 or v1 < 144.0:
-                    continue
-                ncc = cov / math.sqrt(v0 * v1)
-                score = ncc - pen
-                if score > best_score:
-                    best_score = score
-                    best_s = s_rad
-                    best_ncc = ncc
-            if best_ncc > 0.60:
-                raw_s[bi] = best_s
-                conf[bi] = min(1.0, (best_ncc - 0.5) * 2.0)
+        # 1. Per-bin raw parallax NCC match: of the candidates in the order they are tried, the first
+        #    with the best score (every bin and candidate at once; the 15 points one after another,
+        #    which is the order the scalar code summed them in)
+        a0 = ya[luts.ncc_i0].astype(np.int64)
+        a1 = ya[luts.ncc_i1].astype(np.int64)
+        m0 = a0.sum(axis=2) * inv_n
+        m1 = a1.sum(axis=2) * inv_n
+        v0 = np.zeros(m0.shape)
+        v1 = np.zeros(m0.shape)
+        cov = np.zeros(m0.shape)
+        for p in range(n_pts):
+            d0 = a0[:, :, p] - m0
+            d1 = a1[:, :, p] - m1
+            v0 += d0 * d0
+            v1 += d1 * d1
+            cov += d0 * d1
+        tried = luts.ncc_ok & (v0 >= 144.0) & (v1 >= 144.0)
+        ncc = cov / np.sqrt(np.where(tried, v0 * v1, 1.0))
+        score = np.where(tried, ncc - luts.ncc_pen, -np.inf)
+        best = score.argmax(axis=1)
+        best_ncc = ncc[bins, best]
+        found = (score[bins, best] > -1.0) & (best_ncc > 0.60)
+        raw_s = np.where(found, luts.ncc_s[bins, best], 0.0).tolist()
+        conf = np.where(found, np.minimum(1.0, (best_ncc - 0.5) * 2.0), 0.0).tolist()
 
         # 2. Bilateral (edge-preserving!) circular smoothing of raw_s
         bilat_s = [0.0] * n_bins
@@ -850,33 +950,29 @@ def solve_clip_seam_flow(
                 den += w
             bilat_s[i] = num / den if den > 1e-6 else 0.0
 
-        # 3. Overlap-bounded circular Viterbi DP optimal seam contour theta_seam(bi)
+        # 3. Overlap-bounded circular Viterbi DP optimal seam contour theta_seam(bi).  What a seam
+        #    offset costs in a bin (the two lenses' difference and gradients at five points, at the
+        #    parallax level nearest the bin's) is read for all bins and offsets at once ...
+        s_clamped_deg = np.maximum(-0.25, np.minimum(s_caps, (np.array(bilat_s) * 57.2957795)[:, None]))
+        si = np.clip(np.rint((s_clamped_deg + 0.25) * 4.0).astype(np.intp), 0, n_dp_s - 1)
+        px = ya[luts.dp_idx[bins_col, m_row, si]].astype(np.int64)        # [bins, offsets, 5 points, 6 pixels]
+        p0, p1 = px[..., 0], px[..., 3]
+        diff_acc = np.abs(p0 - p1).sum(axis=2)
+        grad_acc = (np.abs(p0 - px[..., 1]) + np.abs(p0 - px[..., 2])
+                    + np.abs(p1 - px[..., 4]) + np.abs(p1 - px[..., 5])).sum(axis=2) * 0.5
+        c_vals = ((diff_acc + 1.1 * grad_acc) * inv_w + luts.dp_pen[bins_col, m_row, si]).tolist()
+        chosen_s_state = dp_s_rad_a[si].tolist()
+
+        #    ... the path through them is found one bin after another
         dp_prev = [1e12] * M
         backptr = [[M // 2] * M for _ in range(n_bins)]
-        chosen_s_state = [[0.0] * M for _ in range(n_bins)]
 
         for step, bi in enumerate(order):
-            bs_deg = bilat_s[bi] * 57.2957795
-            bi_lut = dp_lut[bi]
+            c_row = c_vals[bi]
             dp_cur = [1e12] * M
             bp_row = backptr[step]
-            s_row = chosen_s_state[bi]
             for m in valid_m:
-                dd = deltas_deg[m]
-                s_cap = max(0.0, 3.0 - abs(dd))
-                s_clamped_deg = max(-0.25, min(s_cap, bs_deg))
-                si = max(0, min(n_dp_s - 1, int(round((s_clamped_deg + 0.25) * 4.0))))
-                s_row[m] = dp_s_rad[si]
-                static_pen, pts_idx = bi_lut[m][si]
-                diff_acc = 0.0
-                grad_acc = 0.0
-                for i0, i0x, i0y, i1, i1x, i1y in pts_idx:
-                    v0 = yb[i0]
-                    v1 = yb[i1]
-                    diff_acc += abs(v0 - v1)
-                    grad_acc += (abs(v0 - yb[i0x]) + abs(v0 - yb[i0y])
-                                 + abs(v1 - yb[i1x]) + abs(v1 - yb[i1y])) * 0.5
-                c_val = (diff_acc + 1.1 * grad_acc) * inv_w + static_pen
+                c_val = c_row[m]
 
                 if step == 0:
                     dp_cur[m] = c_val
@@ -905,8 +1001,8 @@ def solve_clip_seam_flow(
             raw_s_sel[bi] = chosen_s_state[bi][cur_m]
             cur_m = backptr[step][cur_m]
 
-        fs_k = frame_s[k]
-        fd_k = frame_seam[k]
+        fs_k = [0.0] * n_bins
+        fd_k = [0.0] * n_bins
         for i in range(n_bins):
             acc_d = 0.0
             acc_s = 0.0
@@ -917,6 +1013,9 @@ def solve_clip_seam_flow(
                 acc_s += w * raw_s_sel[j]
             fd_k[i] = math.radians(acc_d / seam_sp_den)
             fs_k[i] = acc_s / seam_sp_den
+        frame_s.append(fs_k)
+        frame_seam.append(fd_k)
+        frame_gains.append([(0.0, 0.0, 0.0)] * n_col_bins)
 
         # 4. 1D Poisson YUV seam boundary equalization (72-bin radial median -> 3-bin
         #    circular median outlier filter -> sigma=9 deg Gaussian -> 36x10 deg bins)
@@ -1008,43 +1107,45 @@ def solve_clip_seam_flow(
                     ))
                 frame_gains[k] = sm_row
 
+    n_keys = len(frame_s)
+    if n_keys == 0:
+        # (one buffer of everything used to be indexed past its end here: the same error, said plainly)
+        raise IndexError(f"no frames to solve the seam on ({src_info.path.name}"
+                         + (f", {window[1]:.2f} s from {window[0]:.2f} s)" if window else ")"))
+
+    water_probs = [0.0] * n_keys
+    rad_scales = [1.0] * n_keys
+    submerged_frac = 0.0
+    if dive_case_active:
+        key_times = [k * key_step / fps_video for k in range(n_keys)]
+        water_probs = water_weights(key_times, water_segments)
+        submerged_frac = sum(1 for wp in water_probs if wp >= 0.5) / max(1, n_keys)
+        for k in range(n_keys):
+            rad_scales[k] = air_scale + (water_scale - air_scale) * water_probs[k]
+
+    def over_time(values: list, weights: list[float]) -> list[float]:
+        """Gaussian over neighbouring keys, the weights of those past either end left out.  The
+        neighbours are added in the scalar loop's order (earliest first), all keys at once."""
+        a = np.array(values, dtype=np.float64)
+        num = np.zeros(a.shape)
+        den = np.zeros(n_keys)
+        rad = len(weights) - 1
+        for d in range(-rad, rad + 1):
+            lo, hi = max(0, -d), min(n_keys, n_keys - d)
+            if hi > lo:
+                num[lo:hi] += weights[abs(d)] * a[lo + d:hi + d]
+                den[lo:hi] += weights[abs(d)]
+        return (num / den.reshape((n_keys,) + (1,) * (a.ndim - 1))).ravel().tolist()
+
     # Temporal Gaussian smoothing across keyframes (sigma = 0.9 samples = 0.15s at 6 fps)
     tm_s_w = [math.exp(-0.5 * (d / 0.9) ** 2) for d in range(4)]
-    flat_shifts: list[float] = []
-    flat_seam: list[float] = []
-    for k in range(n_keys):
-        for i in range(n_bins):
-            num_s = 0.0
-            num_d = 0.0
-            den = 0.0
-            for d in range(-3, 4):
-                kk = k + d
-                if 0 <= kk < n_keys:
-                    w = tm_s_w[abs(d)]
-                    num_s += w * frame_s[kk][i]
-                    num_d += w * frame_seam[kk][i]
-                    den += w
-            flat_shifts.append(num_s / den)
-            flat_seam.append(num_d / den)
+    flat_shifts = over_time(frame_s, tm_s_w)
+    flat_seam = over_time(frame_seam, tm_s_w)
 
     tm_c_sig = 1.2 if dive_case_active else 2.5
     tm_c_rad = 4 if dive_case_active else 8
     tm_c_w = [math.exp(-0.5 * (d / tm_c_sig) ** 2) for d in range(tm_c_rad + 1)]
-    flat_gains: list[float] = []
-    for k in range(n_keys):
-        for cb in range(n_col_bins):
-            g0 = g1 = g2 = 0.0
-            den = 0.0
-            for d in range(-tm_c_rad, tm_c_rad + 1):
-                kk = k + d
-                if 0 <= kk < n_keys:
-                    w = tm_c_w[abs(d)]
-                    fg = frame_gains[kk][cb]
-                    g0 += w * fg[0]
-                    g1 += w * fg[1]
-                    g2 += w * fg[2]
-                    den += w
-            flat_gains.extend((g0 / den, g1 / den, g2 / den))
+    flat_gains = over_time(frame_gains, tm_c_w)
 
     return SeamFlowSolution(
         n_keys=n_keys,

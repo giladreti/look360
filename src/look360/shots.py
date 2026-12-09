@@ -33,6 +33,7 @@ from fractions import Fraction
 import json
 import math
 import re
+import shutil
 import tempfile
 import dataclasses
 from dataclasses import dataclass
@@ -116,6 +117,38 @@ def speed_value(value) -> float:
     return round(v, 1)
 
 
+def clean_cuts(value, start: float, end: float, what: str = "shot") -> list[tuple[float, float]]:
+    """A shot's ``"cuts"`` -- stretches of the clip, ``[[from, to], ...]`` in seconds, that are left out
+    of the shot -- in order, apart from each other and inside ``start .. end``.  The shot is rendered
+    as one clip without them (:func:`shot_parts`).  Raises when they leave nothing of the shot."""
+    if value is None or value is False or value == []:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise LookError(f"{what}: \"cuts\" is a list of [from, to] stretches in seconds, got {value!r}")
+    spans = []
+    for c in value:
+        try:
+            a, b = parse_time(c[0]), parse_time(c[1])
+            if len(c) != 2 or not (a == a and b == b):
+                raise ValueError
+        except (TypeError, ValueError, IndexError, KeyError):
+            raise LookError(f"{what}: a cut is [from, to] in seconds of the clip, got {c!r}") from None
+        if b < a:
+            raise LookError(f"{what}: the cut {c!r} ends before it begins")
+        a, b = max(a, start), min(b, end)
+        if b - a > 1e-6:
+            spans.append((a, b))
+    out: list[tuple[float, float]] = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1] + 1e-6:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    if out and out[0][0] <= start + 1e-6 and out[0][1] >= end - 1e-6:
+        raise LookError(f"{what}: its cuts leave nothing of it")
+    return out
+
+
 @dataclass
 class Shot:
     start: float
@@ -140,6 +173,7 @@ class Shot:
     curves: list[float] | None = None    # the projection per keyframe, when it changes within the shot
     speed: float = 1.0                   # playback speed of the whole shot (direct renders only)
     speeds: list[float] | None = None    # per keyframe: the speed from it to the next, where it changes
+    cuts: list[tuple[float, float]] | None = None    # stretches of the clip left out of the shot (direct renders only)
 
     @property
     def fov(self) -> float:
@@ -167,15 +201,18 @@ class Shot:
                 or abs(self.fov1 - self.fov0) > 0.05)
 
     def label(self) -> str:
+        cut = f"{len(self.cuts)} cut{'s' if len(self.cuts) > 1 else ''}" if self.cuts else ""
         if self.keyframes:
             return (f"{self.name or 'path'}  {self.start:.2f}-{self.end:.2f}s  "
-                    f"({len(self.keyframes)} keyframes, {self.coord_frame})")
+                    f"({len(self.keyframes)} keyframes, {self.coord_frame}{', ' + cut if cut else ''})")
         bits = [f"{self.start:.2f}-{self.end:.2f}s",
                 f"yaw {self.yaw0:g}" + (f"->{self.yaw1:g}" if abs(self.yaw1 - self.yaw0) > 0.05 else ""),
                 f"pitch {self.pitch0:g}" + (f"->{self.pitch1:g}" if abs(self.pitch1 - self.pitch0) > 0.05 else ""),
                 f"fov {self.fov0:g}" + (f"->{self.fov1:g}" if abs(self.fov1 - self.fov0) > 0.05 else "")]
         if self.name:
             bits.insert(0, self.name)
+        if cut:
+            bits.append(cut)
         return "  ".join(bits)
 
     def to_dict(self) -> dict:
@@ -202,6 +239,8 @@ class Shot:
             d["speeds"] = [round(v, 1) for v in self.speeds]
         elif abs(self.speed - 1.0) > 1e-6:
             d["speed"] = round(self.speed, 1)
+        if self.cuts:
+            d["cuts"] = [[round(a, 3), round(b, 3)] for a, b in self.cuts]
         if self.note:
             d["note"] = self.note
         if self.score is not None:
@@ -263,6 +302,9 @@ class Shot:
             speeds += [speeds[-1] if speeds else speed] * (len(kfs) - len(speeds))
             if len(set(speeds[:-1] or speeds)) == 1:
                 speed, speeds = speeds[0], None                 # the same everywhere: a plain shot speed
+        # "cuts": stretches of the clip that are left out of the shot (it is still rendered as one clip)
+        cuts = clean_cuts(d.get("cuts"), float(d["start"]), float(d["end"]),
+                          f"shot '{d.get('name') or d['start']}'") or None
         return cls(start=float(d["start"]), end=float(d["end"]),
                    yaw0=y0, yaw1=y1, pitch0=p0, pitch1=p1, fov0=f0, fov1=f1,
                    name=str(d.get("name", "")), note=str(d.get("note", "")),
@@ -272,7 +314,7 @@ class Shot:
                    coord_frame=coord,
                    horizon_lock=bool(d.get("horizon_lock", True)),
                    ease=ease, transitions=transitions, curve=curve, curves=curves,
-                   speed=speed, speeds=speeds)
+                   speed=speed, speeds=speeds, cuts=cuts)
 
     @property
     def safe_name(self) -> str:
@@ -319,6 +361,9 @@ def load_plan(path: Path) -> dict:
         plan = json.loads(Path(path).read_text())
     except (OSError, json.JSONDecodeError) as e:
         raise LookError(f"cannot read plan {path}: {e}") from e
+    if isinstance(plan, dict) and plan.get("photo") and "shots" not in plan:
+        raise LookError(f"{path} is the plan of a photo: its pictures are drawn by the editor's photo page "
+                        f"(look360 edit {plan['photo']}), not rendered")
     if "shots" not in plan or not isinstance(plan["shots"], list):
         raise LookError(f"plan {path} has no 'shots' list")
     return plan
@@ -338,6 +383,86 @@ def plan_shots(plan: dict) -> list[Shot]:
                            default_curve=float(plan.get("curve", 0.0) or 0.0),
                            default_speed=speed_value(plan.get("speed", 1.0) or 1.0))
             for d in plan["shots"]]
+
+
+# ---------------------------------------------------------------- cuts
+
+PART_MIN_FRAMES = 2      # a kept piece shorter than this goes with the cuts around it (the renderer wants two frames)
+
+
+def shot_parts(shot: Shot, pts) -> list[tuple[int, int]]:
+    """The frames of a shot that are kept: runs ``[(a, b)]`` of frames ``a .. b-1`` of the clip, in
+    order -- the shot's own frames less its ``"cuts"``.  A cut ``[t0, t1]`` takes out the frames from
+    the one at ``t0`` up to, not including, the one at ``t1``: the frame at ``t1`` is where the picture
+    comes back.  A shot without cuts is one run."""
+    f_start = _nearest_frame(pts, shot.start)
+    f_end = max(f_start + 2, min(len(pts), _nearest_frame(pts, shot.end) + 1))
+    parts: list[tuple[int, int]] = []
+    a = f_start
+    for t0, t1 in shot.cuts or []:
+        c0 = max(a, min(f_end, _nearest_frame(pts, t0)))
+        c1 = f_end if t1 >= shot.end - 1e-6 else max(c0, min(f_end, _nearest_frame(pts, t1)))
+        if c0 - a >= PART_MIN_FRAMES:
+            parts.append((a, c0))
+        a = max(a, c1)
+    if f_end - a >= PART_MIN_FRAMES:
+        parts.append((a, f_end))
+    if not parts:
+        raise LookError(f"shot '{shot.name or shot.label()}': its cuts leave nothing of it")
+    return parts
+
+
+def parse_span(spec) -> tuple[float, float]:
+    """``'12.5-20'`` | ``'1:02-1:30'`` -> ``(from, to)`` in seconds."""
+    a, sep, b = str(spec).partition("-")
+    try:
+        if not sep:
+            raise ValueError
+        t0, t1 = parse_time(a), parse_time(b)
+    except ValueError:
+        raise LookError(f"a stretch of the clip is FROM-TO in seconds or m:ss (12.5-20, 1:02-1:30), got '{spec}'") from None
+    if t1 <= t0:
+        raise LookError(f"the stretch '{spec}' ends before it begins")
+    return t0, t1
+
+
+def trim_plan(plan: dict, cuts=(), keeps=()) -> tuple[dict, list[str]]:
+    """The plan with stretches of the clip left out of every shot they fall into (``cuts``:
+    ``[(from, to), ...]``), or with only the stretches in ``keeps`` left of its shots -- on top of the
+    cuts the shots carry themselves.  Returns the new plan and the names of the shots nothing is left
+    of, which are dropped (``look360 render --cut / --keep``)."""
+    cuts, keeps = sorted(cuts), sorted(keeps)
+    if not cuts and not keeps:
+        return plan, []
+    shots, gone = [], []
+    for i, raw in enumerate(plan.get("shots", [])):
+        if not isinstance(raw, dict) or "start" not in raw or "end" not in raw:
+            shots.append(raw)
+            continue
+        start, end = float(raw["start"]), float(raw["end"])
+        extra = [c for c in cuts if c[1] > start and c[0] < end]
+        if keeps:                                           # everything between the kept stretches goes
+            at = start
+            for k0, k1 in keeps:
+                if k0 > at:
+                    extra.append((at, min(k0, end)))
+                at = max(at, k1)
+            if at < end:
+                extra.append((at, end))
+            extra = [c for c in extra if c[1] > c[0]]
+        own = clean_cuts(raw.get("cuts"), start, end, f"shot '{raw.get('name') or i + 1}'")
+        try:
+            both = clean_cuts([list(c) for c in own + extra], start, end)
+        except LookError:
+            gone.append(str(raw.get("name") or f"shot {i + 1}"))
+            continue
+        new = {k: v for k, v in raw.items() if k != "cuts"}
+        if both:
+            new["cuts"] = [[round(a, 3), round(b, 3)] for a, b in both]
+        shots.append(new)
+    if not shots:
+        raise LookError("nothing of the plan's shots is left")
+    return {**plan, "shots": shots}, gone
 
 
 # ---------------------------------------------------------------- reframe
@@ -759,6 +884,36 @@ def retime_filters(runs: list[tuple[int, int, int]], fps_q: Fraction) -> str:
             f"fps={fps_q.numerator}/{fps_q.denominator}")
 
 
+def _sound_spans(pts, f_start: int, f_end: int, runs, fps_q: Fraction, frame_dur: float,
+                 exact: bool = False) -> list[tuple[float, float, int, float | None]]:
+    """The sound that belongs to the frames ``f_start .. f_end-1`` as they play: stretches of the
+    clip's sound ``(from, to, speed in tenths, seconds it has to last)``.  One per speed run, each cut
+    to the exact length of that run's frames so that picture and sound cannot drift apart; a stretch
+    that plays as shot only gets a length when ``exact`` asks for it (pieces that are joined)."""
+    if not runs:
+        return [(pts[f_start], pts[f_end - 1] + frame_dur, 10, (f_end - f_start) / float(fps_q) if exact else None)]
+    played, starts = retime_frames(runs)
+    ends = starts[1:] + [len(played)]
+    spans = []
+    for (a, b, p), j0, j1 in zip(runs, starts, ends):
+        t_b = pts[f_start + b] if f_start + b < len(pts) else pts[f_end - 1] + frame_dur
+        spans.append((pts[f_start + a], t_b, p, (j1 - j0) / float(fps_q)))
+    return spans
+
+
+def _sound_chain(src: str, spans: list[tuple[float, float, int, float | None]]) -> str:
+    """The filter chain that cuts the sound ``src`` into ``spans`` (:func:`_sound_spans`), plays each
+    at its speed with the pitch kept, and joins them as ``[ao]``."""
+    if len(spans) == 1 and spans[0][3] is None:
+        return f"{src}atrim=start={spans[0][0]:.6f}:end={spans[0][1]:.6f},asetpts=PTS-STARTPTS[ao]"
+    chain = f"{src}asplit={len(spans)}" + "".join(f"[as{i}]" for i in range(len(spans)))
+    for i, (t_a, t_b, p, secs) in enumerate(spans):
+        tempo = f",atempo={p / 10:g}" if p != 10 else ""
+        chain += (f";[as{i}]atrim=start={t_a:.6f}:end={t_b:.6f},asetpts=PTS-STARTPTS{tempo},"
+                  f"apad,atrim=end={secs:.6f},asetpts=PTS-STARTPTS[ar{i}]")
+    return chain + ";" + "".join(f"[ar{i}]" for i in range(len(spans))) + f"concat=n={len(spans)}:v=0:a=1[ao]"
+
+
 def _reframe_direct(
     insv: Path,
     shot: Shot,
@@ -811,7 +966,8 @@ def _reframe_direct(
             sign = float(os.environ.get("LOOK360_RS_SIGN", RS_SIGN))
             rs_rows = rolling_shutter_vectors(
                 insv, f_start, f_end, readout_s=sign * ms / 1000.0,
-                offset_s=float(os.environ.get("LOOK360_RS_OFFSET_MS", RS_OFFSET_MS)) / 1000.0, n=RS_SAMPLES)
+                offset_s=float(os.environ.get("LOOK360_RS_OFFSET_MS", RS_OFFSET_MS)) / 1000.0, n=RS_SAMPLES,
+                track=track)                            # read above: not parsed a second time
             if rs_rows:
                 rolling = RollingShutter(
                     rs_rows, RS_SAMPLES, axis=int(os.environ.get("LOOK360_RS_AXIS", RS_AXIS)),
@@ -822,9 +978,10 @@ def _reframe_direct(
     fog = None
     if finish is not None and finish.defog > 0.0 and dive is None and info.kind == "dual2":
         # lens fog: a per-lens map of the veil, measured over the shot (see look360.fog)
-        with stage_progress(f"measuring lens fog ({insv.name})", show=show_progress):
+        # (reads every key frame of the span, half a minute and more: it says how far it is)
+        with stage_progress(f"measuring lens fog ({insv.name})", show=show_progress, unit=" key frames") as tell:
             f0, f1 = finish.defog_span or (shot.start, shot.end)
-            fog = estimate_fog_tables(insv, 2, f0, f1, duration=info.duration, strength=finish.defog)
+            fog = estimate_fog_tables(insv, 2, f0, f1, duration=info.duration, strength=finish.defog, progress=tell)
         if show_progress:
             found = [name for name, t in zip(("stream 0", "stream 1"), fog) if t is not None]
             print("  lens fog: " + (", ".join(f"{n} (up to {100 * max(t):.0f}% of the surrounding light)"
@@ -891,25 +1048,10 @@ def _reframe_direct(
             maps = ["-map", "[o]", "-frames:v", str(n_play)]
             if audio and info.audio:
                 frame_dur = 1.0 / (info.fps or 30.0)
-                # Separate audio-only input guarantees 0.000s A/V sync independent of video keyframe seek
+                # Separate audio-only input guarantees 0.000s A/V sync independent of video keyframe seek;
+                # with speeds, the sound of every run at the speed of its picture (same pitch)
                 cmd += ["-vn", "-i", str(insv)]
-                if runs:
-                    # the sound of every run at the speed of its picture (same pitch), cut to the
-                    # exact length of that run's frames so that the two cannot drift apart
-                    played, starts = retime_frames(runs)
-                    ends = starts[1:] + [len(played)]
-                    v_chain += f";[1:a:0]asplit={len(runs)}" + "".join(f"[as{i}]" for i in range(len(runs)))
-                    for i, ((a, b, p), j0, j1) in enumerate(zip(runs, starts, ends)):
-                        t_a = pts[f_start + a]
-                        t_b = pts[f_start + b] if f_start + b < len(pts) else pts[f_end - 1] + frame_dur
-                        tempo = f",atempo={p / 10:g}" if p != 10 else ""
-                        v_chain += (f";[as{i}]atrim=start={t_a:.6f}:end={t_b:.6f},asetpts=PTS-STARTPTS{tempo},"
-                                    f"apad,atrim=end={(j1 - j0) / float(fps_q):.6f},asetpts=PTS-STARTPTS[ar{i}]")
-                    v_chain += (";" + "".join(f"[ar{i}]" for i in range(len(runs)))
-                                + f"concat=n={len(runs)}:v=0:a=1[ao]")
-                else:
-                    v_chain += (f";[1:a:0]atrim=start={pts[f_start]:.6f}:end={pts[f_end - 1] + frame_dur:.6f},"
-                                f"asetpts=PTS-STARTPTS[ao]")
+                v_chain += ";" + _sound_chain("[1:a:0]", _sound_spans(pts, f_start, f_end, runs, fps_q, frame_dur))
                 maps += ["-map", "[ao]", "-c:a", "aac", "-b:a", "192k"]
             else:
                 maps += ["-an"]
@@ -919,6 +1061,87 @@ def _reframe_direct(
         stage = (f"stitching + stabilizing + cleaning 3D GPU ({ww}x{wh} -> {w}x{h})" if fin and fin.denoise
                  else f"stitching + stabilizing 3D GPU ({w}x{h})")
         run_gpu_ffmpeg(build, stage=stage, n_frames=n_play, fps=info.fps or 30.0, show=show_progress)
+    return out
+
+
+def _reframe_parts(
+    insv: Path,
+    shot: Shot,
+    out: Path,
+    rotations: tuple[Mat3, ...],
+    dive: DiveSpec | None,
+    *,
+    audio: bool,
+    finish: Finish | None = None,
+    show_progress: bool = True,
+    **how,
+) -> Path:
+    """A shot with ``"cuts"`` as one clip: every piece that is kept is rendered the way a shot is
+    (:func:`_reframe_direct` -- so only the kept frames are decoded, seam-solved and stitched, and a
+    piece shows what the same frames of the uncut shot show: the keyframes are times in the clip),
+    and the pieces are joined without encoding the picture again.
+
+    What the shot has once, the pieces share: the fog map is the shot's (measured over all of it,
+    cut stretches included -- the same lens, and more of it to measure on); the fade-in belongs to
+    the first piece and the fade-out to the last, neither longer than its piece; the sound is cut
+    from the camera file for all pieces at once and encoded once, like an uncut shot's.  Per piece:
+    the seam (``"seam_steady": "static"`` holds it still within a piece), the cadence of a speed,
+    and the clean-up's neighbours in time (it does not look across a cut)."""
+    info = inspect(insv)
+    pts, _ = video_frame_index(insv)
+    if len(pts) < 2:
+        raise LookError(f"{insv.name}: cannot read video frame timestamps")
+    parts = shot_parts(shot, pts)
+    fps_q = Fraction(info.fps or 30.0).limit_denominator(1001)
+    frame_dur = 1.0 / (info.fps or 30.0)
+    kfs = _shot_keyframes(shot)                 # a plain move runs from the shot's start to its end, not a piece's
+    fin = finish
+    if fin is not None:
+        fin = dataclasses.replace(fin, through=fin.picture,
+                                  defog_span=fin.defog_span or ((shot.start, shot.end) if fin.defog > 0.0 else None))
+    total = sum(b - a for a, b in parts)
+    tmp = out.with_name(out.stem + ".parts")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    try:
+        clips, sound, done = [], [], 0
+        for i, (a, b) in enumerate(parts):
+            piece = dataclasses.replace(shot, start=pts[a], end=pts[b - 1], keyframes=list(kfs), cuts=None)
+            runs = speed_runs(piece, pts, a, b)
+            secs = (len(retime_frames(runs)[0]) if runs else b - a) / float(fps_q)
+            fin_i = fin if fin is None else dataclasses.replace(
+                fin, fade_in=min(fin.fade_in, secs) if i == 0 else 0.0,
+                fade_out=min(fin.fade_out, secs) if i == len(parts) - 1 else 0.0)
+            if show_progress:
+                print(f"  part {i + 1}/{len(parts)}: {pts[a]:.2f}-{pts[b - 1]:.2f} s  [{done}+{b - a}/{total} frames]")
+            clip = tmp / f"p{i + 1:02d}.mp4"
+            _reframe_direct(insv, piece, clip, rotations, dive, audio=False, finish=fin_i,
+                            show_progress=show_progress, **how)
+            clips.append(clip)
+            sound += _sound_spans(pts, a, b, runs, fps_q, frame_dur, exact=True)
+            done += b - a
+        with stage_progress(f"joining {len(parts)} parts", show=show_progress):
+            _join_parts(clips, out, insv if audio and info.audio else None, sound)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return out
+
+
+def _join_parts(clips: list[Path], out: Path, sound_src: Path | None, spans: list) -> Path:
+    """The pieces of a shot (pictures without sound, from the same render) as one clip: the picture
+    stream-copied through the concat demuxer, the sound of all pieces cut from ``sound_src`` in one
+    go (:func:`_sound_chain`) and encoded once."""
+    with tempfile.TemporaryDirectory() as td:
+        lst = Path(td) / "list.txt"
+        quote = "'\\''"                                    # a single quote inside a concat list entry
+        lst.write_text("".join("file '" + str(c.resolve()).replace("'", quote) + "'\n" for c in clips))
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst)]
+        if sound_src is not None:
+            cmd += ["-vn", "-i", str(sound_src), "-filter_complex", _sound_chain("[1:a:0]", spans),
+                    "-map", "0:v", "-c:v", "copy", "-map", "[ao]", "-c:a", "aac", "-b:a", "192k"]
+        else:
+            cmd += ["-map", "0:v", "-c:v", "copy", "-an"]
+        run(cmd + ["-movflags", "+faststart", str(out)])
     return out
 
 
@@ -1445,10 +1668,11 @@ def reframe_direct(insv: Path, shot: Shot, out: Path, dive: DiveSpec | None = No
         # camera-locked view: yaw / pitch are plain camera-sphere angles on every frame
         ident: Mat3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         rotations = (ident,) * len(video_frame_index(insv)[0])
-    return _reframe_direct(insv, shot, out, rotations, dive, w=even(out_w), h=even(out_h),
-                                crf=crf, chosen_enc=chosen_enc, audio=audio,
-                                temporal_fill=temporal_fill, finish=finish,
-                                show_progress=show_progress)
+    one = _reframe_parts if shot.cuts else _reframe_direct      # with cuts: piece by piece, joined into one clip
+    return one(insv, shot, out, rotations, dive, w=even(out_w), h=even(out_h),
+               crf=crf, chosen_enc=chosen_enc, audio=audio,
+               temporal_fill=temporal_fill, finish=finish,
+               show_progress=show_progress)
 
 
 def sphere_size(insv: Path) -> tuple[int, int]:
@@ -1461,7 +1685,8 @@ def sphere_size(insv: Path) -> tuple[int, int]:
 
 def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, quality: int = 3,
                  matrix: str = "bt601", seam_row: tuple[list[float], list[float]] | None = None,
-                 fog: list | None = None, gpu_jpeg: bool = False, kernel_dir: Path | None = None) -> Path:
+                 fog: list | None = None, gpu_jpeg: bool = False, kernel_dir: Path | None = None,
+                 calib=None) -> Path:
     """One frame of the stitched sphere (equirect) straight from a bare-lens camera file, as a
     JPEG: the frame nearest ``t`` through the factory-calibrated seam-flow stitch of a direct
     render, at the lenses' full resolution unless ``width`` asks for less.
@@ -1480,7 +1705,8 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
     it to the one a JPEG is read with (for a reader that undoes that itself).  ``gpu_jpeg`` also
     encodes the JPEG on the GPU (VAAPI; full-range lenses only), which always leaves that matrix."""
     info = inspect(insv)
-    calib = parse_insv_calibration(insv)
+    if calib is None:                       # given for lens frames that do not carry it themselves (a photo's, see photo.py)
+        calib = parse_insv_calibration(insv)
     if calib is None:
         raise LookError(f"{insv.name}: no factory lens calibration (Record 0x0101)")
     pts, kf_pts = video_frame_index(insv)
@@ -1530,6 +1756,132 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
         finally:
             for row in rows:
                 row.unlink(missing_ok=True)
+    return out
+
+
+def sphere_strip(insv: Path, t0: float, t1: float, out_dir: Path, *, width: int = 3840, rows_for=None,
+                 kernel_dir: Path | None = None, every: int = 1, max_frames: int = 40) -> list[tuple[float, Path]]:
+    """The stitched sphere at the camera file's **key frames** between ``t0`` and ``t1``, as JPEGs in
+    ``out_dir``: ``[(time, path), ...]``.
+
+    A key frame decodes by itself, so only those frames are read (``-discard nokey``): an X4 clip has one
+    every 0.67 s, and a stretch of a clip costs a twentieth of decoding it.  This is what the editor's
+    detector and tracker look at -- frames with the camera's detail, a few per second, in one pass.
+    ``rows_for(frame_index)`` gives a frame's seam parameters from a solution made earlier
+    (:func:`look360.calib.seam_row`); without it the seam is left where the lenses meet, which shows as
+    doubling close to the camera and is of no matter to a detector.  ``every`` takes every n-th key frame.
+    The JPEGs are encoded on the GPU and hold the camera's BT.709 YCbCr (as :func:`sphere_still` with
+    ``gpu_jpeg``)."""
+    info = inspect(insv)
+    calib = parse_insv_calibration(insv)
+    if calib is None:
+        raise LookError(f"{insv.name}: no factory lens calibration (Record 0x0101)")
+    if _color_range(insv) != "pc" or not has_vaapi():
+        raise LookError("a strip of key frames needs full-range lens streams and VAAPI")
+    pts, kf_pts = video_frame_index(insv)
+    keys = [k for k in kf_pts if t0 - 1e-3 <= k <= t1 + 1e-3][::max(1, int(every))][:max(1, int(max_frames))]
+    if not keys:
+        return []
+    frames = [min(len(pts) - 1, _nearest_frame(pts, k)) for k in keys]
+    rows = [rows_for(f) if rows_for else ([0.0] * 72, [0.0] * 72) for f in frames]
+    full_w, _ = sphere_size(insv)
+    w = max(1024, min(full_w, even(width)))
+    h = even(w // 2)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("k*.jpg"):
+        old.unlink()
+    made: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(kernel_dir) if kernel_dir is not None else Path(tmp)
+        td.mkdir(parents=True, exist_ok=True)
+
+        def build(zero_copy: bool) -> list:
+            extra: list[str] = []
+            node, in_opts = flow_filter_graph(td, insv, info, calib, w=w, h=h, n_frames=len(keys), pts=pts,
+                                              frame_base=frames[0], skip=0, zero_copy=zero_copy, quiet=True,
+                                              seam_rows=rows, extra_inputs=extra)
+            made.append(Path(extra[-1]))
+            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                   "-init_hw_device", f"vaapi=va:{VAAPI_DEV}", "-init_hw_device", "opencl=ocl@va",
+                   "-filter_hw_device", "ocl"] + in_opts + ["-discard", "nokey"]
+            if keys[0] > 0.001:
+                cmd += ["-ss", f"{keys[0] - 0.0005:.6f}"]
+            cmd += ["-i", str(insv)] + extra
+            if every > 1:                 # every n-th of the key frames that arrive
+                node = node.replace(f"trim=start_frame=0:end_frame={len(keys)},",
+                                    f"select='not(mod(n\\,{int(every)}))',trim=start_frame=0:end_frame={len(keys)},")
+            return cmd + ["-filter_complex", f"{node},hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=4[o]",
+                          "-map", "[o]", "-frames:v", str(len(keys)), "-fps_mode", "passthrough",
+                          "-c:v", "mjpeg_vaapi", "-global_quality", "80", "-f", "image2", str(out_dir / "k%04d.jpg")]
+
+        try:
+            run_gpu_ffmpeg(build, stage="stitching key frames", n_frames=len(keys), fps=info.fps or 30.0, show=False)
+        finally:
+            for row in made:
+                row.unlink(missing_ok=True)
+    got = sorted(out_dir.glob("k*.jpg"))
+    return list(zip(keys, got))
+
+
+def frame_picture(plan: dict, t: float, out: Path, *, shot: int | None = None, out_w: int | None = None,
+                  out_h: int | None = None, aspect: str | None = None, look: str | None = None,
+                  grade: dict | None = None, quality: int = 2, show_progress: bool = True) -> Path:
+    """One frame of a plan as a picture (a JPEG, or a PNG if ``out`` is named so): the frame nearest
+    ``t`` as a render of the plan shows it -- the view the shot's keyframes give at that moment,
+    its look and its corrections -- but without the shot's fades and at the footage's own speed.
+
+    Nothing is built into the kernels for this.  The quarter second on either side of the frame
+    is rendered the usual way into a temporary clip, at a quantiser the eye cannot tell from the
+    kernel's output (QP 6), and the one frame is taken out of it: the picture is the film's frame
+    (the clean-up pass even sees its true neighbours), at the price of fifteen frames for one.
+    The fog map is still measured over the whole shot, as for the film."""
+    insv = Path(str(plan.get("insv") or ""))
+    if not insv.is_file() or parse_insv_calibration(insv) is None or not has_opencl():
+        raise LookError("a picture of a frame needs a plan whose 'insv' can be rendered directly "
+                        "(camera file with lens calibration, OpenCL)")
+    raws = plan.get("shots") or []
+    pts, _ = video_frame_index(insv)
+    if len(pts) < 2:
+        raise LookError(f"{insv.name}: cannot read video frame timestamps")
+    f = _nearest_frame(pts, float(t))
+    inside = [i for i, r in enumerate(raws) if isinstance(r, dict)
+              and float(parse_time(r.get("start", 0))) - 0.02 <= pts[f] <= float(parse_time(r.get("end", 0))) + 0.02]
+    if shot is None:
+        if not inside:
+            raise LookError(f"no shot of the plan holds {pts[f]:.2f} s")
+        shot = inside[0]
+    if not 0 <= shot < len(raws) or not isinstance(raws[shot], dict):
+        raise LookError("no such shot")
+    raw = raws[shot]
+    s0, s1 = float(parse_time(raw.get("start", 0))), float(parse_time(raw.get("end", 0)))
+    fs, fe = _nearest_frame(pts, s0), min(len(pts) - 1, _nearest_frame(pts, s1))
+    if not fs <= f <= fe:
+        raise LookError(f"{pts[f]:.2f} s is outside shot {shot + 1} ({s0:.2f}-{s1:.2f} s)")
+    cuts = clean_cuts(raw.get("cuts"), s0, s1, f"shot {shot + 1}")
+    if cuts:                                            # the frame's neighbours are those of its own piece
+        part = next(((a, b) for a, b in shot_parts(Shot(start=s0, end=s1, cuts=cuts), pts) if a <= f < b), None)
+        if part is None:
+            raise LookError(f"{pts[f]:.2f} s is cut out of shot {shot + 1}")
+        fs, fe = part[0], part[1] - 1
+    f0, f1 = max(fs, f - 7), min(fe, f + 7)
+    if f1 - f0 < 1:                                     # a shot of one frame: the renderer wants two
+        f0, f1 = max(0, min(f0, len(pts) - 2)), max(1, min(f0, len(pts) - 2)) + 1
+    mini = {k: v for k, v in raw.items() if k not in ("speeds", "cuts")}
+    mini.update(name="frame", start=pts[f0], end=pts[f1], fade=[0.0, 0.0], speed=1.0)
+    mini.setdefault("defog_span", [s0, s1])            # the lens fog of the shot, not of half a second
+    one = {k: v for k, v in plan.items() if k not in ("objects", "master", "source")}
+    one["shots"] = [mini]
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="look360_frame_") as td:
+        clip, _ = render_plan(None, one, Path(td), out_w=out_w, out_h=out_h, aspect=aspect, crf=6, audio=False,
+                              direct=True, look=look, grade=grade, show_progress=show_progress)[0]
+        # the clip is BT.709, limited range; a JPEG is BT.601, full range; a PNG is RGB
+        conv = ("scale=in_color_matrix=bt709:in_range=tv:out_color_matrix=bt601:out_range=pc,format=yuvj444p"
+                if out.suffix.lower() in (".jpg", ".jpeg") else "scale=in_color_matrix=bt709:in_range=tv,format=rgb24")
+        run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", clip,
+             "-vf", f"select=eq(n\\,{f - f0}),{conv}", "-frames:v", "1", "-q:v", str(int(quality)), out])
     return out
 
 
@@ -1634,6 +1986,9 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
                 raise LookError("a look / grade needs a direct render (a plan with 'insv', without --from-master)")
             if sh.retimed:
                 raise LookError(f"shot '{sh.name}': \"speed\" needs a direct render (a plan with 'insv', "
+                                "without --from-master)")
+            if sh.cuts:
+                raise LookError(f"shot '{sh.name}': \"cuts\" need a direct render (a plan with 'insv', "
                                 "without --from-master)")
             reframe(info, sh, out, out_w=w, out_h=h, crf=crf,
                     preset=preset, interp=interp, audio=audio,

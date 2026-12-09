@@ -7,7 +7,10 @@
 | `view FILE -o PNG` | one flat still: `--t`, `--yaw`, `--pitch`, `--fov`, `--aspect`. Camera coordinates, flat projection only |
 | `still FILE -o PNG` | one frame of the whole sphere: `--t`, `-p PROJECTION` |
 | `render PLAN.json -o OUT` | render every shot of a plan |
+| `frame PLAN.json --t T -o PIC.jpg` | one frame of a plan as a picture, exactly as a render shows it |
 | `edit PLAN.json` or `edit CLIP.insv` | the web editor (`references/editor.md`) |
+| `metadata get FILE` | what a camera file says about itself: date, name, camera, firmware, serial |
+| `metadata set date VALUE FILE...` | correct the date of files recorded with a wrong clock (inside the files; no renaming) |
 | `looks` | the colour filters and grade controls with their ranges |
 | `plan PROXY.mp4 -o PLAN.json` | propose shots by motion |
 | `stitch PATH` | a whole clip to 360 video |
@@ -19,21 +22,68 @@
 
 ```
 look360 render PLAN.json -o OUT [--w W --h H | --aspect 9:16] [--join FILM.mp4]
+        [--cut FROM-TO ...] [--keep FROM-TO ...]
         [--look NAME] [--grade name=value,...] [--defog [STRENGTH]] [--denoise N]
         [--no-audio] [-q]
 ```
+
+- A shot with `"cuts"` renders as one clip: each remaining piece is rendered
+  (`part 2/3: ...` in the output) and the pieces are joined without encoding the
+  picture again.
+- `--cut 12.5-20` (seconds or `m:ss`, repeatable) leaves that stretch of the clip
+  out of whatever shot it falls into, for this run, on top of the plan's own
+  `"cuts"`. `--keep 5-12` (repeatable) keeps only those stretches; a shot nothing
+  is kept of is left out and named in the output.
 
 - `--look` replaces the look of every shot for this run; `--grade` changes single
   controls on top of whatever look is in force.
 - `--defog`, `--defog 1.4`, `--defog 0` switch fog removal on or off whatever the
   plan says; measuring the map reads the shot's span once (25 to 45 s for a
-  one- or two-minute shot).
+  one- or two-minute shot) and shows how far it is: percentage, key frames read,
+  time left.
 - `--denoise 2` switches the clean-up on (about 2 frames a second at 4K), `--denoise
   0` off.
 - `--join FILM.mp4` joins the rendered shots afterwards. The picture is copied, not
   encoded again; the sound is cut to each shot and faded like its `"fade"`.
 - `--temporal-fill` (dive-case footage) fills the unseen band with objects from
   neighbouring frames. It shows footage from other moments: off unless asked for.
+
+## `frame`
+
+```
+look360 frame PLAN.json --t 12.3 [--shot N] [-o PIC.jpg|PIC.png]
+        [--w W --h H | --aspect 9:16] [--look NAME] [--grade name=value,...]
+```
+
+One frame as a picture: the view the shot's keyframes give at that time, with the
+shot's look and corrections, without its fades. It takes about ten seconds, and is
+also the quickest way to check a framing or a look at full quality: a picture is
+one frame of the film, not an approximation of it.
+
+## `metadata`
+
+```bash
+look360 metadata get FILE                      # everything, with every place a date is stored
+look360 metadata get date FILE...              # one field: date | name | camera | firmware | serial
+look360 metadata set date 2026 -n FILE...      # list what would change (nothing is written)
+look360 metadata set date 2026 FILE...         # same day, month and time, in 2026
+look360 metadata set date "2026-10-06 22:31:38" FILE     # or a day (2026-10-06), or a shift (+3h, -1d12h)
+```
+
+`get` only reads. `set date` is for a camera whose clock was wrong: it changes when
+a file says it was recorded -- the camera's metadata record, the MP4 header, photo
+EXIF and the file's time -- **inside the camera file**, in place and at the same
+length. It works on files, never on a folder, and **never renames**: a file keeps
+its name, so plans and caches keep working, and the editor's folder page shows it
+under the day its metadata says. For a whole card give `DCIM/Camera01/*`, `MISC/*`
+and `DCIM/fileinfo_list.list`: the card's index follows the files it is given with.
+Checksums before and after show that nothing else changed (they read every file
+twice: about 4 minutes per 50 GB each; `--no-verify` skips them). To take a change
+back, set the old date again (the old year, or the opposite shift): the same bytes
+come back.
+
+**Only with the person's word**: this is the one command that writes into camera
+files. Run it with `-n` first and show them the list.
 
 ## Motion proposals
 

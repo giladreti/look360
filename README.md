@@ -4,7 +4,7 @@ Turn Insta360 X4 footage into finished flat video: stitch the two lenses, stabil
 with the camera's own gyro, and move a virtual camera through the sphere, by hand in
 a web editor or from a plan file that a script or an AI agent writes.
 
-Python with no dependencies; ffmpeg does the pixel work, on the GPU.
+Python; ffmpeg does the pixel work, on the GPU.
 
 ![The editor: preview, timeline with keyframes, and the side panel](docs/editor.jpg)
 
@@ -25,6 +25,8 @@ Python with no dependencies; ffmpeg does the pixel work, on the GPU.
   in narrow views, a seam that twitches next to something close.
 - **Grades the picture:** HDR, black-and-white or the picture as recorded, plus
   brightness, contrast, shadows, highlights, clarity and the rest by hand.
+- **Edits photos too:** a `.insp` is stitched like a video frame, levelled, and reframed
+  into as many pictures as you like, from a flat view to a small world.
 - **Handles dive-case footage:** the refraction of the Invisible Dive Case under
   water, and the band neither lens sees there.
 
@@ -45,16 +47,24 @@ one-pass render and the editor's full-resolution frames need the GPU.
 
 ```bash
 git clone <this repository> look360 && cd look360
-python3 -m venv .venv && .venv/bin/pip install -e .
+python3 -m venv .venv && .venv/bin/pip install -e ".[finder]"
 ```
 
-`uv sync` does the same if you use uv. The command is then `.venv/bin/look360`.
+`uv sync --extra finder` does the same if you use uv (and takes torch without the
+CUDA libraries). The command is then `.venv/bin/look360`.
+
+The `finder` extra is the `ultralytics` package (AGPL-3.0, with torch, about 1 GB):
+the editor needs it once, to prepare the model that finds people. Without it
+(`pip install -e .`: only numpy, onnxruntime and OpenCV) everything else works the same and
+the editor finds people with a smaller detector in the browser.
 
 ## Quick start
 
 ```bash
 look360 probe /path/to/sdcard                  # what is on the card
 look360 edit /path/to/DCIM/Camera01/VID_..._00_026.insv
+look360 edit /path/to/DCIM/Camera01          # or the whole folder: pick a clip or a photo from its pictures
+look360 edit /path/to/DCIM/Camera01/IMG_..._00_003.insp    # a photo
 ```
 
 `edit` opens the editor at `http://127.0.0.1:8124/` (this computer only). The first
@@ -66,6 +76,7 @@ without the editor:
 ```bash
 look360 render plans/<clip>.json -o clips/<clip>          # 4K, one clip per shot
 look360 render plans/<clip>.json --join film.mp4          # and one film of all shots
+look360 render plans/<clip>.json --cut 12.5-20 --cut 1:02-1:30   # without these stretches of the clip
 ```
 
 ## The editor
@@ -80,6 +91,9 @@ visible, and tabs in between:
 **Timeline** (picture above). Shots, and for each keyframe a thumbnail of its view,
 its time and direction, how the camera gets to the next keyframe, and how fast that
 stretch plays. Coloured bands on the timeline mark the stretches that are not 1x.
+Trimming is here too: drag the ends of a shot's bar, or cut stretches out of its
+middle (mark with `I` and `O`, cut with `X`; any number of cuts, each can be put
+back). A shot with cuts still renders as one clip, the pieces joined.
 
 **Flattening.** Flat, Wide, Small world or Tunnel at the playhead, blended between
 keyframes. Small world shows the ground as a planet with the filmed sky around it,
@@ -87,10 +101,24 @@ and turns and tilts itself to where the most sky surrounds the planet.
 
 ![Small world, aimed at the sky](docs/small-world.jpg)
 
-**Objects.** Click a thing in the picture to mark it, then let the camera aim at it
-or follow it: the editor finds the same patch again in every frame and writes the
-keyframes. "Suggest" proposes places that stand out by colour; it does not recognise
-what they are.
+**Objects.** Click a thing in the picture to mark it ("Mark one myself"): its outline
+is drawn at once, a click on it adds what is missing and an Alt-click takes away what
+does not belong. Then let the camera aim at it
+or follow it: the editor finds it again in every frame and writes the keyframes,
+while the video plays ("follow") or for the whole shot at once ("track shot"). A
+person, animal or vehicle is followed by the detector: "follow" first looks through
+the shot for it (15 to 20 s for half a minute of footage, once), then plays with the
+camera on it and its outline drawn.
+"Find everyone in this shot" follows every person, animal and vehicle through the
+shot, also people far away, and lists each with its whole path: somebody who walks
+behind a rock and comes out seconds later somewhere else stays one object, and the
+camera travels on to where they come out. It also offers what stands apart from its
+surroundings as a shape of its own -- a sea stack, a rock in the water -- and follows
+that by its outline. "Suggest in this frame" does the same for
+the paused frame only. The picture shows each object's outline, not just a marker. Both use a detector that runs on your machine (YOLOE; the
+first time, the editor fetches and prepares its model: 266 MB, a few minutes;
+nothing of your footage leaves the machine). On a selfie stick that includes you,
+as "Camera holder".
 
 ![Objects marked in the picture](docs/objects.jpg)
 
@@ -101,7 +129,11 @@ what they are.
 **Corrections.** Per shot: lens-fog removal, rolling shutter, a steady seam,
 clean-up, fades.
 
-**Render.** This shot or all shots at 540p, 1080p or 4K, optionally joined into one
+**Info.** What the camera file says about itself: when it was recorded, its length,
+camera and firmware, and which files of the project belong to it.
+
+**Render.** This shot or all shots, as landscape, portrait or square from 540p to
+4K (the preview takes the shape at once), optionally joined into one
 film. A bar shows how far the render is, what it is doing, and roughly how long it
 still takes.
 
@@ -138,6 +170,7 @@ written by hand or by a program:
 | `keyframes` | shot | `[time, yaw, pitch, fov]`, in seconds and degrees; a fifth number is the projection at that keyframe |
 | `transitions` | shot | per keyframe, the way to the next: `spline`, `smoothstep`, `linear`, `ease-in`, `ease-out`, `hold` |
 | `speed`, `speeds` | plan, shot | playback speed, 0.5 to 20; `speeds` is per keyframe interval. The sound follows at the same pitch |
+| `cuts` | shot | `[[from, to], ...]` in seconds: stretches left out of the shot. It still renders as one clip, the remaining pieces joined |
 | `curve` | plan, shot | 0 = flat (rectilinear), 1 = wide (stereographic); fov 285 looking down is a small world |
 | `look`, `grade` | plan, shot | `hdr`, `bw`, `original`, and single controls on top (`look360 looks` lists them) |
 | `defog` | plan, shot | measure and remove the grey veil of a fogged or smeared lens |
@@ -159,14 +192,16 @@ wide view (`"curve": 1`, fov 130 to 150) enlarges it about 1.5 times and stays c
 | command | purpose |
 | --- | --- |
 | `probe PATH` | list clips, their layout and length |
-| `edit PLAN.json` or `edit CLIP.insv` | the web editor |
-| `render PLAN.json` | render every shot of a plan (`--join`, `--look`, `--grade`, `--defog`, `--denoise`, `--aspect 9:16`) |
+| `edit PLAN.json`, `edit CLIP.insv`, `edit PHOTO.insp` or `edit FOLDER` | the web editor: a clip, a photo, or everything in a folder |
+| `render PLAN.json` | render every shot of a plan (`--join`, `--cut`, `--keep`, `--look`, `--grade`, `--defog`, `--denoise`, `--aspect 9:16`) |
+| `frame PLAN.json --t 12.3 -o PIC.jpg` | one frame of a plan as a picture, as a render shows it (JPEG or PNG) |
 | `sheet FILE -o OUT` | contact sheets: times down, directions across, labelled |
 | `view FILE -o PNG` | one flat still at a time, yaw, pitch and fov |
 | `still FILE -o PNG` | one frame of the whole sphere, in any projection |
 | `stitch PATH` | a whole clip to 360 video (`--quality proxy` or `master`, `-p` for other projections) |
 | `plan FILE -o PLAN.json` | propose shots by motion, as a starting point |
 | `reframe FILE --shot ...` | one-off clips from a stitched video, without a plan |
+| `metadata get FILE`, `metadata set date 2026 FILE...` | what a camera file says about itself (date, camera, firmware); `set date` corrects the date of files recorded with a wrong clock, inside the files and without renaming them (`-n` lists the changes; setting the old date again takes them back) |
 | `looks`, `projections` | list the colour filters and the projections |
 | `viewer FILE` | write a small HTML 360 player next to a video |
 
@@ -188,12 +223,32 @@ executes it.
 ## Limits
 
 - Tested on one camera model, one recording mode and one GPU (see Requirements).
+- `metadata set` is the only command that writes into camera files. It changes the
+  date inside them in place, at the same length, and never renames.
+- Photos: the 5888x2944 `.insp` of the X4. Their pictures are drawn by the editor page
+  (what you see is what is saved); they get the look, not sharpening or the video
+  corrections, and `look360 render` does not take a photo's plan.
 - The preview shows framing, motion and the look. Sharpening, rolling-shutter
   correction, clean-up and fades only appear in a render.
-- Object suggestions are a colour-contrast finder. On a body-worn camera many of them
-  are the person carrying it.
-- Following an object needs something compact with a shape of its own; it slides
-  along roads and hops between identical things.
+- Object suggestions know people, animals and vehicles, and scenery that stands
+  apart from what is around it as one shape (a sea stack against the sea; not a
+  peak among peaks or a house among houses). For anything else there is
+  only a contrast finder, which offers a few places that stand out; on a body-worn
+  camera some of those are the person carrying it. A detector's guess is a guess.
+- An outline is the detector's, or, where it has none for the place you clicked,
+  cut out by colour (GrabCut): good for a thing that differs from its surroundings,
+  rough for one that does not. A thing followed by its outline is followed at the
+  camera file's key frames (one every 0.67 s) for as long as something of its shape
+  is found where it should be.
+- The people-finder's model comes from Ultralytics and is AGPL-3.0, as is the
+  `ultralytics` package of the `finder` extra.
+- People, animals and vehicles are followed through a shot by the detector; that
+  takes about as long as the shot plays. Two people walking one behind the other
+  can be taken for each other where one covers the other, and somebody who is only
+  a few degrees tall and never came near may not be found at all.
+- Following anything else needs something compact with a shape of its own; it slides
+  along roads, hops between identical things and gives up on faint things in mist.
+  It stops when it is no longer sure, sometimes while the thing is still in view.
 - A stitched 360 file carries no spherical metadata, so an ordinary player shows it
   as a flat 2:1 picture; `look360 viewer` plays it as a sphere.
 - `plan` scores motion, not interest.

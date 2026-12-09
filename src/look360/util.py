@@ -61,14 +61,56 @@ def _render_bar(stage: str, frac: float | None, detail: str, spin_idx: int,
     return f"  {sp} {label:<{stage_w - 2}s} {detail}"
 
 
+def _progress_steps() -> int:
+    """How many progress lines a stage writes when its output is not a terminal (a log, a pipe): one
+    per quarter by default; ``LOOK360_PROGRESS_STEPS`` asks for more (the editor follows a render
+    through these lines and sets 50)."""
+    try:
+        return max(1, min(1000, int(os.environ.get("LOOK360_PROGRESS_STEPS", "4"))))
+    except ValueError:
+        return 4
+
+
 @contextlib.contextmanager
-def stage_progress(stage: str, *, show: bool = True):
-    """Display a clean one-line status indicator for quick non-ffmpeg stages."""
+def stage_progress(stage: str, *, show: bool = True, unit: str = ""):
+    """Display a clean one-line status indicator for non-ffmpeg stages.
+
+    The block is handed a function ``tell(done, total)``.  A stage that takes long and knows how far
+    it is calls it (``unit`` names what is counted): the line then becomes the bar an ffmpeg stage
+    has -- percentage, count, time left -- and, where the output is not a terminal, a line per step
+    of progress.  A stage that never calls it stays the one line it was."""
     if not show:
-        yield
+        yield lambda done, total: None
         return
     is_tty = sys.stderr.isatty()
     t0 = time.monotonic()
+    last = {"draw": 0.0, "step": -1, "spin": 0}
+    label = stage.split(" (", 1)[0]             # the bar's label is short: without the file name in brackets
+
+    def tell(done: float, total: float) -> None:
+        if total <= 0:
+            return
+        now = time.monotonic()
+        frac = max(0.0, min(0.999, done / total))
+        detail = f"{int(done)}/{int(total)}{unit}"
+        if frac >= 0.015:
+            detail += f" · ETA {_fmt_eta((now - t0) * (1.0 - frac) / frac)}"
+        if is_tty:
+            if now - last["draw"] < 0.12:
+                return
+            last["draw"] = now
+            last["spin"] += 1
+            cols = shutil.get_terminal_size((100, 24)).columns
+            line = _render_bar(label, frac, detail, last["spin"], cols=cols)
+            sys.stderr.write(f"\r\x1b[K{line[: max(10, cols - 1)] if len(line) >= cols else line}")
+        else:
+            step = int(frac * _progress_steps())
+            if step <= last["step"]:
+                return
+            last["step"] = step
+            sys.stderr.write(_render_bar(label, frac, detail, 0) + "\n")
+        sys.stderr.flush()
+
     if is_tty:
         sys.stderr.write(f"\r\x1b[K  ⠋ {stage}...")
         sys.stderr.flush()
@@ -76,7 +118,7 @@ def stage_progress(stage: str, *, show: bool = True):
         sys.stderr.write(f"  [stage] {stage}...\n")
         sys.stderr.flush()
     try:
-        yield
+        yield tell
     except Exception:
         if is_tty:
             sys.stderr.write("\n")
@@ -173,7 +215,7 @@ def run_progress(
                 sys.stderr.write(f"{line}\n")
                 sys.stderr.flush()
             elif frac is not None:
-                milestone = int(frac * 4)  # 0%, 25%, 50%, 75%
+                milestone = int(frac * _progress_steps())  # by default 0%, 25%, 50%, 75%
                 if milestone > last_milestone:
                     last_milestone = milestone
                     sys.stderr.write(f"{line}\n")

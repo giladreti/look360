@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import re
 import subprocess
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+import numpy as np
 
 from .util import LookError, ffprobe, fmt_ts, human_size, parse_fps
 
@@ -62,6 +63,38 @@ class MediaInfo:
                 + (f"  ({self.note})" if self.note else ""))
 
 
+# Where a packed dual fisheye has no picture: the four corners of the frame, and the top and bottom
+# of its middle (as fractions of the room a patch has to move in)
+_CORNER_PATCHES = ((0, 0), (1, 0), (0, 1), (1, 1), (0.5, 0), (0.5, 1))
+_CORNER_DARK = 26.0             # luma as stored; black is 0 in the camera's full-range files, 16 in others
+_corners_seen: dict[tuple[str, int, int], bool] = {}
+
+
+def _corner_levels(path: Path) -> list[float] | None:
+    """Mean luma of the six patches in a file's first frame (``None`` if it cannot be read).
+
+    One ffmpeg run cuts the patches (1/40 of the width, 1/20 of the height) out of the frame and
+    hands their luma planes over side by side, as stored (``extractplanes``; ``-pix_fmt gray``
+    would stretch limited-range video).  As a PGM picture, whose header says how large a patch
+    came out: where exactly ``crop`` puts and rounds a patch is then nothing this code has to know.
+    """
+    cuts = ";".join(f"[c{i}]crop=iw/40:ih/20:{x}*(iw-iw/40):{y}*(ih-ih/20),extractplanes=y[y{i}]"
+                    for i, (x, y) in enumerate(_CORNER_PATCHES))
+    n = len(_CORNER_PATCHES)
+    graph = (f"split={n}" + "".join(f"[c{i}]" for i in range(n)) + ";" + cuts + ";"
+             + "".join(f"[y{i}]" for i in range(n)) + f"hstack=inputs={n}")
+    run = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-frames:v", "1", "-vf", graph,
+                          "-c:v", "pgm", "-f", "image2pipe", "-"], check=False, capture_output=True)
+    head = re.match(rb"P5\s+(\d+)\s+(\d+)\s+(\d+)\s", run.stdout)
+    if run.returncode != 0 or not head or int(head.group(3)) != 255:        # 8-bit pictures only
+        return None
+    w, h = int(head.group(1)), int(head.group(2))
+    if w % n or w * h == 0 or len(run.stdout) - head.end() < w * h:
+        return None
+    luma = np.frombuffer(run.stdout, dtype=np.uint8, count=w * h, offset=head.end())
+    return luma.reshape(h, n, w // n).mean(axis=(0, 2)).tolist()
+
+
 def _corners_dark(path: Path) -> bool | None:
     """True if the frame is black where a packed dual fisheye has no picture.
 
@@ -71,31 +104,26 @@ def _corners_dark(path: Path) -> bool | None:
     overflows its square (~1.1x its width on an X4), so a larger corner patch already contains
     picture -- with bright sky at the rim a patch of 1/8 averaged above the threshold and the
     camera's own preview file was taken for an equirect.
+
+    The answer is kept per file (path, size, time) for as long as the process runs: a render asks
+    for the layout of the camera's preview file once per shot (the seam solver reads its frames
+    from it), and looking took 1-2 s each time when every patch was an ffmpeg run of its own
+    writing a text file -- 0.2 s now, once.  Each patch used to be measured as ``scale=1:1`` of
+    it, a weighted mean; the plain mean here is the same number where a patch is black (all 50
+    preview files of one card: 0-1 either way) and up to 6 levels off where it holds picture (the
+    card's camera files, 70-255: nowhere near the threshold, and the answer the same for all).
     """
     try:
-        with tempfile.TemporaryDirectory() as td:
-            td = Path(td)
-            vals = []
-            for i, (x, y) in enumerate([(0, 0), (1, 0), (0, 1), (1, 1), (0.5, 0), (0.5, 1)]):
-                v = subprocess.run(
-                    ["ffmpeg", "-v", "error", "-i", str(path),
-                     "-frames:v", "1", "-vf",
-                     f"crop=iw/40:ih/20:{x}*(iw-iw/40):{y}*(ih-ih/20),"
-                     "scale=1:1,signalstats,"
-                     f"metadata=print:key=lavfi.signalstats.YAVG:file={td}/c{i}.txt",
-                     "-f", "null", "-"],
-                    check=False, capture_output=True,
-                )
-                if v.returncode != 0:
-                    return None
-                txt = (td / f"c{i}.txt").read_text()
-                for line in txt.splitlines():
-                    if "YAVG" in line:
-                        vals.append(float(line.split("=")[-1]))
-                        break
-            if len(vals) != 6:
+        st = Path(path).stat()
+        key = (str(Path(path).resolve()), st.st_size, st.st_mtime_ns)
+        if key not in _corners_seen:
+            levels = _corner_levels(Path(path))
+            if levels is None:
                 return None
-            return max(vals) < 26.0
+            if len(_corners_seen) > 1000:
+                _corners_seen.clear()
+            _corners_seen[key] = max(levels) < _CORNER_DARK
+        return _corners_seen[key]
     except Exception:
         return None
 

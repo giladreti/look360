@@ -11,11 +11,17 @@ from __future__ import annotations
 
 import bisect
 import functools
+import hashlib
+import json
 import math
+import os
 import re
 import struct
-from dataclasses import dataclass
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
+
+import numpy as np
 
 from .media import resolve_card_path
 from .util import ffprobe, run
@@ -152,11 +158,18 @@ def decompose_v360(m: Mat3) -> tuple[float, float, float]:
 
 # ----------------------------------------------------------- .insv IMU trailer
 
+# One sample of Record 0x0003 (20 bytes): its time in microseconds, then ax, ay, az, gx, gy, gz as
+# unsigned 16-bit numbers around 32768.
+IMU_SAMPLE = np.dtype([("ts", "<u8"), ("raw", "<u2", (6,))])
+
+
 @dataclass(frozen=True)
 class ImuTrack:
     insv_path: Path
-    # Each sample: (ts_us, ax, ay, az, gx, gy, gz) with signed 16-bit ints (-32768..32767)
-    imu: tuple[tuple[int, int, int, int, int, int, int], ...]
+    # Record 0x0003 as it stands in the file, one ``IMU_SAMPLE`` per sample (1000 a second).  Kept
+    # as an array: a tuple per sample took 0.2-0.7 s to build for a 7-minute clip, and a few hundred
+    # bytes a sample instead of 20, before anything was done with it.
+    samples: np.ndarray = field(compare=False, repr=False)
     # Per-frame hardware capture timestamps in microseconds (Record 0x0004)
     frame_ts: tuple[int, ...]
     # Exact hardware timestamp (us) of video frame 0 (Record 0x0101 field 24)
@@ -165,6 +178,13 @@ class ImuTrack:
     gyro_scale: float | None = None
     # Sensor readout time of one frame in milliseconds (Record 0x0101 field 25, rolling_shutter_time)
     rolling_shutter_ms: float | None = None
+
+    @property
+    def imu(self) -> tuple[tuple[int, int, int, int, int, int, int], ...]:
+        """Each sample as ``(ts_us, ax, ay, az, gx, gy, gz)`` with signed 16-bit values
+        (-32768..32767).  Built on every call; the arithmetic of this module reads ``samples``."""
+        vals = self.samples["raw"].astype(np.int64) - 32768
+        return tuple((t, *v) for t, v in zip(self.samples["ts"].tolist(), vals.tolist()))
 
 
 def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
@@ -289,19 +309,13 @@ def parse_insv_imu(insv_path: Path) -> ImuTrack | None:
     if n_imu < 10 or n_frm < 2:
         return None
 
-    imu = tuple(
-        (ts, ax - 32768, ay - 32768, az - 32768, gx - 32768, gy - 32768, gz - 32768)
-        for ts, ax, ay, az, gx, gy, gz in (
-            struct.unpack_from("<Q6H", r3, i * 20) for i in range(n_imu)
-        )
-    )
-    frame_ts = tuple(
-        struct.unpack_from("<Q", r4, i * 16)[0] for i in range(n_frm)
-    )
+    samples = np.frombuffer(r3, dtype=IMU_SAMPLE, count=n_imu)
+    # Record 0x0004: 16 bytes a frame, its time first (``<Qd``)
+    frame_ts = tuple(np.frombuffer(r4, dtype=[("ts", "<u8"), ("x", "<f8")], count=n_frm)["ts"].tolist())
     first_frame_ts, gyro_scale, rolling_ms = _parse_r101_imu_meta(r101) if r101 else (None, None, None)
     return ImuTrack(
         insv_path=path,
-        imu=imu,
+        samples=samples,
         frame_ts=frame_ts,
         first_frame_ts=first_frame_ts,
         gyro_scale=gyro_scale,
@@ -349,24 +363,27 @@ def _solve3(a: list[list[float]], b: list[float]) -> tuple[float, float, float]:
     return (out[0], out[1], out[2])
 
 
-def _accel_frames(frm_ts: list[int], imu: list, lag_us: int) -> tuple[list, list[float], list[float]]:
+def _accel_frames(frm_ts: list[int], ts: list[int], acc: tuple[list[int], list[int], list[int]],
+                  lag_us: int) -> tuple[list, list[float], list[float]]:
     """Per video frame: accelerometer up (camera sphere, unit) or ``None``, its magnitude, and the
-    relative spread of the magnitude within the frame interval (vibration: ~0 standing, >0.1 riding)."""
+    relative spread of the magnitude within the frame interval (vibration: ~0 standing, >0.1 riding).
+    ``ts`` are the IMU samples' times, ``acc`` their accelerometer values, one list per axis."""
     n = len(frm_ts)
     ups: list[Vec3 | None] = [None] * n
     mags = [0.0] * n
     spread = [1.0] * n
     j = 0
-    n_imu = len(imu)
+    n_imu = len(ts)
+    acc_x, acc_y, acc_z = acc
     for f in range(n):
         t_a = frm_ts[f] + lag_us
         t_b = (frm_ts[f + 1] if f + 1 < n else frm_ts[f] + 33_367) + lag_us
-        while j < n_imu and imu[j][0] < t_a:
+        while j < n_imu and ts[j] < t_a:
             j += 1
         ax = ay = az = m1 = m2 = 0.0
         k = j
-        while k < n_imu and imu[k][0] < t_b:
-            sx, sy, sz = imu[k][1], imu[k][2], imu[k][3]
+        while k < n_imu and ts[k] < t_b:
+            sx, sy, sz = acc_x[k], acc_y[k], acc_z[k]
             ax += sx; ay += sy; az += sz
             m = math.sqrt(sx * sx + sy * sy + sz * sz)
             m1 += m; m2 += m * m
@@ -384,16 +401,17 @@ def _accel_frames(frm_ts: list[int], imu: list, lag_us: int) -> tuple[list, list
     return ups, mags, spread
 
 
-def _slow_up_reference(r_c: list[Mat3], frm_ts: list[int], imu: list, lag_us: int) -> list[Vec3] | None:
+def _slow_up_reference(r_c: list[Mat3], frm_ts: list[int], accel: tuple) -> list[Vec3] | None:
     """World up per frame (t=0 frame), following what is left of the gyro drift after the bias fit.
 
     Only moments when the camera is carried quietly count (accelerometer magnitude at 1 g and
     steady within the frame); they are averaged with a 15 s Gaussian.  Across a stretch of real
     acceleration -- a zipline run, a jump -- nothing counts, so the reference there is carried
     over from the quiet moments before and after it rather than bent by the ride.
+    ``accel`` is what :func:`_accel_frames` says about the frames.
     """
     n = len(r_c)
-    ups, mags, spread = _accel_frames(frm_ts, imu, lag_us)
+    ups, mags, spread = accel
     good = sorted(m for m in mags if m > 0.0)
     if len(good) < 100:
         return None
@@ -438,8 +456,7 @@ def _slow_up_reference(r_c: list[Mat3], frm_ts: list[int], imu: list, lag_us: in
 def _remove_gyro_bias(
     r_all: list[Mat3],
     frm_ts: list[int],
-    imu: list,
-    lag_us: int,
+    accel: tuple,
 ) -> list[Mat3]:
     """Re-integrate ``r_all`` with the constant gyro bias removed.
 
@@ -449,9 +466,10 @@ def _remove_gyro_bias(
     a few Gauss-Newton steps on that drift (robustly weighted, so stretches of real acceleration
     -- footsteps, a zipline run -- count little), re-applying it frame by frame each step.
     Only the tilt components are observable this way; rotation about the vertical is left alone.
+    ``accel`` is what :func:`_accel_frames` says about the frames.
     """
     n = len(r_all)
-    ups, mags, _ = _accel_frames(frm_ts, imu, lag_us)
+    ups, mags, _ = accel
     good = sorted(m for m in mags if m > 0.0)
     if len(good) < 100:
         return r_all
@@ -563,6 +581,7 @@ def rolling_shutter_vectors(
     n: int = 5,
     lag_us: int | None = None,
     scale_g: float | None = None,
+    track: ImuTrack | None = None,
 ) -> list[tuple[float, ...]] | None:
     """Rolling-shutter table for frames ``f_start`` .. ``f_end - 1``: per frame ``n`` rotation
     vectors (camera-sphere frame, radians), flattened.  Vector ``k`` is the rotation that takes the
@@ -570,14 +589,23 @@ def rolling_shutter_vectors(
     ``timestamp + offset_s + readout_s * (k / (n - 1) - 0.5)`` -- the moment the sensor row at
     ``k / (n - 1)`` of the readout is exposed -- integrated from the 1000 Hz gyro exactly like the
     per-frame rotations (a negative ``readout_s`` reads the rows in the opposite order).
+    ``track`` is the file's IMU track if the caller has read it already.
     """
-    track = parse_insv_imu(Path(insv_path))
+    if track is None:
+        track = parse_insv_imu(Path(insv_path))
     if track is None or n < 2:
         return None
-    imu = track.imu
     frm_ts, eff_lag, eff_scale = _frame_clock(track, lag_us, scale_g)
-    ts = [s[0] for s in imu]
-    n_imu = len(imu)
+    ts = track.samples["ts"].tolist()
+    n_imu = len(ts)
+    raw = track.samples["raw"]
+    rates: dict[int, tuple[int, int, int]] = {}         # gx, gy, gz of the few samples a shot's readouts touch
+
+    def gyro(k: int) -> tuple[int, int, int]:
+        got = rates.get(k)
+        if got is None:
+            got = rates[k] = tuple(v - 32768 for v in raw[k, 3:].tolist())
+        return got
 
     def between(t0: float, t1: float) -> Mat3:
         """Camera-sphere rotation the gyro accumulates from ``t0`` to ``t1`` (us; either order)."""
@@ -588,8 +616,8 @@ def rolling_shutter_vectors(
             lo, hi = max(a, ts[k - 1]), min(b, ts[k])
             if hi > lo and ts[k] - ts[k - 1] < 50_000:
                 dt = (hi - lo) / 1e6
-                r = matmul(v360_matrix(-imu[k][4] * eff_scale * dt, -imu[k][6] * eff_scale * dt,
-                                       -imu[k][5] * eff_scale * dt), r)
+                gx, gy, gz = gyro(k)
+                r = matmul(v360_matrix(-gx * eff_scale * dt, -gz * eff_scale * dt, -gy * eff_scale * dt), r)
             if ts[k] >= b:
                 break
             k += 1
@@ -606,6 +634,123 @@ def rolling_shutter_vectors(
     return rows
 
 
+_STEP_CHUNK_BITS = 16      # the step matrices of this many samples (2^16) are held as Python lists at a time
+
+
+def _gyro_steps(samples: np.ndarray, scale: float):
+    """``turn(k)``: the rotation of the camera sphere over IMU sample ``k`` -- ``v360_matrix`` of
+    minus its three gyro rates times the time since the sample before it -- or ``None`` where that
+    time is not between 0 and 50 ms (a gap in the track, time running backwards).
+
+    The matrices of all samples are worked out together, and they are the ones a sample at a time
+    gives, bit for bit:
+
+    - the cosines and sines come from ``math``, once per distinct pair of rate and time step (a
+      rate is a 16-bit number and the steps are a few dozen lengths around 1 ms: the 1.3 million
+      angles of a 7-minute clip are 14 000 different ones).  numpy's own cosine is not promised to
+      be ``math``'s in the last bit;
+    - the two matrix products are written out entry by entry in the order ``matmul`` adds them
+      (element-wise numpy arithmetic is IEEE arithmetic; ``@`` and ``np.sum`` regroup the sums).
+
+    What stays one sample after another is the running product itself, so integrating a 7-minute
+    clip takes 1.1 s instead of 1.6 s and no less.  Multiplying the samples of each frame first and
+    the frames afterwards was five times faster and differed in the last bits (6e-14 at the end of
+    a synthetic 7-minute track): the rotations reach the render's tables, so that was not done.
+    Checked on four clips: every rotation and every rolling-shutter vector has the bits it had.
+    """
+    ts = samples["ts"]
+    n = len(ts)
+    gap = np.empty(n, dtype=np.uint64)
+    gap[0] = 1000                                       # nothing comes before the first sample: 1 ms
+    gap[1:] = ts[1:] - ts[:-1]                          # wraps where time runs backwards; ruled out by `ahead`
+    ahead = np.ones(n, dtype=bool)
+    ahead[1:] = ts[1:] > ts[:-1]
+    counts = ahead & (gap / 1e6 < 0.05)
+    step_us = np.where(counts, gap, 1).astype(np.int64)          # 1 .. 49 999 where it counts
+    rate = samples["raw"][:, [3, 5, 4]].astype(np.int64)         # gx, gz, gy turn it in yaw, pitch, roll
+    pairs, which = np.unique((rate * 50_000 + step_us[:, None]).ravel(), return_inverse=True)
+    cos_p, sin_p = [], []
+    for pair in pairs.tolist():
+        rad = math.radians(-((pair // 50_000 - 32768) * scale * (pair % 50_000 / 1e6)))
+        cos_p.append(math.cos(rad))
+        sin_p.append(math.sin(rad))
+    which = which.reshape(n, 3)
+    c, s = np.array(cos_p)[which], np.array(sin_p)[which]
+    zero, one = np.zeros(n), np.ones(n)
+    cy, cp, cr = c[:, 0], c[:, 1], c[:, 2]
+    sy, sp, sr = s[:, 0], s[:, 1], -s[:, 2]             # r_roll() takes its sine with ffmpeg v360's sign
+
+    def mul(a, b):                                      # matmul(), for nine arrays instead of nine numbers
+        return tuple(tuple(a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] for j in range(3))
+                     for i in range(3))
+
+    m = mul(mul(((cy, zero, sy), (zero, one, zero), (-sy, zero, cy)),                # r_yaw
+                ((one, zero, zero), (zero, cp, sp), (zero, -sp, cp))),               # r_pitch_up
+            ((cr, -sr, zero), (sr, cr, zero), (zero, zero, one)))                    # r_roll
+    mats = np.stack([m[i][j] for i in range(3) for j in range(3)], axis=1).reshape(n, 3, 3)
+    counted = counts.tolist()
+    mask = (1 << _STEP_CHUNK_BITS) - 1
+    at, chunk = -1, []
+
+    def turn(k: int):
+        nonlocal at, chunk
+        if not counted[k]:
+            return None
+        if k >> _STEP_CHUNK_BITS != at:                 # the samples are asked for in order: one chunk at a time
+            at = k >> _STEP_CHUNK_BITS
+            chunk = mats[at << _STEP_CHUNK_BITS:(at + 1) << _STEP_CHUNK_BITS].tolist()
+        return chunk[k & mask]
+
+    return turn
+
+
+# The finished rotations of a camera file are kept on disk (~/.cache/look360/tracks, 72 bytes a
+# frame): working them out is the whole 1000 Hz track in Python -- 2 to 6 s for a 7-minute clip,
+# depending on what else the machine does -- and every `look360 render`, every picture of a frame,
+# every editor that opens the clip and its first thumbnail in the folder page asked for them again.
+# Read back they take 15 ms and are the same numbers bit for bit (float64).  A file that changes
+# (its size or time: `look360 metadata set date`) is solved again; the old entry is left behind.
+# Bump TRACK_VERSION whenever a change here alters a single bit of the result.
+TRACK_VERSION = 1
+
+
+def _track_file(resolved_path: str, size: int, mtime_ns: int, lag_us: int | None, scale_g: float | None,
+                horizon_lock: bool) -> Path:
+    """Where the rotations of one camera file, solved one way, are kept: named by everything the
+    result depends on (the file as it is now, the arguments, the constants of the solver)."""
+    key = json.dumps([TRACK_VERSION, resolved_path, size, mtime_ns, lag_us, scale_g, bool(horizon_lock),
+                      DEFAULT_LAG_US, DEFAULT_GYRO_SCALE, DRIFT_MIN_SECONDS])
+    root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "look360" / "tracks"
+    return root / f"{Path(resolved_path).stem}.{hashlib.sha256(key.encode()).hexdigest()[:24]}.npy"
+
+
+def _load_track(path: Path) -> tuple[Mat3, ...] | None:
+    try:
+        a = np.load(path, allow_pickle=False)
+    except Exception:                                   # noqa: BLE001  (not there, cut short, not ours: solve again)
+        return None
+    if a.dtype != np.float64 or a.ndim != 3 or a.shape[1:] != (3, 3) or len(a) < 1:
+        return None
+    return tuple(tuple(map(tuple, m)) for m in a.tolist())
+
+
+def _save_track(path: Path, rotations: tuple[Mat3, ...]) -> None:
+    """Whole or not at all (a temporary file, then a rename); a cache that cannot be written is no loss."""
+    tmp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.stem}.", suffix=".part", delete=False) as f:
+            tmp = f.name
+            np.save(f, np.array(rotations, dtype=np.float64))          # float64: read back, the same bits
+        os.replace(tmp, path)
+    except OSError:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 @functools.lru_cache(maxsize=8)
 def _build_flowstate_cached(
     resolved_path: str,
@@ -614,15 +759,34 @@ def _build_flowstate_cached(
     scale_g: float | None,
     horizon_lock: bool,
 ) -> tuple[Mat3, ...] | None:
-    del mtime_ns  # cache key only
+    try:
+        size = os.stat(resolved_path).st_size
+    except OSError:
+        return None
+    kept = _track_file(resolved_path, size, mtime_ns, lag_us, scale_g, horizon_lock)
+    rotations = _load_track(kept)
+    if rotations is None:
+        rotations = _solve_flowstate(resolved_path, lag_us, scale_g, horizon_lock)
+        if rotations is not None:
+            _save_track(kept, rotations)
+    return rotations
+
+
+def _solve_flowstate(
+    resolved_path: str,
+    lag_us: int | None,
+    scale_g: float | None,
+    horizon_lock: bool,
+) -> tuple[Mat3, ...] | None:
     track = parse_insv_imu(Path(resolved_path))
     if track is None:
         return None
 
-    imu = track.imu
     frm_ts, eff_lag, eff_scale = _frame_clock(track, lag_us, scale_g)
+    ts = track.samples["ts"].tolist()
+    turn = _gyro_steps(track.samples, eff_scale)
 
-    n_imu = len(imu)
+    n_imu = len(ts)
     n_frm = len(frm_ts)
 
     # 1. Integrate 3D SO(3) camera orientation R_all[f] (t=0 world -> camera sphere at frame f)
@@ -632,16 +796,13 @@ def _build_flowstate_cached(
     for f in range(1, n_frm):
         t_a = frm_ts[f - 1] + eff_lag
         t_b = frm_ts[f] + eff_lag
-        while j < n_imu and imu[j][0] <= t_a:
+        while j < n_imu and ts[j] <= t_a:
             j += 1
         k = j
-        while k < n_imu and imu[k][0] <= t_b:
-            dt = (imu[k][0] - imu[k - 1][0]) / 1e6 if k > 0 else 0.001
-            if 0.0 < dt < 0.05:
-                dy_g = imu[k][4] * eff_scale * dt
-                dp_g = imu[k][6] * eff_scale * dt
-                dr_g = imu[k][5] * eff_scale * dt
-                r_cur = matmul(v360_matrix(-dy_g, -dp_g, -dr_g), r_cur)
+        while k < n_imu and ts[k] <= t_b:
+            m = turn(k)
+            if m is not None:
+                r_cur = matmul(m, r_cur)
             k += 1
         r_cur = orthonormalize(r_cur)
         r_all.append(r_cur)
@@ -649,11 +810,13 @@ def _build_flowstate_cached(
     if not horizon_lock:
         return tuple(r_all)
 
+    acc = track.samples["raw"][:, :3].astype(np.int64) - 32768           # ax, ay, az per sample
     if n_frm >= 2 and (frm_ts[-1] - frm_ts[0]) / 1e6 >= DRIFT_MIN_SECONDS:
         # Long clip: remove the gyro bias, then level every frame against a slowly varying up
         # reference that mops up what drift is left (see _remove_gyro_bias / _slow_up_reference).
-        r_all = _remove_gyro_bias(r_all, frm_ts, imu, eff_lag)
-        ups_ref = _slow_up_reference(r_all, frm_ts, imu, eff_lag)
+        accel = _accel_frames(frm_ts, ts, tuple(acc.T.tolist()), eff_lag)
+        r_all = _remove_gyro_bias(r_all, frm_ts, accel)
+        ups_ref = _slow_up_reference(r_all, frm_ts, accel)
         if ups_ref is not None:
             mean_up = norm((sum(u[0] for u in ups_ref), sum(u[1] for u in ups_ref), sum(u[2] for u in ups_ref)))
             ref_l: Vec3 = (0.0, 0.0, 1.0) if abs(dot(mean_up, (0.0, 0.0, 1.0))) < 0.95 else (1.0, 0.0, 0.0)
@@ -671,11 +834,11 @@ def _build_flowstate_cached(
     jj = 0
     for f in range(0, n_frm, step):
         tf = frm_ts[f] + eff_lag
-        while jj < n_imu and imu[jj][0] < tf:
+        while jj < n_imu and ts[jj] < tf:
             jj += 1
         if jj >= n_imu:
             break
-        _, ax, ay, az, _, _, _ = imu[jj]
+        ax, ay, az = acc[jj].tolist()
         mag = math.sqrt(ax * ax + ay * ay + az * az)
         if mag < 1.0:
             continue
