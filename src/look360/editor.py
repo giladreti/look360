@@ -292,6 +292,7 @@ class Editor:
                       "seam": self.seam_state["state"]},
             "finder": {"available": not detect.why_not(self.model_dir), "why": detect.why_not(self.model_dir),
                        "ready": detect._exported(self.model_dir) is not None,      # nothing left to fetch
+                       "downloaded": detect.downloaded(self.model_dir),            # at most an export left to make
                        "title": detect.FINDER_TITLE, "size": detect.FINDER_SIZE},
             "strip": {"available": self.can_strip(), "w": min(STRIP_W, self.full_size[0] or STRIP_W),
                       "keys": [round(t, 4) for t in self.key_pts] if self.can_strip() else []},
@@ -3444,7 +3445,7 @@ async function ensureFinder() {
   catch (e) { finderOn = false; finderWhy = String((e && e.message) || e); }
   return finderOn;
 }
-const finderLoading = () => (finderOn === null && S.finder && S.finder.available && !S.finder.ready ? 'getting the finder ready (the first time its model is fetched and prepared: 266 MB, a few minutes) ... ' : '');
+const finderLoading = () => (finderOn === null && S.finder && S.finder.available && !S.finder.ready ? (S.finder.downloaded ? 'getting the finder ready (its model is prepared once, from the files kept on disk: a minute or two) ... ' : 'getting the finder ready (the first time its model is fetched and prepared: 266 MB, a few minutes) ... ') : '');
 async function findTiles(srcMode, t, views, size, lineFrom) {        // several views of one size through the finder in one request -> per view its boxes (lineFrom: outlines from that score up, 0.2 if not given)
   const FS = size || S.finder.size, n = views.length, px = FS * FS * 4, body = new Uint8Array(n * px), t0 = performance.now();
   if (!n) return [];
