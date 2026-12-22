@@ -3370,7 +3370,7 @@ async function ensureDetector() {
   if (!out) detPromise = null;
   return out;
 }
-const detLoading = () => (detInst ? '' : 'loading the object detector (the first time it is downloaded: 22 MB) ... ');
+const detLoading = () => (detInst || (finderOn !== false && S.finder && S.finder.available) ? '' : 'loading the object detector (the first time it is downloaded: 22 MB) ... ');
 function ensureDetTargets() {
   if (!detTarget) { detTarget = mkTarget(DET_SZ, DET_SZ); detTex = mkTex(); detBuf = new Uint8Array(DET_SZ * DET_SZ * 4); detCanvas = document.createElement('canvas'); detCanvas.width = detCanvas.height = DET_SZ; }
 }
@@ -3444,7 +3444,7 @@ async function ensureFinder() {
   catch (e) { finderOn = false; finderWhy = String((e && e.message) || e); }
   return finderOn;
 }
-const finderLoading = () => (finderOn === null && S.finder && S.finder.available ? 'getting the finder ready (the first time its model is fetched and prepared: 266 MB, a few minutes) ... ' : '');
+const finderLoading = () => (finderOn === null && S.finder && S.finder.available && !S.finder.ready ? 'getting the finder ready (the first time its model is fetched and prepared: 266 MB, a few minutes) ... ' : '');
 async function findTiles(srcMode, t, views, size, lineFrom) {        // several views of one size through the finder in one request -> per view its boxes (lineFrom: outlines from that score up, 0.2 if not given)
   const FS = size || S.finder.size, n = views.length, px = FS * FS * 4, body = new Uint8Array(n * px), t0 = performance.now();
   if (!n) return [];
