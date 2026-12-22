@@ -12,8 +12,8 @@ asked for first, found everybody who was to be seen at 33-55 s and 5 GB a view.
 
 The model answers to words, and the words are baked into it once: the first time the finder is
 used, the weights (12 MB) and a text encoder (254 MB) are fetched, checked against the SHA-256 of
-the files that were tested, and exported for onnxruntime with the list of names below (11 MB,
-kept in the cache folder).  That step needs the ``ultralytics`` package (AGPL-3.0; it brings
+the files that were tested, and exported for onnxruntime with the list of names below (11 MB).
+All three are kept in the cache folder, so another list of names needs an export, not a download.  That step needs the ``ultralytics`` package (AGPL-3.0; it brings
 torch); running the finder afterwards needs only onnxruntime and numpy.  Where any of this is
 missing the page falls back to the detector in the browser.
 """
@@ -76,6 +76,19 @@ def _exported(model_dir: Path) -> Path | None:
     return None
 
 
+def _kept(model_dir: Path, name: str) -> Path | None:
+    """A file the export needs, if it was kept from an earlier one (only checked files are put there)."""
+    for folder in (Path(model_dir), Path.home() / ".cache" / "look360" / "models"):
+        if (folder / name).is_file():
+            return folder / name
+    return None
+
+
+def downloaded(model_dir: Path) -> bool:
+    """Whether the model can be prepared without the internet."""
+    return all(_kept(model_dir, name) is not None for name, _ in (_WEIGHTS, _TEXT))
+
+
 def why_not(model_dir: Path) -> str:
     """Empty if the finder can run (or can be made ready) here; else what is missing."""
     try:
@@ -93,25 +106,35 @@ def why_not(model_dir: Path) -> str:
 
 def ensure_model(model_dir: Path) -> Path:
     """The finder's model, exported on first use: fetches the weights and the text encoder (266 MB, once),
-    refuses them if they are not the files that were tested, and keeps only the export (11 MB)."""
+    refuses them if they are not the files that were tested, and keeps them beside the export (11 MB)."""
     have = _exported(model_dir)
     if have is not None:
         return have
     model_dir = Path(model_dir)
     model_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="finder_", dir=model_dir) as tmp:
+        for name, sha in (_WEIGHTS, _TEXT):         # what an earlier export fetched is used again, if it is still whole
+            kept = _kept(model_dir, name)
+            if kept is not None and _sha(kept) == sha:
+                (Path(tmp) / name).symlink_to(kept.resolve())
         # in a process of its own: torch stays out of the editor, and what ultralytics downloads lands in tmp
         # (YOLO_AUTOINSTALL: ultralytics would otherwise pip-install what it misses, from GitHub, without asking)
         env = dict(os.environ, YOLO_VERBOSE="false", YOLO_AUTOINSTALL="false")
         run = subprocess.run([sys.executable, "-c", _EXPORT, _WEIGHTS[0], json.dumps(list(FINDER_NAMES))],
                              cwd=tmp, env=env, capture_output=True, text=True, timeout=1800)
+        good = set()
+        for name, sha in (_WEIGHTS, _TEXT):         # kept even if the export failed: the next try need not fetch them
+            got = Path(tmp) / name
+            if got.is_file() and _sha(got) == sha:
+                good.add(name)
+                if not got.is_symlink():
+                    os.replace(got, model_dir / name)
         said = next((json.loads(line[9:]) for line in run.stdout.splitlines() if line.startswith("EXPORTED ")), None)
         if run.returncode != 0 or said is None:
             tail = (run.stderr or run.stdout).strip().splitlines()[-1:] or ["no output"]
             raise RuntimeError(f"the finder's model could not be prepared ({tail[0][:200]}); it needs the internet once")
-        for name, sha in (_WEIGHTS, _TEXT):
-            got = Path(tmp) / name
-            if not got.is_file() or _sha(got) != sha:
+        for name, _ in (_WEIGHTS, _TEXT):
+            if name not in good:
                 raise RuntimeError(f"{name}: the download is not the file that was tested (checksum differs); not used")
         onnx = Path(said["onnx"])
         if not onnx.is_absolute():
