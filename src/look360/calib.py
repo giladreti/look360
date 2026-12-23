@@ -700,9 +700,15 @@ def water_weights(
     return out
 
 
+_GPU_REFUSED: set = set()       # files the GPU decoder has turned frames down of: measured in software from then on
+
+
 def _seam_frames(cmd: list, frame_bytes: int):
     """:func:`raw_frames`, decoded in software when the GPU gives nothing: its decoder turns down two 8K
     streams now and then while something else uses it ("HW busy"), and ffmpeg then ends without a frame."""
+    src = cmd[cmd.index("-i") + 1]
+    if src in _GPU_REFUSED and "-hwaccel" in cmd:
+        cmd = software_decode(cmd)
     got = 0
     try:
         for frame in raw_frames(cmd, frame_bytes, strict="-hwaccel" in cmd):
@@ -711,6 +717,7 @@ def _seam_frames(cmd: list, frame_bytes: int):
     except (subprocess.CalledProcessError, LookError):
         if "-hwaccel" not in cmd:
             raise
+        _GPU_REFUSED.add(src)
     else:
         if got or "-hwaccel" not in cmd:
             return
