@@ -376,10 +376,12 @@ def seam_residual(F, R, okF, okR, s_deg: np.ndarray, e_deg: float = 1.0) -> np.n
 JOIN_DELTAS = np.arange(-4.0, 4.01, 0.5)        # seam offsets from 90 degrees
 JOIN_SHIFTS = np.arange(-0.25, 3.76, 0.25)      # parallax shifts
 JOIN_E = np.arange(-0.6, 0.61, 0.3)             # belt angles compared: only what the join itself shows
-JOIN_BEND = 3.0                                 # price of a degree of shift (grey levels): it bends what lies beside the seam
+JOIN_BEND = 0.1                                 # price of a degree of shift (grey levels): where nothing says which,
+#                                 the shift stays what it was beside it.  At 3.0 it fell to 0 on every plain wall
+#                                 and rose again at the next edge, which bent the lines there
 JOIN_OFF = 0.15                                 # ... of a degree away from the middle of the overlap
 JOIN_EDGE = 0.25                                # ... of joining across an edge rather than on something even
-JOIN_DD, JOIN_DS = 0.9, 4.0      # ... of a step of delta / shift from one degree of azimuth to the next (a shift that
+JOIN_DD, JOIN_DS = 0.9, 20.0     # ... of a step of delta / shift from one degree of azimuth to the next (a shift that
 #                                 changes fast puts a kink into straight lines)
 JOIN_BAD = 60.0
 JOIN_RIM = 1.5                                  # degrees either side of the seam that both lenses have to show
