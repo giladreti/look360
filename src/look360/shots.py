@@ -58,7 +58,7 @@ from .gyro import (
     video_frame_index,
     world_to_v360,
 )
-from .calib import _dive_case_on, parse_insv_calibration
+from .calib import _dive_case_on, parse_insv_calibration, seam_base
 from .media import MediaInfo, inspect
 from .fog import estimate_fog_tables
 from .lensfix import LensFix, denoise_strength, measure_flicker, measure_noise
@@ -1818,7 +1818,8 @@ def sphere_strip(insv: Path, t0: float, t1: float, out_dir: Path, *, width: int 
     if not keys:
         return []
     frames = [min(len(pts) - 1, _nearest_frame(pts, k)) for k in keys]
-    rows = [rows_for(f) if rows_for else ([0.0] * 72, [0.0] * 72) for f in frames]
+    plain = ([seam_base(info, calib)] * 72, [0.0] * 72)
+    rows = [(rows_for(f) if rows_for else None) or plain for f in frames]
     full_w, _ = sphere_size(insv)
     w = max(1024, min(full_w, even(width)))
     h = even(w // 2)

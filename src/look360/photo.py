@@ -25,9 +25,10 @@ import math
 import struct
 import subprocess
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
-from .calib import parse_insv_calibration
+from .calib import DEFAULT_CROP_RATIO, parse_insv_calibration
 from .gyro import INSV_MAGIC
 from .media import inspect
 from .shots import sphere_still
@@ -35,6 +36,7 @@ from .util import VAAPI_DEV, LookError, has_opencl, has_vaapi, run
 
 PHOTO_SIZE = (5888, 2944)       # the photos this was measured on (X4)
 LENS = 2880                     # the video's lens frame inside a photo's lens square
+MAX_LENS = 3840                 # larger lens squares (72 MP photos) are scaled down to this
 CLIP_FRAMES = 12                # identical frames of the lens clip: enough for the seam solver's window
 
 
@@ -103,28 +105,35 @@ def photo_sphere(insp: Path, out: Path, *, kernel_dir: Path | None = None) -> Pa
     """The photo as one stitched sphere (equirect JPEG, 5760x2880, camera coordinates)."""
     insp = Path(insp)
     info = inspect(insp, kind="dfisheye")
-    if (info.width, info.height) != PHOTO_SIZE:
-        raise LookError(f"{insp.name}: {info.width}x{info.height} is a photo size the stitch has not been "
-                        f"measured for (only {PHOTO_SIZE[0]}x{PHOTO_SIZE[1]})")
     calib = parse_insv_calibration(insp)
     if calib is None:
         raise LookError(f"{insp.name}: no factory lens calibration in the photo")
+    half = info.width // 2
+    if calib.front.model and info.height == half:       # the file says itself which part of the sensor it holds
+        edge, size = 0, half
+    elif (info.width, info.height) == PHOTO_SIZE:
+        calib = replace(calib, crop_ratio=DEFAULT_CROP_RATIO)
+        edge, size = (info.height - LENS) // 2, LENS
+    else:
+        raise LookError(f"{insp.name}: {info.width}x{info.height} is a photo size the stitch has not been "
+                        f"measured for (only {PHOTO_SIZE[0]}x{PHOTO_SIZE[1]})")
     if not (has_vaapi() and has_opencl()):
         raise LookError("photos are stitched on the GPU (VAAPI + OpenCL), which this machine does not offer")
-    half, edge = info.width // 2, (info.height - LENS) // 2
+    lens = min(size, MAX_LENS)
+    fit = f",scale={lens}:{lens}:flags=lanczos" if lens != size else ""
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="look360_photo_") as td:
         clip = Path(td) / "lenses.mp4"
         # the JPEG is BT.601 full range, the camera's video BT.709 full range
         graph = (f"[0:v]scale=in_color_matrix=bt601:in_range=pc:out_color_matrix=bt709:out_range=pc,format=nv12,"
                  f"loop=loop={CLIP_FRAMES - 1}:size=1:start=0,setpts=N/30/TB,split=2[a][b];"
-                 f"[a]crop={LENS}:{LENS}:{half + edge}:{edge},hwupload[f];[b]crop={LENS}:{LENS}:{edge}:{edge},hwupload[r]")
+                 f"[a]crop={size}:{size}:{half + edge}:{edge}{fit},hwupload[f];[b]crop={size}:{size}:{edge}:{edge}{fit},hwupload[r]")
         run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-vaapi_device", VAAPI_DEV, "-i", insp,
              "-filter_complex", graph, "-map", "[f]", "-map", "[r]", "-r", "30", "-c:v", "hevc_vaapi", "-qp", "8",
              "-color_range", "pc", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
              "-tag:v", "hvc1", clip])
         tmp = out.with_name(out.stem + ".part.jpg")
-        sphere_still(clip, (CLIP_FRAMES // 2) / 30.0, tmp, quality=2, calib=calib, kernel_dir=kernel_dir)
+        sphere_still(clip, (CLIP_FRAMES // 2) / 30.0, tmp, width=5760, quality=2, calib=calib, kernel_dir=kernel_dir)
         tmp.replace(out)
     return out
 

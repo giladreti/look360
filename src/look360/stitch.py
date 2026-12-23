@@ -67,8 +67,8 @@ from .lensfix import P010_CL, LensFix, lens_lines, tone_maps
 from .seamlens import far_shift, join_flow, look_along
 from .gyro import Mat3, build_flowstate_rotations, keyframe_seek_plan, nearest_frame, video_frame_index
 from .media import MediaInfo, inspect, paired_proxy
-from .util import (VAAPI_DEV, LookError, even, has_opencl, has_vaapi,
-                   hwaccel_input_args, run_progress, stage_progress,
+from .util import (DECODE_ERRORS, VAAPI_DEV, LookError, even, has_opencl, has_vaapi,
+                   hwaccel_input_args, run_progress, software_decode, stage_progress,
                    wrap_deg)
 
 MASTER_SIZE = (5760, 2880)     # X4 stitched output
@@ -548,9 +548,12 @@ _OPENCL_STITCH_TEMPLATE = """\
 #define FEATHER_WATER {feather_water:.6f}f
 
 // Per-lens factory calibration (Record 0x0101 132096):
-// [rot(9), R/crop_h, cx_off/crop_h, cy_off/crop_h, c0, c1, c2, c3] = 16 floats
-__constant float FRONT_CAL[16] = {{ {front_cal} }};
-__constant float REAR_CAL[16]  = {{ {rear_cal} }};
+// [rot(9), R/crop_h, cx_off/crop_h, cy_off/crop_h, c0, c1, c2, c3] = 16 floats, or (LENS_MODEL) the file's
+// own camera model: [rot(9), fx/crop_h, cx_off/crop_h, cy_off/crop_h, fy/crop_h, xi, k1..k4, p1, p2, rim unit] = 21
+#define LENS_MODEL {lens_model}
+#define CAL_N {cal_n}
+__constant float FRONT_CAL[CAL_N] = {{ {front_cal} }};
+__constant float REAR_CAL[CAL_N]  = {{ {rear_cal} }};
 
 // Spatio-temporally smoothed 1D epipolar radial parallax shifts (radians)
 __constant float S_FLOW[N_KEYS * N_BINS] = {{
@@ -628,11 +631,27 @@ inline float4 sample_cubic(__read_only image2d_t img, float2 uv) {{
     return clamp(acc, 0.0f, 1.0f);
 }}
 
+#if LENS_MODEL
+// Offset from the principal point (frame widths) of a ray ``th`` off the axis towards (cx, cy) in the image
+inline float2 lens_offset(__constant float *cal, float cx, float cy, float th) {{
+    float m = sin(th) / (cos(th) + cal[13]);
+    float x = m * cx, y = m * cy, q = m * m;
+    float g = 1.0f + q * (cal[14] + q * (cal[15] + q * (cal[16] + q * cal[17])));
+    return (float2)(cal[9]  * (x * g + 2.0f * cal[18] * x * y + cal[19] * (q + 2.0f * x * x)),
+                    cal[12] * (y * g + cal[18] * (q + 2.0f * y * y) + 2.0f * cal[19] * x * y));
+}}
+#endif
+
 inline float3 project_lens(__constant float *cal, float vx, float vy, float vz, float rad_scale, float d_theta) {{
     float rx = cal[0]*vx + cal[1]*vy + cal[2]*vz;
     float ry = cal[3]*vx + cal[4]*vy + cal[5]*vz;
     float rz = cal[6]*vx + cal[7]*vy + cal[8]*vz;
     float th = clamp(acos(clamp(rz, -1.0f, 1.0f)) * rad_scale + d_theta, 0.0f, 1.7592919f);
+#if LENS_MODEL
+    float inv_n = rsqrt(rx*rx + ry*ry + 1e-12f);
+    float2 off = lens_offset(cal, rx * inv_n, ry * inv_n, th);
+    return (float3)(0.5f + cal[10] + off.x, 0.5f + cal[11] + off.y, length(off) * cal[20]);
+#else
     float ut = th * 0.6366197723675814f;  // theta / (pi/2)
     float rf = ut * (cal[12] + ut * (cal[13] + ut * (cal[14] + ut * cal[15])));
     float rad_n = cal[9] * rf;
@@ -640,6 +659,7 @@ inline float3 project_lens(__constant float *cal, float vx, float vy, float vz, 
     float u = 0.5f + cal[10] + rad_n * (rx * inv_n);
     float v = 0.5f + cal[11] + rad_n * (ry * inv_n);
     return (float3)(u, v, rad_n * 2880.0f);
+#endif
 }}
 
 #if RS_N > 0
@@ -695,13 +715,19 @@ inline float2 clamp_clean_uv(__constant float *cal, float vx, float vy, float vz
     float ry = cal[3]*vx + cal[4]*vy + cal[5]*vz;
     float rz = cal[6]*vx + cal[7]*vy + cal[8]*vz;
     float th = clamp(acos(clamp(rz, -1.0f, 1.0f)) * rad_scale + d_theta, 0.0f, 1.7592919f);
+    float inv_n = rsqrt(rx*rx + ry*ry + 1e-12f);
+#if LENS_MODEL
+    float2 off = lens_offset(cal, rx * inv_n, ry * inv_n, th);
+    off *= min(1.0f, r_clamp / (cal[20] * length(off) + 1e-6f));
+    return clamp((float2)(0.5f + cal[10] + off.x, 0.5f + cal[11] + off.y), 0.004f, 0.996f);
+#else
     float ut = th * 0.6366197723675814f;
     float rf = ut * (cal[12] + ut * (cal[13] + ut * (cal[14] + ut * cal[15])));
     float rad_n = min(cal[9] * rf, r_clamp / 2880.0f);
-    float inv_n = rsqrt(rx*rx + ry*ry + 1e-12f);
     float u = 0.5f + cal[10] + rad_n * (rx * inv_n);
     float v = 0.5f + cal[11] + rad_n * (ry * inv_n);
     return clamp((float2)(u, v), 0.004f, 0.996f);
+#endif
 }}
 
 inline float2 lookup_seam_params(int k0, int k1, float kt, float az) {{
@@ -1790,6 +1816,10 @@ DIVE_PYR_SIZES = ((720, 360), (360, 180), (180, 90))
 def _format_lens_cal(lens, crop_ratio: float) -> str:
     crop_h = lens.ref_h * crop_ratio
     r = lens.rot
+    if lens.model:
+        xi, fx, fy, k1, k2, k3, k4, p1, p2 = lens.model
+        return ", ".join(f"{v:.8f}f" for v in (*r[0], *r[1], *r[2], fx / crop_h, lens.cx_off / crop_h, lens.cy_off / crop_h,
+                                               fy / crop_h, xi, k1, k2, k3, k4, p1, p2, lens.unit))
     vals = (
         r[0][0], r[0][1], r[0][2],
         r[1][0], r[1][1], r[1][2],
@@ -1863,6 +1893,8 @@ def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ra
         mat_rows=",\n".join("  " + ", ".join(f"{v:.8f}f" for v in m) for m in (view_mats or [])),
         feather_rad=math.radians(2.6),
         feather_water=math.radians(3.0),
+        lens_model=1 if front_cal.model else 0,
+        cal_n=21 if front_cal.model else 16,
         front_cal=_format_lens_cal(front_cal, crop_ratio),
         rear_cal=_format_lens_cal(rear_cal, crop_ratio),
         s_flow_rows=",\n".join(s_rows),
@@ -1897,6 +1929,8 @@ def _stitch_opencl_flow(
     gop: int | None = None,
 ) -> Path:
     """GPU OpenCL factory-calibrated optical-flow dual-fisheye stitcher."""
+    if _dive_case_on(dive_case):
+        calib = calib.for_dive()
     with stage_progress(f"solving optical-flow seam ({src.name})", show=not quiet):
         flow = solve_clip_seam_flow(
             info, calib, swap=swap, color_match=color_match,
@@ -2192,6 +2226,7 @@ def dive_filter_graph(
     ``zero_copy`` keeps the decoded lens frames on the GPU (decoder surface -> OpenCL) instead of
     downloading and re-uploading every one of them (~5x less per-frame overhead).
     """
+    calib = calib.for_dive()
     water_segments = [tuple(s) for s in dive.water_segments]
     flow = dive_case_solution(info, water_segments=water_segments)
     front_cal = calib.rear if swap else calib.front
@@ -2381,13 +2416,31 @@ def dive_filter_graph(
 
 def run_gpu_ffmpeg(build, *, stage: str, n_frames: int, fps: float, show: bool) -> None:
     """Run ``build(zero_copy) -> ffmpeg command``: zero-copy first, software frame upload if the
-    driver cannot map its decoder surfaces into OpenCL."""
+    driver cannot map its decoder surfaces into OpenCL, software decoding if the decoder itself fails.
+
+    The GPU decoder turns frames down now and then ("HW busy", two 3840x3840 streams while another
+    program decodes).  ffmpeg drops those frames, delivers later ones in their place and ends without an error: a
+    picture of another moment, or no file.  So on the GPU one frame that does not decode fails the run; the
+    flags do not catch every case, its error output does."""
+    def go(cmd: list, fail_on: tuple[str, ...] = ()) -> None:
+        run_progress(cmd, stage=stage, total_frames=n_frames, total_s=n_frames / fps, show=show, fail_on=fail_on)
+
+    def strict(cmd: list) -> list:
+        return [cmd[0], "-xerror", "-max_error_rate", "0", *cmd[1:]]
+
     try:
-        run_progress(build(True), stage=stage, total_frames=n_frames, total_s=n_frames / fps, show=show)
+        go(strict(build(True)), DECODE_ERRORS)
+        return
     except LookError:
         if show:
             print("  zero-copy GPU decode failed on this driver; retrying with software frame upload")
-        run_progress(build(False), stage=stage, total_frames=n_frames, total_s=n_frames / fps, show=show)
+    try:
+        go(strict(build(False)), DECODE_ERRORS)
+        return
+    except LookError:
+        if show:
+            print("  the GPU decoder failed; decoding in software (slower, same picture)")
+    go(software_decode(build(False)))
 
 
 FLOW_IMG_RANGE = 0.5              # rad covered by the 16-bit codes of a seam data image (kernel: FLOW_IMG_RANGE)

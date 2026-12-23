@@ -812,9 +812,9 @@ class Editor:
         w = max(1024, min(self.full_size[0], int(w or STRIP_W) // 4 * 4))
         flow = self.seam_flow
 
-        def rows_for(f: int) -> tuple[list[float], list[float]]:
+        def rows_for(f: int) -> tuple[list[float], list[float]] | None:
             if flow is None:
-                return [0.0] * 72, [0.0] * 72
+                return None                     # the seam where the clip's lenses meet on distant things
             return seam_row(flow, f / flow.key_step_frames)
 
         with self.still_lock, tempfile.TemporaryDirectory(prefix="strip_", dir=self.still_dir.name) as td:

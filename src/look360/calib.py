@@ -29,6 +29,8 @@ import math
 import re
 import struct
 import subprocess
+import tempfile
+import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -36,7 +38,7 @@ import numpy as np
 
 from .gyro import INSV_MAGIC, Mat3, matmul, matvec
 from .media import MediaInfo, inspect, paired_proxy
-from .util import hwaccel_input_args
+from .util import LookError, check_decoded, hwaccel_input_args, software_decode
 
 # Empirical ratio between full 6000px sensor height in Record 0x0101 and the
 # active square crop encoded into X4 5.7K/LRV dual-fisheye video streams
@@ -79,6 +81,15 @@ DIVE_ALPHA_CAP = 1.95          # rad; lens angles beyond this are far outside an
 N_COL_BINS = 36  # 10-deg azimuth bins for smooth 1D Poisson YUV seam boundary equalization
 
 _CALIB_132096_RE = re.compile(rb"2_[0-9._-]+_132096")
+# The camera models a file carries besides that one, best first: (format code, numbers per lens, radial terms,
+# where p1 and p2 follow them).  Insta360's own stitcher uses the first (measured: AGENTS.md, Section 2, item 23).
+_CALIB_CAMERA_MODELS = ((394240, 27, 4, 16), (197632, 19, 3, 14))
+_X4_MEASURED = (5760 / 6000, 5888 / 6000)      # X4 crops with a measured polynomial stitch: 5.7K video, 18 MP photos
+_X4_CROP = 5760.0 / 6000.0     # the sensor crop DEFAULT_CROP_RATIO was fitted on (X4 5.7K video)
+RIM_ANGLE = 96.0               # deg off the lens axis at the X4's 1400 px: every camera's rim limits are read at this angle
+# Where the two lenses meet: how much further out than the factory model says a distant point is seen at the
+# seam (deg per lens).  Measured on every clip (:func:`seam_base`); these serve clips with nothing to measure on.
+SEAM_BASE_DEG = {"Insta360 X4": 1.55, "Insta360 X4 Air": -0.5}
 
 
 def _r_x(deg: float) -> Mat3:
@@ -111,6 +122,10 @@ class LensCalib:
     ref_w: float
     ref_h: float
     rot: Mat3              # Precomputed 3x3 extrinsic rotation matrix
+    # The file's own camera model (xi, fx, fy, k1, k2, k3, k4, p1, p2), focal lengths in sensor px; empty: the
+    # radial polynomial ``c`` above
+    model: tuple[float, ...] = ()
+    unit: float = 2880.0   # what a radius of one lens width counts as in the rim limits (px of the X4's 2880 grid)
 
 
 @dataclass(frozen=True)
@@ -119,6 +134,96 @@ class DualCalib:
     rear: LensCalib        # Rear lens  = stream 1 (.insv) / left half (.lrv)
     baseline_m: float      # Physical lens separation |tz| in meters (~0.0316 m on X4)
     crop_ratio: float = DEFAULT_CROP_RATIO
+    camera: str = ""
+    dive: "DualCalib | None" = None      # the polynomial model, which the dive-case refraction was fitted on
+
+    def for_dive(self) -> "DualCalib":
+        if self.dive is None and self.front.model:
+            raise LookError(f"{self.camera or 'this camera'}: the dive-case stitch needs the older lens calibration "
+                            "(132096), which this file does not carry")
+        return self.dive or self
+
+
+def _model_radius(model: tuple[float, ...], th: float) -> float:
+    """Distance from the principal point (sensor px) of a ray ``th`` rad off the axis."""
+    m = math.sin(th) / (math.cos(th) + model[0])
+    q = m * m
+    return model[1] * m * (1.0 + q * (model[3] + q * (model[4] + q * (model[5] + q * model[6]))))
+
+
+def _make_model_lens(v: list[float], ref_x: float, n_k: int, at_p: int, crop_ratio: float) -> LensCalib | None:
+    """One lens of a camera-model calibration, or ``None`` when the numbers make no lens that sees past 90 deg."""
+    xi, fx, fy, cx, cy, yaw, pitch, roll = v[:8]
+    ref_w, ref_h = v[-3], v[-2]
+    k = tuple(v[11:11 + n_k]) + (0.0,) * (4 - n_k)
+    model = (xi, fx, fy) + k + (v[at_p], v[at_p + 1])
+    if not (xi > 1.0 and fx > 0.0 and fy > 0.0 and ref_w > 0.0 and ref_h > 0.0):
+        return None
+    radii = [_model_radius(model, math.radians(a)) / (ref_h * crop_ratio) for a in range(0, 101, 2)]
+    if any(b <= a for a, b in zip(radii, radii[1:])) or not 0.38 < radii[45] < 0.52:
+        return None
+    # the lens stands turned by 90 deg: the angle called yaw tilts it about the picture's x axis, pitch about y
+    rot = matmul(matmul(_r_z(-(roll - 90.0)), _r_y(pitch)), _r_x(yaw))
+    rim = _model_radius(model, math.radians(RIM_ANGLE)) / (ref_h * crop_ratio)
+    return LensCalib(radius=fx, cx_off=cx - ref_w * ref_x, cy_off=cy - ref_h * 0.5, yaw=yaw, pitch=pitch, roll=roll,
+                     c=(0.0, 0.0, 0.0, 0.0), ref_w=ref_w, ref_h=ref_h, rot=rot, model=model, unit=1400.0 / rim)
+
+
+def _record_crop(data: bytes) -> tuple[float | None, str]:
+    """From a metadata record: the share of the sensor's height one lens frame covers (field 27: sensor
+    width, height, crop width, height; ``None`` unless it is a square) and the camera's name (field 2)."""
+    def fields(b: bytes):
+        def varint(o: int) -> tuple[int, int]:
+            v = s = 0
+            while True:
+                c = b[o]
+                v |= (c & 127) << s
+                s, o = s + 7, o + 1
+                if c < 128:
+                    return v, o
+        o = 0
+        while o < len(b):
+            key, o = varint(o)
+            if key & 7 == 0:
+                v, o = varint(o)
+            elif key & 7 == 2:
+                n, o = varint(o)
+                v, o = b[o:o + n], o + n
+            elif key & 7 in (1, 5):
+                v, o = None, o + (8 if key & 7 == 1 else 4)
+            else:
+                return
+            yield key >> 3, v
+    crop, camera = None, ""
+    try:
+        for f, v in fields(data):
+            if f == 2 and isinstance(v, bytes):
+                camera = v.decode("utf-8", "replace")
+            elif f == 27 and isinstance(v, bytes):
+                w = {k: x for k, x in fields(v) if isinstance(x, int)}
+                if w.get(3) and w.get(3) == w.get(4) and w.get(2):
+                    crop = w[3] / w[2]
+    except IndexError:
+        pass
+    return (crop if crop and 0.5 < crop < 1.2 else None), camera
+
+
+def _camera_model_calib(data: bytes, crop: float, camera: str, dive: DualCalib | None) -> DualCalib | None:
+    """The file's own camera model with its own sensor crop: what Insta360's stitcher uses."""
+    for code, n, n_k, at_p in _CALIB_CAMERA_MODELS:
+        m = re.search(rb"2_[0-9._-]+_%d(?![0-9])" % code, data)
+        parts = m.group(0).decode("ascii").split("_") if m else []
+        if len(parts) != 2 * n + 2:
+            continue
+        try:
+            v = [float(x) for x in parts[1:-1]]
+        except ValueError:
+            continue
+        rear, front = (_make_model_lens(v[i * n:(i + 1) * n], x, n_k, at_p, crop) for i, x in ((0, 0.25), (1, 0.75)))
+        if rear is not None and front is not None:
+            return DualCalib(front=front, rear=rear, baseline_m=abs(v[n + 10] - v[10]), crop_ratio=crop, camera=camera,
+                             dive=dive)
+    return None
 
 
 def _make_lens(fields: list[float], half_center_x: float) -> LensCalib:
@@ -191,6 +296,17 @@ def _parse_calib_cached(resolved_path: str, mtime_ns: int) -> DualCalib | None:
     except OSError:
         return None
 
+    crop, camera = _record_crop(data)
+    old = _polynomial_calib(data, crop, camera)
+    # X4 video and photos at the size this stitch was measured on keep the lens model it was measured with: the
+    # joins are as good as with the file's own (AGENTS.md, Section 2, item 23), and finished plans render as before
+    if old is not None and camera == "Insta360 X4" and crop in _X4_MEASURED:
+        return old
+    return (_camera_model_calib(data, crop, camera, old) if crop is not None else None) or old
+
+
+def _polynomial_calib(data: bytes, crop: float | None, camera: str) -> DualCalib | None:
+    """The older radial-polynomial calibration (format 132096) of a metadata record."""
     m = _CALIB_132096_RE.search(data)
     if not m:
         return None
@@ -209,7 +325,8 @@ def _parse_calib_cached(resolved_path: str, mtime_ns: int) -> DualCalib | None:
     rear = _make_lens(l0_vals, ref_w * 0.25)
     front = _make_lens(l1_vals, ref_w * 0.75)
     baseline_m = abs(l1_vals[8] - l0_vals[8])
-    return DualCalib(front=front, rear=rear, baseline_m=baseline_m)
+    ratio = DEFAULT_CROP_RATIO if crop is None else DEFAULT_CROP_RATIO * (crop / _X4_CROP)
+    return DualCalib(front=front, rear=rear, baseline_m=baseline_m, crop_ratio=ratio, camera=camera)
 
 
 def parse_insv_calibration(insv_path: Path) -> DualCalib | None:
@@ -238,6 +355,16 @@ def project_lens_norm(
     rx, ry, rz = matvec(lens.rot, (vx, vy, vz))
     th = max(0.0, min(math.pi * 0.56, math.acos(max(-1.0, min(1.0, rz))) * rad_scale + d_theta))
     u_t = th / (math.pi * 0.5)
+    if lens.model:
+        xi, fx, fy, k1, k2, k3, k4, p1, p2 = lens.model
+        n = math.hypot(rx, ry) or 1.0
+        m = math.sin(th) / (math.cos(th) + xi)
+        x, y, q = m * rx / n, m * ry / n, m * m
+        g = 1.0 + q * (k1 + q * (k2 + q * (k3 + q * k4)))
+        crop_h = lens.ref_h * crop_ratio
+        ox = fx * (x * g + 2.0 * p1 * x * y + p2 * (q + 2.0 * x * x)) / crop_h
+        oy = fy * (y * g + p1 * (q + 2.0 * y * y) + 2.0 * p2 * x * y) / crop_h
+        return 0.5 + lens.cx_off / crop_h + ox, 0.5 + lens.cy_off / crop_h + oy, math.hypot(ox, oy) * lens.unit
     c0, c1, c2, c3 = lens.c
     rf = u_t * (c0 + u_t * (c1 + u_t * (c2 + u_t * c3)))
     crop_h = lens.ref_h * crop_ratio
@@ -294,6 +421,12 @@ def seam_flow_slice(flow: SeamFlowSolution, k0: int, k1: int) -> SeamFlowSolutio
         rad_scales=flow.rad_scales[k0:k1] or [1.0] * (k1 - k0), water_probs=flow.water_probs[k0:k1] or [0.0] * (k1 - k0))
 
 
+def _seam_version(src: Path) -> int:
+    """Of a kept solution: 1 = solved on the polynomial lenses, 2 = on the file's own camera model."""
+    calib = parse_insv_calibration(src)
+    return 2 if calib is not None and calib.front.model else 1
+
+
 def save_seam_flow(flow: SeamFlowSolution, path: Path, src: Path) -> None:
     """Keep the seam geometry of a whole-clip solution next to the proxies, to stitch single frames
     of that clip later without solving again (:func:`load_seam_flow`)."""
@@ -301,7 +434,7 @@ def save_seam_flow(flow: SeamFlowSolution, path: Path, src: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".part")
     tmp.write_text(json.dumps({
-        "version": 1, "source": src.name, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+        "version": _seam_version(src), "source": src.name, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
         "n_keys": flow.n_keys, "n_bins": flow.n_bins, "key_step_frames": flow.key_step_frames,
         "shifts_rad": [round(v, 6) for v in flow.shifts_rad],
         "seam_delta_rad": [round(v, 6) for v in flow.seam_delta_rad]}, separators=(",", ":")))
@@ -313,7 +446,7 @@ def load_seam_flow(path: Path, src: Path) -> SeamFlowSolution | None:
     try:
         d = json.loads(path.read_text())
         st = src.stat()
-        if d.get("version") != 1 or d.get("size") != st.st_size or d.get("mtime_ns") != st.st_mtime_ns:
+        if d.get("version") != _seam_version(src) or d.get("size") != st.st_size or d.get("mtime_ns") != st.st_mtime_ns:
             return None
         n_keys, n_bins = int(d["n_keys"]), int(d["n_bins"])
         if len(d["shifts_rad"]) != n_keys * n_bins or len(d["seam_delta_rad"]) != n_keys * n_bins:
@@ -567,12 +700,33 @@ def water_weights(
     return out
 
 
-def raw_frames(cmd: list, frame_bytes: int):
+def _seam_frames(cmd: list, frame_bytes: int):
+    """:func:`raw_frames`, decoded in software when the GPU gives nothing: its decoder turns down two 8K
+    streams now and then while something else uses it ("HW busy"), and ffmpeg then ends without a frame."""
+    got = 0
+    try:
+        for frame in raw_frames(cmd, frame_bytes, strict="-hwaccel" in cmd):
+            got += 1
+            yield frame
+    except (subprocess.CalledProcessError, LookError):
+        if "-hwaccel" not in cmd:
+            raise
+    else:
+        if got or "-hwaccel" not in cmd:
+            return
+    for n, frame in enumerate(raw_frames(software_decode(cmd), frame_bytes)):
+        if n >= got:                            # the GPU stopped half-way: go on where it did
+            yield frame
+
+
+def raw_frames(cmd: list, frame_bytes: int, strict: bool = False):
     """The frames of the raw video an ffmpeg command writes to its standard output, one ``bytes``
     object of ``frame_bytes`` at a time.  Raises ``subprocess.CalledProcessError`` at the end if the
     command failed, like ``subprocess.check_output`` -- which held the whole stream at once: 3.6 GB
-    for the seam samples of a 7-minute clip, 1.2 GB for its dive-case rim frames."""
-    proc = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE)
+    for the seam samples of a 7-minute clip, 1.2 GB for its dive-case rim frames.  ``strict``: also
+    raises (LookError) when the command ended well but lost frames on the way."""
+    err = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") if strict else None
+    proc = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=err)
     whole = False
     try:
         while True:
@@ -586,8 +740,14 @@ def raw_frames(cmd: list, frame_bytes: int):
         if not whole:                       # the reader gave up: ffmpeg need not finish
             proc.kill()
         code = proc.wait()
+    text = ""
+    if err is not None:
+        err.seek(0)
+        text = err.read()
+        err.close()
     if code != 0:
         raise subprocess.CalledProcessError(code, cmd)
+    check_decoded(cmd, text)
 
 
 # The seam solver's search grids
@@ -616,12 +776,13 @@ class _SeamLuts:
 
 @functools.lru_cache(maxsize=8)
 def _seam_luts(front_cal: LensCalib, rear_cal: LensCalib, crop_ratio: float, rad_scale: float, is_water: bool,
-               n_bins: int, S: int) -> _SeamLuts:
+               n_bins: int, S: int, base: float = 0.0) -> _SeamLuts:
     """The solver's pixel positions for one pair of lenses at one refraction scale.  They depend on
     the calibration alone, not on the frames: kept, so that a render of many shots (a seam solve
     each) and the editor's single frames build them once (0.3 s) instead of every time.  Worked out
     one ray at a time with ``math``: a position is the integer part of a projection, and numpy's
-    cosines are not promised to round the same way."""
+    cosines are not promised to round the same way.  Shifts are counted from ``base`` (rad per lens,
+    :func:`seam_base`)."""
     S2 = S // 2
     cands_deg = _NCC_SHIFTS_DEG
     cands_rad = [math.radians(d) for d in cands_deg]
@@ -638,7 +799,7 @@ def _seam_luts(front_cal: LensCalib, rear_cal: LensCalib, crop_ratio: float, rad
     # strictly within the real overlap (prevents carving into underwater subjects when
     # underwater FOV is ~181-182 deg and overlap margin is narrow).
     _, _, r90 = project_lens_norm(
-        front_cal, 1.0, 0.0, 0.0, crop_ratio=crop_ratio, rad_scale=rad_scale,
+        front_cal, 1.0, 0.0, 0.0, crop_ratio=crop_ratio, d_theta=base, rad_scale=rad_scale,
     )
     r_rim_cap = 1436.0 if is_water else min(1400.0, 1398.0 * rad_scale)
     r_valid_ncc = min(1434.0, 1422.0 * rad_scale)
@@ -674,11 +835,11 @@ def _seam_luts(front_cal: LensCalib, rear_cal: LensCalib, crop_ratio: float, rad
                         dx, dy, dz = st * ca, st * sa, ct
                         u0, v0, r0 = project_lens_norm(
                             front_cal, dx, -dy, dz,
-                            crop_ratio=crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
+                            crop_ratio=crop_ratio, d_theta=s_rad + base, rad_scale=rad_scale,
                         )
                         u1, v1, r1 = project_lens_norm(
                             rear_cal, -dx, -dy, -dz,
-                            crop_ratio=crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
+                            crop_ratio=crop_ratio, d_theta=s_rad + base, rad_scale=rad_scale,
                         )
                         if (r0 > r_valid_ncc or r1 > r_valid_ncc or
                                 not (0.01 < u0 < 0.99 and 0.01 < v0 < 0.99 and
@@ -698,11 +859,11 @@ def _seam_luts(front_cal: LensCalib, rear_cal: LensCalib, crop_ratio: float, rad
                     st_c, ct_c = math.sin(th_c), math.cos(th_c)
                     u0, v0, r0 = project_lens_norm(
                         front_cal, st_c * ca, -st_c * sa, ct_c,
-                        crop_ratio=crop_ratio, rad_scale=rad_scale,
+                        crop_ratio=crop_ratio, d_theta=base, rad_scale=rad_scale,
                     )
                     u1, v1, r1 = project_lens_norm(
                         rear_cal, -st_c * ca, -st_c * sa, ct_c,
-                        crop_ratio=crop_ratio, rad_scale=rad_scale,
+                        crop_ratio=crop_ratio, d_theta=base, rad_scale=rad_scale,
                     )
                     if r0 <= r_valid_col and r1 <= r_valid_col and (
                         0.008 < u0 < 0.992 and 0.008 < v0 < 0.992
@@ -730,11 +891,11 @@ def _seam_luts(front_cal: LensCalib, rear_cal: LensCalib, crop_ratio: float, rad
                     ca, sa = math.cos(aa), math.sin(aa)
                     u0, v0, r0 = project_lens_norm(
                         front_cal, st * ca, -st * sa, ct,
-                        crop_ratio=crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
+                        crop_ratio=crop_ratio, d_theta=s_rad + base, rad_scale=rad_scale,
                     )
                     u1, v1, r1 = project_lens_norm(
                         rear_cal, -st * ca, -st * sa, -ct,
-                        crop_ratio=crop_ratio, d_theta=s_rad, rad_scale=rad_scale,
+                        crop_ratio=crop_ratio, d_theta=s_rad + base, rad_scale=rad_scale,
                     )
                     x0 = max(1, min(S - 3, int(u0 * S)))
                     y0 = max(1, min(S - 3, int(v0 * S)))
@@ -767,6 +928,100 @@ def _seam_luts(front_cal: LensCalib, rear_cal: LensCalib, crop_ratio: float, rad
     for a in (ncc_ok, ncc_s, ncc_pen, ncc_i0, ncc_i1, dp_pen, dp_idx):
         a.flags.writeable = False
     return _SeamLuts(ncc_ok, ncc_s, ncc_pen, ncc_i0, ncc_i1, tuple(color_lut), dp_pen, dp_idx, tuple(valid_m))
+
+
+def _lens_points(lens: LensCalib, crop_ratio: float, d: np.ndarray, d_theta: np.ndarray, size: int) -> np.ndarray:
+    """:func:`project_lens_norm` for arrays, for a camera-model lens: flat pixel index in a ``size`` x ``size`` frame."""
+    r = np.array(lens.rot)
+    rx, ry, rz = (r[i, 0] * d[0] + r[i, 1] * d[1] + r[i, 2] * d[2] for i in range(3))
+    xi, fx, fy, k1, k2, k3, k4, p1, p2 = lens.model
+    th = np.clip(np.arccos(np.clip(rz, -1.0, 1.0)) + d_theta, 0.0, math.pi * 0.56)
+    n = np.maximum(np.hypot(rx, ry), 1e-9)
+    m = np.sin(th) / (np.cos(th) + xi)
+    x, y, q = m * rx / n, m * ry / n, m * m
+    g = 1.0 + q * (k1 + q * (k2 + q * (k3 + q * k4)))
+    crop_h = lens.ref_h * crop_ratio
+    u = 0.5 + (lens.cx_off + fx * (x * g + 2.0 * p1 * x * y + p2 * (q + 2.0 * x * x))) / crop_h
+    v = 0.5 + (lens.cy_off + fy * (y * g + p1 * (q + 2.0 * y * y) + 2.0 * p2 * x * y)) / crop_h
+    return np.clip((v * size).astype(np.intp), 0, size - 1) * size + np.clip((u * size).astype(np.intp), 0, size - 1)
+
+
+_SEAM_BASES: dict = {}
+_SEAM_BASE_LOCK = threading.Lock()
+
+
+def seam_base(info: MediaInfo, calib: DualCalib) -> float:
+    """How far the two lenses' pictures of distant things lie apart at the seam, as a shift per lens (rad).
+
+    The factory model is exact inside each lens but leaves the two a constant angle apart where they meet
+    (X4 about 3 deg, X4 Air about -1): all round the ring, in every clip.  Insta360's stitcher closes that near the seam; so
+    does this one, by counting the parallax it looks for from here -- also where there is nothing to match
+    (snow, sky).  Measured once per clip on eight moments: the shift most directions agree on, which nearby
+    things (always further apart) do not move.  0 for a calibration without a camera model."""
+    if not calib.front.model:
+        return 0.0
+    st = info.path.stat()
+    key = (str(info.path.resolve()), st.st_size, st.st_mtime_ns, calib.front, calib.rear)
+    with _SEAM_BASE_LOCK:
+        if key not in _SEAM_BASES:
+            _SEAM_BASES[key] = _measure_seam_base(info, calib)
+        return _SEAM_BASES[key]
+
+
+def _measure_seam_base(info: MediaInfo, calib: DualCalib) -> float:
+    size, n_az = 960, 72
+    cand = np.radians(np.arange(-3.0, 4.51, 0.1))
+    az = (np.arange(n_az) + 0.5) * (2.0 * math.pi / n_az)
+    az = az[np.sin(az) > -0.6]                        # not the stick or whoever carries the camera
+    da, dt = np.meshgrid(np.radians(np.linspace(-6.0, 6.0, 25)), np.radians(np.linspace(-1.5, 1.5, 11)), indexing="ij")
+    a = az[:, None, None] + da.ravel()[None, None, :]
+    th = np.broadcast_to(math.pi * 0.5 + dt.ravel()[None, None, :], a.shape)
+    d = np.array([np.sin(th) * np.cos(a), np.sin(th) * np.sin(a), np.cos(th)])
+    s = cand[None, :, None]
+    at0 = _lens_points(calib.front, calib.crop_ratio, np.array([d[0], -d[1], d[2]]), s, size)
+    at1 = _lens_points(calib.rear, calib.crop_ratio, np.array([-d[0], -d[1], -d[2]]), s, size)
+    src = info
+    lrv = paired_proxy(info.path) if info.kind == "dual2" else None
+    if lrv is not None:
+        try:
+            src = inspect(lrv)
+        except Exception:
+            pass
+    if src.kind == "dual2":
+        graph = ";".join(f"[0:v:{i}]scale={size}:{size}:flags=area,format=gray[l{i}]" for i in (0, 1))
+    else:
+        w, h = src.width // 2, src.height
+        graph = (f"[0:v]split=2[a][b];[a]crop={w}:{h}:{w}:0,scale={size}:{size}:flags=area,format=gray[l0];"
+                 f"[b]crop={w}:{h}:0:0,scale={size}:{size}:flags=area,format=gray[l1]")
+    found: list[float] = []
+    for k in range(8):
+        # the key frame there: any moment will do, and the frames after it cost seconds on two 8K streams
+        cmd = ["ffmpeg", "-v", "error", "-noaccurate_seek", "-skip_frame", "nokey",
+               "-ss", f"{max(0.0, src.duration) * (k + 0.5) / 8.0:.3f}", "-i", str(src.path),
+               "-filter_complex", graph + ";[l0][l1]vstack=inputs=2[o]", "-map", "[o]", "-frames:v", "1",
+               "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+        raw = subprocess.run(cmd, capture_output=True).stdout
+        if len(raw) != 2 * size * size:
+            continue
+        y = np.frombuffer(raw, dtype=np.uint8).astype(np.float32)
+        p0, p1 = y[at0], y[at1 + size * size]
+        p0 = p0 - p0.mean(axis=2, keepdims=True)
+        p1 = p1 - p1.mean(axis=2, keepdims=True)
+        v0, v1 = (p0 * p0).mean(axis=2), (p1 * p1).mean(axis=2)
+        score = np.where((v0 > 36.0) & (v1 > 36.0), (p0 * p1).mean(axis=2) / np.sqrt(np.maximum(v0 * v1, 1e-6)), -1.0)
+        best = score.argmax(axis=1)
+        top = score[np.arange(len(az)), best]
+        # a real match stands above what the other shifts give (an edge along the shift matches everywhere)
+        clear = (top > 0.85) & (top - np.median(score, axis=1) > 0.25) & (best > 0) & (best < len(cand) - 1)
+        found += cand[best[clear]].tolist()
+    if len(found) >= 12:
+        f = np.sort(np.array(found))
+        half = math.radians(0.4)
+        inside = [np.count_nonzero(np.abs(f - c) <= half) for c in f]
+        near = f[np.abs(f - f[int(np.argmax(inside))]) <= half]
+        if len(near) >= max(8, 0.2 * len(f)):
+            return float(np.median(near))
+    return math.radians(SEAM_BASE_DEG.get(calib.camera, 0.0))
 
 
 def solve_clip_seam_flow(
@@ -844,6 +1099,11 @@ def solve_clip_seam_flow(
            + ["-i", str(src_info.path), "-filter_complex", fc,
               "-map", "[o]", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
 
+    dive_case_active = _dive_case_on(dive_case)
+    if dive_case_active:
+        calib = calib.for_dive()
+    base = 0.0 if dive_case_active else seam_base(info, calib)
+
     y_plane = S * (2 * S)
     uv_plane = S2 * S
     frame_bytes = y_plane + 2 * uv_plane
@@ -852,7 +1112,6 @@ def solve_clip_seam_flow(
     rear_cal = calib.front if swap else calib.rear
 
     # --- Explicit dive-case refraction (per-segment, from the plan / CLI) ---
-    dive_case_active = _dive_case_on(dive_case)
     water_scale = 1.0
     air_scale = 1.0
     if dive_case_active:
@@ -868,7 +1127,7 @@ def solve_clip_seam_flow(
         luts_water = _seam_luts(front_cal, rear_cal, calib.crop_ratio, water_scale, True, n_bins, S)
         luts_air = _seam_luts(front_cal, rear_cal, calib.crop_ratio, air_scale, False, n_bins, S)
     else:
-        luts_water = luts_air = _seam_luts(front_cal, rear_cal, calib.crop_ratio, 1.0, False, n_bins, S)
+        luts_water = luts_air = _seam_luts(front_cal, rear_cal, calib.crop_ratio, 1.0, False, n_bins, S, base)
 
     sp_w = [math.exp(-0.5 * (d / 1.6) ** 2) for d in range(9)]
     seam_sp_w = [math.exp(-0.5 * (d / 1.1) ** 2) for d in range(4)]
@@ -891,7 +1150,7 @@ def solve_clip_seam_flow(
     # Per-keyframe, per-azimuth-bin [n_keys][n_col_bins] -> Poisson (dy_norm, du_norm, dv_norm)
     frame_gains: list[list[tuple[float, float, float]]] = []
 
-    for k, frame in enumerate(raw_frames(cmd, frame_bytes)):
+    for k, frame in enumerate(_seam_frames(cmd, frame_bytes)):
         planes = memoryview(frame)
         yb = planes[:y_plane]
         ub = planes[y_plane: y_plane + uv_plane]
@@ -1140,6 +1399,8 @@ def solve_clip_seam_flow(
     # Temporal Gaussian smoothing across keyframes (sigma = 0.9 samples = 0.15s at 6 fps)
     tm_s_w = [math.exp(-0.5 * (d / 0.9) ** 2) for d in range(4)]
     flat_shifts = over_time(frame_s, tm_s_w)
+    if base:
+        flat_shifts = [s + base for s in flat_shifts]
     flat_seam = over_time(frame_seam, tm_s_w)
 
     tm_c_sig = 1.2 if dive_case_active else 2.5

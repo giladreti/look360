@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .calib import DualCalib, LensCalib, raw_frames
+from .calib import DualCalib, LensCalib, _seam_frames
 from .seamlens import N_AZ, SeamLook, _bilinear, lens_rays, lens_uv
 from .util import hwaccel_input_args
 
@@ -303,7 +303,7 @@ def measure_flicker(src: Path, calib: DualCalib, rotations, f_start: int, n_fram
     seen = np.zeros((2, n_frames, FLICKER_BANDS))
     prev = None
     k = -lead
-    for buf in raw_frames(cmd, size * size * 2):
+    for buf in _seam_frames(cmd, size * size * 2):
         if k >= n_frames:
             break
         if k < 0:
