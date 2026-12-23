@@ -176,7 +176,12 @@ written by hand or by a program:
 | `defog` | plan, shot | measure and remove the grey veil of a fogged or smeared lens |
 | `rolling_shutter` | plan, shot | stabilise every sensor row with the rotation of its own moment |
 | `seam_steady` | plan, shot | `"static"` holds the seam still when something close sits on it |
-| `denoise`, `fade` | plan, shot | clean-up for narrow views; fade in and out, in seconds |
+| `parallax` | plan, shot | solve the seam and the parallax together: for things close to the camera on the join, or a clip where the join shows things twice |
+| `color_match` | plan, shot | bring the two lenses to one brightness and colour |
+| `defringe` | plan, shot | take the violet out of fringes beside burnt-out areas (`true`, or a strength from 0 to 1) |
+| `deflicker` | plan, shot | take out the flicker of lamps on 50 / 60 Hz mains |
+| `denoise`, `fade` | plan, shot | clean-up, `"auto"` (as strong as the shot's noise asks for) or a number; fade in and out, in seconds |
+| `bits` | plan, shot | `10` renders HEVC with 10 bits per sample |
 | `dive_case`, `water` | plan | dive-case footage and the time spans spent under water |
 | `objects` | plan | named directions over time, for the editor's Objects tab |
 
@@ -193,7 +198,8 @@ wide view (`"curve": 1`, fov 130 to 150) enlarges it about 1.5 times and stays c
 | --- | --- |
 | `probe PATH` | list clips, their layout and length |
 | `edit PLAN.json`, `edit CLIP.insv`, `edit PHOTO.insp` or `edit FOLDER` | the web editor: a clip, a photo, or everything in a folder |
-| `render PLAN.json` | render every shot of a plan (`--join`, `--cut`, `--keep`, `--look`, `--grade`, `--defog`, `--denoise`, `--aspect 9:16`) |
+| `render PLAN.json` | render every shot of a plan (`--join`, `--cut`, `--keep`, `--look`, `--grade`, `--defog`, `--denoise`, `--parallax`, `--color-match`, `--defringe`, `--deflicker`, `--bits 10`, `--enhance`, `--aspect 9:16`) |
+| `enhance PLAN.json` | set the picture controls of every shot from what it looks like (`-n` only prints them) |
 | `frame PLAN.json --t 12.3 -o PIC.jpg` | one frame of a plan as a picture, as a render shows it (JPEG or PNG) |
 | `sheet FILE -o OUT` | contact sheets: times down, directions across, labelled |
 | `view FILE -o PNG` | one flat still at a time, yaw, pitch and fov |
@@ -229,7 +235,11 @@ executes it.
   (what you see is what is saved); they get the look, not sharpening or the video
   corrections, and `look360 render` does not take a photo's plan.
 - The preview shows framing, motion and the look. Sharpening, rolling-shutter
-  correction, clean-up and fades only appear in a render.
+  correction, the fine seam, lens colours, fringes, flicker, clean-up and fades only
+  appear in a render.
+- The camera records 8 bits; a 10-bit render keeps what blending and grading make of
+  them, it does not add what was not recorded. Flicker removal was only tested with
+  flicker put into clips: none of the test footage was shot under such lamps.
 - Object suggestions know people, animals and vehicles, and scenery that stands
   apart from what is around it as one shape (a sea stack against the sea; not a
   peak among peaks or a house among houses). For anything else there is

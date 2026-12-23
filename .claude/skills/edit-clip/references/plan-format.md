@@ -120,11 +120,22 @@ All on the plan or on a shot.
 | `"seam_steady": "static"` | holds the stitch seam still for the shot (a number is a smoothing time in seconds) | the seam lies inside a wide frame and something close, such as the carrier, sits on it |
 | `"defog": true` | measures a fogged or smeared patch on each lens over the shot and removes its grey veil (a number is the strength; `true` is 1.8) | haze that stays at the same place of the frame while the scene moves behind it |
 | `"defog_span": [t0, t1]` | measures the fog over a longer stretch than the shot | short or static shots, where the lens never looked at anything dark |
+| `"parallax": true` | solves the seam and the parallax together instead of one after the other | something close (a hand, a rail) is cut or doubled on the join, or distant things stand there twice. A few seconds more per second of footage |
+| `"color_match": true` | brings the two lenses to one brightness and colour | a visible step in sky or water at the join. Not a cure for a wet or fogged lens |
+| `"defringe": true` | takes violet out of the edges beside burnt-out areas (a number from 0 to 1 is the strength) | twigs or railings against a white sky |
+| `"deflicker": true` | takes out the moving bands of lamps on 50 / 60 Hz mains; does nothing where there are none | indoor or night footage under lamps |
+| `"denoise": "auto"` | clean-up in two passes, as strong as the shot's own noise asks for (`"denoise_strength"` scales it) | dark or noisy shots; try it before a number |
 | `"denoise": 2` | clean-up of compression grain; `"denoise_strength": 1.3` to tune | narrow views that must stay narrow. It softens fine texture; try a wider view first |
 | `"fade": [in, out]` | fade in and out, seconds | shots that will be joined |
+| `"bits": 10` | HEVC with 10 bits per sample | skies and water under a strong look, or a film that will be graded further. Some older players cannot play it |
 
-`look360 render` can switch three of them for one run: `--defog [STRENGTH]`,
-`--denoise N`, and `--look` / `--grade` below.
+The seam, colour, fringe and flicker corrections and `"bits"` are for bare-lens
+footage rendered from the camera file; a dive-case plan leaves the first four out and
+refuses `"bits": 10`.
+
+`look360 render` can switch most of them for one run: `--defog [STRENGTH]`,
+`--denoise auto|N`, `--parallax`, `--color-match`, `--deflicker` (each also as
+`--no-...`), `--defringe [STRENGTH]`, `--bits 10`, and `--look` / `--grade` below.
 
 ## Look
 
@@ -132,8 +143,13 @@ All on the plan or on a shot.
   picture as the camera recorded it. `look360 looks` prints what each one sets.
 - `"grade": {...}`: single controls by hand: `brightness` (-1 to 1), `contrast`
   (-1 to 1), `saturation`, `warmth`, `tint`, `shadows` (+ opens dark areas),
-  `highlights` (- pulls sky and cloud down), `clarity`, `sharpen`, `black`, `white`,
+  `highlights` (- pulls sky and cloud down), `clarity`, `sharpen`, `vibrance` (-1 to
+  1: colour for what has little of it, skin held back), `blackpoint` (-1 to 1: +
+  deepens the darkest tones, - lifts them), and the hard levels `black`, `white`,
   `gamma`.
+- `look360 enhance PLAN.json` sets these controls for every shot from what it looks
+  like (`--strength 0.5` for half of it, `-n` to only print them, `-o` for another
+  file). They are ordinary values afterwards: look at a frame and change them.
 
 They are read in this order: plan `look`, plan `grade`, shot `look`, shot `grade`,
 then the command line. A `look` starts from that filter and drops everything set
