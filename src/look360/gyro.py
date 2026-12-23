@@ -559,6 +559,7 @@ def _frame_clock(track: ImuTrack, lag_us: int | None, scale_g: float | None) -> 
 RS_SAMPLES = 5
 RS_SIGN = 1.0
 RS_OFFSET_MS = 1.0
+RS_OFFSET_BY_CAMERA = {"Insta360 X6": -1.5}      # measured like the X4's, on one calm indoor clip (19.52 ms readout)
 RS_AXIS = 0
 RS_REAR_FLIP = False
 

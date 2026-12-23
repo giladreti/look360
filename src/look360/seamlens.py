@@ -101,8 +101,8 @@ def lens_frames(src: Path, t0: float, dur: float, fps: float | None, size: int, 
     """The two lens images (front, rear) of a dual-stream file as ``(3, size, size)`` YCbCr arrays."""
     a, b = ("1", "0") if swap else ("0", "1")
     rate = f"fps={fps:.5f}," if fps else ""
-    fc = (f"[0:v:{a}]{rate}scale={size}:{size}:flags=area,format=yuv444p[a];"
-          f"[0:v:{b}]{rate}scale={size}:{size}:flags=area,format=yuv444p[b];[a][b]vstack[o]")
+    fc = (f"[0:v:{a}]{rate}scale={size}:{size}:flags=area:out_range=pc,format=yuv444p[a];"
+          f"[0:v:{b}]{rate}scale={size}:{size}:flags=area:out_range=pc,format=yuv444p[b];[a][b]vstack[o]")
     cmd = (["ffmpeg", "-v", "error"] + hwaccel_input_args() + ["-ss", f"{max(0.0, t0):.6f}", "-t", f"{max(0.04, dur):.6f}",
            "-i", str(src), "-filter_complex", fc, "-map", "[o]", "-f", "rawvideo", "-pix_fmt", "yuv444p", "-"])
     for buf in _seam_frames(cmd, size * size * 6):

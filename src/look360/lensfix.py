@@ -40,6 +40,23 @@ P010_CL = """\
 #define write_imagef(i, c, v) write_imagef(i, c, P10(i) ? round(clamp((v), 0.0f, 1.0029411f) * 1020.0f) * 0.00097657f : (v))
 """
 
+# A limited-range lens image (the X6's) as the full-range one everything here is made for
+LENS_FULL_CL = """\
+__kernel void lens_full(__write_only image2d_t dst, unsigned int index, __read_only image2d_t src)
+{
+    const sampler_t nst = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;
+    int2 loc = (int2)(get_global_id(0), get_global_id(1));
+    int2 dsz = get_image_dim(dst);
+    if (loc.x >= dsz.x || loc.y >= dsz.y) return;
+    float4 c = read_imagef(src, nst, loc);
+    if (get_image_channel_order(src) == CLK_R)
+        c.x = (c.x - 0.06274510f) * 1.16438356f;
+    else
+        c.xy = (c.xy - 0.50196078f) * 1.13839286f + 0.50196078f;
+    write_imagef(dst, loc, (float4)(clamp(c.x, 0.0f, 1.0f), clamp(c.y, 0.0f, 1.0f), 0.0f, 1.0f));
+}
+"""
+
 _LENS_CL = r"""
 // ``map``: MAP x 2 MAP cells.  Luma plane: exponent (log2) over gain (log2); chroma plane, half the size:
 // offsets of (Cb, Cr) over the gain of the chroma.
@@ -416,7 +433,7 @@ def denoise_strength(noise: float) -> float:
 
 
 def lens_lines(td: Path, fix: LensFix, lens: int, src: str, out: str, *, lens_w: int, lens_h: int, maps: bytes | None,
-               rate: str) -> list[str]:
+               rate: str, ten: bool = False) -> list[str]:
     """Filter-graph lines that take the OpenCL lens stream ``[src]`` to ``[out]`` with the corrections made."""
     text = _LENS_CL
     for k, v in {"LW": str(lens_w), "LH": str(lens_h), "EXP_SPAN": f"{EXP_SPAN:.3f}", "OFF_SPAN": f"{OFF_SPAN:.3f}",
@@ -435,7 +452,7 @@ def lens_lines(td: Path, fix: LensFix, lens: int, src: str, out: str, *, lens_w:
         nxt = out if maps is None else f"{p}d"
         lines += [
             f"[{cur}]split=2[{p}a][{p}b]",
-            f"[{p}a]{k}fringe_dn:inputs=1:size={2 * qw}x{qh},hwdownload,format=nv12,extractplanes=y,split=3[{p}y][{p}u][{p}v]",
+            f"[{p}a]{k}fringe_dn:inputs=1:size={2 * qw}x{qh},hwdownload,{'format=p010le,' if ten else ''}format=nv12,extractplanes=y,split=3[{p}y][{p}u][{p}v]",
             f"[{p}y]pad={2 * qw}:{2 * qh}:0:0[{p}py]", f"[{p}u]crop={qw}:{qh}:0:0[{p}pu]",
             f"[{p}v]crop={qw}:{qh}:{qw}:0[{p}pv]",
             f"[{p}py][{p}pu][{p}pv]mergeplanes=0x001020:yuv420p,format=nv12,hwupload[{p}h]",

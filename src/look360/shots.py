@@ -41,7 +41,7 @@ from pathlib import Path
 
 from .gyro import (
     RS_AXIS,
-    RS_OFFSET_MS,
+    RS_OFFSET_BY_CAMERA, RS_OFFSET_MS,
     RS_REAR_FLIP,
     RS_SAMPLES,
     RS_SIGN,
@@ -929,13 +929,13 @@ def _lens_fix(insv: Path, info: MediaInfo, calib, finish: Finish | None, dive, r
         if wanted and show:
             print(f"  {', '.join(wanted)}: only for bare lenses with a stream each, left out here")
         return LensFix(bits=finish.bits)
-    if _color_range(insv) != "pc" and (finish.color_match or finish.deflicker or finish.defringe > 0.0):
-        raise LookError(f"{insv.name}: colour matching, deflicker and defringe need full-range lens streams")
     fix = LensFix(match=finish.color_match, parallax=finish.parallax, defringe=finish.defringe, bits=finish.bits)
     if finish.deflicker:
+        track = parse_insv_imu(insv)
+        ms = track.rolling_shutter_ms if track else None
         with stage_progress(f"measuring flicker ({insv.name})", show=show, unit=" frames") as tell:
             fix.flicker, rms = measure_flicker(insv, calib, rotations, f_start, n_out, t0=seek_t, fps=info.fps or 30.0,
-                                               lead=skip, progress=tell)
+                                               lead=skip, progress=tell, **({"readout": ms / 1000.0} if ms else {}))
         if show:
             print(f"  flicker: {100 * (2 ** rms - 1):.1f}% of the brightness" + ("" if fix.flicker else ", nothing to take out"))
     return fix
@@ -1000,7 +1000,8 @@ def _reframe_direct(
             sign = float(os.environ.get("LOOK360_RS_SIGN", RS_SIGN))
             rs_rows = rolling_shutter_vectors(
                 insv, f_start, f_end, readout_s=sign * ms / 1000.0,
-                offset_s=float(os.environ.get("LOOK360_RS_OFFSET_MS", RS_OFFSET_MS)) / 1000.0, n=RS_SAMPLES,
+                offset_s=float(os.environ.get("LOOK360_RS_OFFSET_MS",
+                                              RS_OFFSET_BY_CAMERA.get(getattr(calib, "camera", ""), RS_OFFSET_MS))) / 1000.0, n=RS_SAMPLES,
                 track=track)                            # read above: not parsed a second time
             if rs_rows:
                 rolling = RollingShutter(

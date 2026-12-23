@@ -63,7 +63,7 @@ from .calib import (
     steady_seam_flow,
 )
 from .fog import fog_graph
-from .lensfix import P010_CL, LensFix, lens_lines, tone_maps
+from .lensfix import LENS_FULL_CL, P010_CL, LensFix, lens_lines, tone_maps
 from .seamlens import far_shift, join_flow, look_along
 from .gyro import Mat3, build_flowstate_rotations, keyframe_seek_plan, nearest_frame, video_frame_index
 from .media import MediaInfo, inspect, paired_proxy
@@ -2046,6 +2046,17 @@ def _color_range(path: Path) -> str:
     return "pc" if ("yuvj" in txt or "pc" in txt.split()) else "tv"
 
 
+@functools.lru_cache(maxsize=64)
+def _ten_bit(path: Path) -> bool:
+    """Whether the first video stream has 10 bits per sample (an X6 records so)."""
+    try:
+        txt = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=pix_fmt",
+                                       "-of", "default=nw=1:nk=1", str(path)], text=True)
+    except Exception:
+        return False
+    return "10" in txt
+
+
 # Underwater blind-band fill (see ``_OPENCL_DIVE_TEMPLATE``)
 DIVE_RIM_RAMP_W = 56.0         # px over which the direct lens image hands over to the fill at the rim
 DIVE_FILL_BG_DEPTH = (1.0, 10.0)   # deg inside each edge where the background tone and its slope are read
@@ -2560,11 +2571,19 @@ def flow_filter_graph(
     rng_main = _color_range(src)
     deep = lens_fix is not None and lens_fix.bits == 10
     head = P010_CL if deep else ""
+    has_fog = fog is not None and any(t is not None for t in fog)
+    # The fog removal and the lens corrections work on full-range lens images: others are widened first
+    widen = (rng_main != "pc" and limited_out and info.kind == "dual2"
+             and (has_fog or (lens_fix is not None and (lens_fix.tone or lens_fix.defringe > 0.0))))
+    full = rng_main == "pc" or widen
+    # 10-bit lens images stay so for a 10-bit clip; the fog kernels and an 8-bit encoder want 8
+    src10 = _ten_bit(src)
+    lens10 = src10 and deep and not has_fog
     cl_path = td / "stitch_flow.cl"
     text = _format_flow_cl(
         flow, w, front_cal, rear_cal, calib.crop_ratio,
         key_base=float(frame_base - f_k0), view_mats=view_mats, view_curve=view_curve,
-        limited_out=limited_out and rng_main == "pc", rolling=rolling, flow_img=rows_in is not None)
+        limited_out=limited_out and full, rolling=rolling, flow_img=rows_in is not None)
     if deep:
         text = _p010_first(text, "stitch_flow")
     cl_path.write_text(head + text)
@@ -2577,8 +2596,15 @@ def flow_filter_graph(
               f"settb=expr={fps.denominator}/{fps.numerator},setpts=N")
     if zero_copy:
         up = f"hwmap=derive_device=opencl,program_opencl=source={util_path}:kernel=dive_copy:inputs=1"
+        if src10 and not lens10:
+            up = "scale_vaapi=format=nv12," + up
     else:
-        up = f"scale=in_range={rng_main}:out_range={rng_main},format=nv12,hwupload=derive_device=opencl"
+        up = (f"scale=in_range={rng_main}:out_range={rng_main},format={'p010le' if lens10 else 'nv12'},"
+              "hwupload=derive_device=opencl")
+    if widen:
+        full_path = td / "lens_full.cl"
+        full_path.write_text(P010_CL + LENS_FULL_CL)
+        up += f",program_opencl=source={full_path}:kernel=lens_full:inputs=1"
     lines: list[str] = list(fl_lines)
     fl = ("[fl0]", "[fl1]", "[fl2]") if fl_lines else ("", "", "")
     extra = 1 if fl_lines else 0
@@ -2592,11 +2618,11 @@ def flow_filter_graph(
     if info.kind == "dual2":
         front_s, rear_s = ("1", "0") if swap else ("0", "1")
         for lens, stream in enumerate((front_s, rear_s)):
-            table = fog[int(stream)] if fog and int(stream) < len(fog) and rng_main == "pc" else None
+            table = fog[int(stream)] if fog and int(stream) < len(fog) and full else None
             if maps is not None or (lens_fix is not None and lens_fix.defringe > 0.0):
                 lines.append(f"[0:v:{stream}]{window},{up}[lxin{lens}]")
                 lines += lens_lines(td, lens_fix, lens, f"lxin{lens}", f"lxout{lens}", lens_w=info.width,
-                                    lens_h=info.height, maps=maps[lens] if maps else None, rate=rate)
+                                    lens_h=info.height, maps=maps[lens] if maps else None, rate=rate, ten=lens10)
                 if table is not None:
                     lines += fog_graph(td, str(lens), table, info.width, info.height, f"lxout{lens}", f"fgout{lens}")
                 lines.append(f"[{'fgout' if table is not None else 'lxout'}{lens}]split=2[s{lens}a][s{lens}b]")
