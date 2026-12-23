@@ -325,7 +325,8 @@ def cmd_looks(args):
         "saturation": "0 = black and white, 1 = as shot", "warmth": "+ warmer, - cooler", "tint": "+ magenta, - green",
         "shadows": "+ opens up dark areas", "highlights": "- pulls bright sky and cloud down",
         "clarity": "local contrast", "sharpen": "unsharp mask", "black": "input level shown as black",
-        "white": "input level shown as white", "gamma": "mid-tone gamma on the luma alone",
+        "white": "input level shown as white", "vibrance": "colour for what has little of it; skin is held back",
+        "blackpoint": "+ deepens the darkest tones, - lifts them", "gamma": "mid-tone gamma on the luma alone",
     }
     neutral = look_values()
     for k in GRADE_KEYS:

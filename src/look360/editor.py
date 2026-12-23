@@ -1438,7 +1438,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <h3>Look <span id="lookstate" class="dim" style="text-transform:none;letter-spacing:0"></span></h3>
   <div class="row" id="lookbtns"></div>
   <div id="gr1"></div>
-  <details><summary>More: black point, white point, gamma</summary><div id="gr2"></div></details>
+  <details><summary>More: black and white level, gamma</summary><div id="gr2"></div></details>
   <div class="row"><button id="lookall">Use for all shots</button><button id="before" title="B">Hold: without the look</button></div>
   </div>
   <div class="tab" id="tab-fix">
@@ -1766,7 +1766,7 @@ const VS = 'attribute vec2 p;varying vec2 vUv;void main(){vUv=p;gl_Position=vec4
 // the planned view, then the look as in the finishing kernel (look360.mctf: finish / tone_map)
 const FS = `precision highp float;varying vec2 vUv;uniform sampler2D T;uniform sampler2D LOW;uniform sampler2D TON;
 uniform mat3 M;uniform mat3 CF;uniform vec2 HW;uniform float D;uniform float G;uniform float MODE;uniform vec2 LSZ;
-uniform vec4 GA;uniform vec4 GB;uniform vec4 GC;
+uniform vec4 GA;uniform vec4 GB;uniform vec4 GC;uniform vec2 GD;
 float toneExp(float m){float ws=clamp(1.-m/.55,0.,1.);float wh=clamp((m-.45)/.55,0.,1.);return exp2(-(GC.x*ws*ws+GC.y*wh*wh));}
 float pw(float t,float e){return t>0.?pow(t,e):0.;}
 float tap4(sampler2D s,vec2 uv,vec2 o,int ch){
@@ -1787,6 +1787,8 @@ void main(){
   float sat=GB.x;
   if(GC.z>.5){t=pw(t,toneExp(tap4(TON,su,.5/LSZ,0)));sat*=exp2((texture2D(TON,su).g-.50196078)*4.);}
   t=pw(t,GA.z);t=mix(t,t*t*(3.-2.*t),GA.w);
+  if(GD.y!=0.){float r=1.-t;r=r*r;t=clamp(t-GD.y*r*r*r,0.,1.);}
+  if(GD.x!=0.){vec2 q=vec2(cb,cr);float k=1.-clamp(length(q)/.22,0.,1.);float a=(abs(cb)+abs(cr)>0.?atan(cr,cb):0.);a=abs(a-2.15)/.45;sat*=1.+GD.x*k*k*(1.-.65*exp(-a*a));}
   cb=cb*sat+GB.y;cr=cr*sat+GB.z;
   col=clamp(vec3(t+1.5748*cr,t-.1873*cb-.4681*cr,t+1.8556*cb),0.,1.);
  }
@@ -1847,7 +1849,7 @@ function mkTargets() {
 }
 function initGL() {
   if (!gl) { say('WebGL is not available in this browser: no preview.', 60000); return; }
-  [prog, uni] = mkProg(FS, ['T', 'LOW', 'TON', 'M', 'CF', 'HW', 'D', 'G', 'MODE', 'LSZ', 'GA', 'GB', 'GC']);
+  [prog, uni] = mkProg(FS, ['T', 'LOW', 'TON', 'M', 'CF', 'HW', 'D', 'G', 'MODE', 'LSZ', 'GA', 'GB', 'GC', 'GD']);
   [progDn, uniDn] = mkProg(FS_DN, ['A', 'SSZ']);
   [progTone, uniTone] = mkProg(FS_TONE, ['LOW', 'WIDE', 'WSZ', 'P', 'SH']);
   const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -1917,7 +1919,7 @@ function draw() {
   if (g) {
     gl.uniform4f(uni.GA, g.black, g.white, Math.pow(2, -g.brightness) / Math.max(0.1, g.gamma), g.contrast);
     gl.uniform4f(uni.GB, g.saturation, (-g.warmth + 0.5 * g.tint) / 224, (0.8 * g.warmth + 0.5 * g.tint) / 224, lowOn ? g.clarity : 0);
-    gl.uniform4f(uni.GC, g.shadows, g.highlights, toneOn && lowOn ? 1 : 0, 1);
+    gl.uniform4f(uni.GC, g.shadows, g.highlights, toneOn && lowOn ? 1 : 0, 1); gl.uniform2f(uni.GD, g.vibrance, 0.12 * g.blackpoint);
   } else gl.uniform4f(uni.GC, 0, 0, 0, 0);
   gl.uniform1f(uni.MODE, 0); gl.uniform1f(uni.G, $('grid').checked ? 1 : 0);
   pass(null, cv.width, cv.height);
@@ -2295,15 +2297,17 @@ const GRADE_UI = [
   ['brightness', 'Brightness', -1, 1, 0.01, 'mid-tone brightness; the colour follows'],
   ['contrast', 'Contrast', -1, 1, 0.01, 'S-curve around mid grey'],
   ['saturation', 'Saturation', 0, 2, 0.01, '0 = black and white, 1 = as shot'],
+  ['vibrance', 'Vibrance', -1, 1, 0.01, 'colour for what has little of it; strong colours and skin are held back'],
   ['warmth', 'Warmth', -30, 30, 0.5, '+ warmer, - cooler'],
   ['tint', 'Tint', -30, 30, 0.5, '+ magenta, - green'],
   ['shadows', 'Shadows', -1, 1, 0.01, '+ opens up dark areas, - deepens them'],
   ['highlights', 'Highlights', -1, 1, 0.01, '- pulls bright sky and cloud down, + lifts them'],
+  ['blackpoint', 'Black point', -1, 1, 0.01, '+ deepens the darkest tones, - lifts them; the rest of the picture stays'],
   ['clarity', 'Clarity', 0, 1, 0.01, 'local contrast'],
   ['sharpen', 'Sharpen', 0, 1.5, 0.01, 'unsharp mask; only visible in a render']];
 const GRADE_MORE = [
-  ['black', 'Black point', 0, 0.3, 0.005, 'input level shown as black'],
-  ['white', 'White point', 0.6, 1, 0.005, 'input level shown as white'],
+  ['black', 'Black level', 0, 0.3, 0.005, 'input level shown as black: everything darker is cut'],
+  ['white', 'White level', 0.6, 1, 0.005, 'input level shown as white: everything brighter is cut'],
   ['gamma', 'Gamma', 0.5, 2, 0.01, 'mid-tone gamma on the brightness alone (colour stays)']];
 const lookBase = sh => S.looks[sh.look || 'original'].values;
 function lookEdited(sh) { const b = lookBase(sh); return Object.keys(b).some(k => Math.abs(sh.grade[k] - b[k]) > 1e-6); }

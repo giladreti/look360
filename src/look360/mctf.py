@@ -56,6 +56,8 @@ GRADE_NEUTRAL = {
     "shadows": 0.0,      # + opens up dark areas, - deepens them (-1..1)
     "highlights": 0.0,   # - pulls bright areas down (recovers sky and cloud), + lifts them (-1..1)
     "clarity": 0.0,      # local contrast against the low-pass picture
+    "vibrance": 0.0,     # colour for what has little of it; strong colours and skin are held back (-1..1)
+    "blackpoint": 0.0,   # + deepens the darkest tones, - lifts them (a soft toe; "black" cuts hard) (-1..1)
     "sharpen": 0.0,      # unsharp mask amount
 }
 GRADE_KEYS = tuple(GRADE_NEUTRAL)
@@ -63,6 +65,7 @@ GRADE_LIMITS = {
     "black": (0.0, 0.45), "white": (0.55, 1.0), "gamma": (0.2, 5.0), "brightness": (-2.0, 2.0),
     "contrast": (-1.0, 1.0), "saturation": (0.0, 4.0), "warmth": (-60.0, 60.0), "tint": (-60.0, 60.0),
     "shadows": (-1.0, 1.0), "highlights": (-1.0, 1.0), "clarity": (0.0, 2.0), "sharpen": (0.0, 3.0),
+    "vibrance": (-1.0, 1.0), "blackpoint": (-1.0, 1.0),
 }
 # Named looks: a complete set of grade values (whatever a look does not name is neutral).
 # "original" is the picture as the camera recorded it.
@@ -79,6 +82,8 @@ TONE_WIDE_LEVELS = 3         # the tone mask is a low-pass this many halvings be
 TONE_RANGE = 0.12            # luma difference (0..1) at which the mask stops reaching across an edge
 TONE_CHROMA_FOLLOW = 0.7     # how far the colour follows a brightness change (1 = same factor as the luma)
 TONE_GAIN_SPAN = 4.0         # the chroma gain crosses the plane bridge as 128 + 255 * log2(gain) / SPAN
+BLACKPOINT_TOE = 0.12        # how far a black point of 1 moves black itself; the toe ends at about a third grey
+VIBRANCE_FULL = 0.22         # chroma (distance from grey, 0..0.5) from which a colour counts as strong
 LOW_TARGET = 480             # long side of the low-pass picture clarity and the tone mask work against
 
 
@@ -187,6 +192,8 @@ class Finish:
     defog_span: tuple[float, float] | None = None    # seconds the fog map is measured over (default: the shot)
     seam_steady: float = 0.0         # seconds the seam geometry may follow the scene over (inf = frozen, 0 = as solved)
     rolling_shutter: float = 0.0     # sensor readout in ms to correct for (-1 = the camera file's own value, 0 = off)
+    vibrance: float = 0.0            # colour for what has little of it (-1..1)
+    blackpoint: float = 0.0          # + deepens the darkest tones, - lifts them (-1..1)
     through: bool = False            # run the finishing kernel also where it has nothing to change: the pieces of a
                                      # shot with "cuts" all take the way the piece with the shot's fade takes
 
@@ -728,9 +735,9 @@ __kernel void finish(__write_only image2d_t dst, unsigned int index, __read_only
         // the colour follows what the tone controls do to the brightness around this pixel
         float sat = SATURATION * exp2((read_imagef(tone, lin, uv).x - 0.50196078f) * TONE_GAIN_SPAN);
 #else
-        const float sat = SATURATION;
+        @SAT_CONST@float sat = SATURATION;
 #endif
-        float u = 0.50196078f + ((c.x - 0.50196078f) * sat + OFF_U) * g;
+@VIBRANCE@        float u = 0.50196078f + ((c.x - 0.50196078f) * sat + OFF_U) * g;
         float v = 0.50196078f + ((c.y - 0.50196078f) * sat + OFF_V) * g;
         write_imagef(dst, loc, (float4)(clamp(u, 0.0f, 1.0f), clamp(v, 0.0f, 1.0f), 0.0f, 1.0f));
         return;
@@ -775,8 +782,23 @@ __kernel void finish(__write_only image2d_t dst, unsigned int index, __read_only
     // S-curve around mid grey, end points fixed
     float s = t * t * (3.0f - 2.0f * t);
     t = mix(t, s, CONTRAST);
-    write_imagef(dst, loc, (float4)(Y_LO + Y_SPAN * t * g, 0.0f, 0.0f, 1.0f));
+@TOE@    write_imagef(dst, loc, (float4)(Y_LO + Y_SPAN * t * g, 0.0f, 0.0f, 1.0f));
 }
+"""
+
+# vibrance (chroma pass): the less colour a pixel has the more it gains; hues of skin gain a third
+_VIBRANCE = r"""        {
+            float2 q = (float2)(c.x, c.y) - 0.50196078f;
+            float k = 1.0f - clamp(length(q) / @FULL@, 0.0f, 1.0f);
+            float d = fabs(atan2(q.y, q.x) - 2.15f) / 0.45f;       // 123 deg: skin, light or dark
+            sat *= 1.0f + @VIB@ * k * k * (1.0f - 0.65f * exp(-d * d));
+        }
+"""
+# black point (luma pass): a toe that moves black by BLACKPOINT_TOE and has died out by a third grey
+_TOE = r"""    {
+        float r = 1.0f - t, r2 = r * r;
+        t = clamp(t - @TOE@ * r2 * r2 * r2, 0.0f, 1.0f);
+    }
 """
 
 _TONE_COMMON = r"""
@@ -1056,6 +1078,9 @@ def mctf_graph(
             "BLACK": f"{fin.black:.6f}f", "WHITE": f"{fin.white:.6f}f",
             "INV_GAMMA": f"{inv_gamma:.6f}f", "CONTRAST": f"{fin.contrast:.6f}f",
             "SATURATION": f"{fin.saturation:.6f}f",
+            "VIBRANCE": sub(_VIBRANCE, {"FULL": f"{VIBRANCE_FULL:.4f}f", "VIB": f"({fin.vibrance:.6f}f)"}) if fin.vibrance else "",
+            "SAT_CONST": "" if fin.vibrance else "const ",
+            "TOE": _TOE.replace("@TOE@", f"({BLACKPOINT_TOE * fin.blackpoint:.6f}f)") if fin.blackpoint else "",
             # warmer = less blue (U down), more red (V up); tint + = magenta (U and V up)
             "OFF_U": f"{(-fin.warmth + 0.5 * fin.tint) / 255.0:.6f}f",
             "OFF_V": f"{(0.8 * fin.warmth + 0.5 * fin.tint) / 255.0:.6f}f",

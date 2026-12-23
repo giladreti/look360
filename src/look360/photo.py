@@ -493,7 +493,7 @@ function prepare(v) {
   }
   gl.uniform4f(uni.GA, g.black, g.white, Math.pow(2, -g.brightness) / Math.max(0.1, g.gamma), g.contrast);
   gl.uniform4f(uni.GB, g.saturation, (-g.warmth + 0.5 * g.tint) / 224, (0.8 * g.warmth + 0.5 * g.tint) / 224, lowOn ? g.clarity : 0);
-  gl.uniform4f(uni.GC, g.shadows, g.highlights, toneOn && lowOn ? 1 : 0, 1);
+  gl.uniform4f(uni.GC, g.shadows, g.highlights, toneOn && lowOn ? 1 : 0, 1); gl.uniform2f(uni.GD, g.vibrance, 0.12 * g.blackpoint);
   gl.uniform1f(uni.MODE, 0);
 }
 function fitCanvas() {
@@ -663,7 +663,7 @@ async function start() {
   views.forEach(v => { v.roll = v.roll || 0; });
   $('title').textContent = 'Photo: ' + S.name; $('lib').style.display = S.library ? '' : 'none';
   if (!gl) { say('WebGL is not available in this browser: no picture.', 60000); return; }
-  [prog, uni] = mkProg(FS, ['T', 'LOW', 'TON', 'M', 'CF', 'HW', 'D', 'G', 'MODE', 'LSZ', 'GA', 'GB', 'GC']);
+  [prog, uni] = mkProg(FS, ['T', 'LOW', 'TON', 'M', 'CF', 'HW', 'D', 'G', 'MODE', 'LSZ', 'GA', 'GB', 'GC', 'GD']);
   [progDn, uniDn] = mkProg(FS_DN, ['A', 'SSZ']); [progTone, uniTone] = mkProg(FS_TONE, ['LOW', 'WIDE', 'WSZ', 'P', 'SH']);
   const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
   gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
