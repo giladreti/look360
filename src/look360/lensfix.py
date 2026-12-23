@@ -389,6 +389,32 @@ def fit_flicker(steps: np.ndarray, seen: np.ndarray, fps: float, readout: float)
     return [np.clip(-f, -0.6, 0.6).astype(np.float32) for f in found], best
 
 
+def measure_noise(src: Path, times, *, size: int = 1440) -> float:
+    """Noise of the lens frames nearest ``times`` (key frames), as a standard deviation in levels of 255: the
+    response to a Laplacian, which cancels edges and gradients, in the quietest fifth of the picture's
+    16 px blocks.  Daylight footage has 0.3-0.7, noise added at 5 levels reads as 5.0-5.6."""
+    got = []
+    for t in times:
+        cmd = (["ffmpeg", "-v", "error", "-noaccurate_seek", "-ss", f"{max(0.0, t):.3f}", "-i", str(src), "-map", "0:v:0",
+                "-vf", f"crop={size}:{size}", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        for buf in raw_frames(cmd, size * size):
+            y = np.frombuffer(buf, np.uint8).reshape(size, size).astype(np.float32)
+            lap = np.abs(y[:-2, :-2] - 2 * y[:-2, 1:-1] + y[:-2, 2:] - 2 * y[1:-1, :-2] + 4 * y[1:-1, 1:-1]
+                         - 2 * y[1:-1, 2:] + y[2:, :-2] - 2 * y[2:, 1:-1] + y[2:, 2:])
+            n = lap.shape[0] // 16
+            s = lap[:16 * n, :16 * n].reshape(n, 16, n, 16).mean((1, 3)) * math.sqrt(math.pi / 2) / 6
+            m = y[1:16 * n + 1, 1:16 * n + 1].reshape(n, 16, n, 16).mean((1, 3))
+            s = s[(m > 30) & (m < 215)]                       # black borders and burnt-out sky have no noise to see
+            if s.size > 40:
+                got.append(float(np.percentile(s, 20)))
+    return float(np.median(got)) if got else 0.0
+
+
+def denoise_strength(noise: float) -> float:
+    """How strongly the guided clean-up has to work for that much noise."""
+    return float(np.clip(0.35 + 0.15 * noise, 0.35, 1.3))
+
+
 def lens_lines(td: Path, fix: LensFix, lens: int, src: str, out: str, *, lens_w: int, lens_h: int, maps: bytes | None,
                rate: str) -> list[str]:
     """Filter-graph lines that take the OpenCL lens stream ``[src]`` to ``[out]`` with the corrections made."""

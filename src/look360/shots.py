@@ -61,8 +61,8 @@ from .gyro import (
 from .calib import _dive_case_on, parse_insv_calibration
 from .media import MediaInfo, inspect
 from .fog import estimate_fog_tables
-from .lensfix import LensFix, measure_flicker
-from .mctf import Finish, mctf_graph
+from .lensfix import LensFix, denoise_strength, measure_flicker, measure_noise
+from .mctf import Finish, denoise_value, mctf_graph
 from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC, DEFAULT_DIVE_WATER_FOV,
                      DiveSpec, RollingShutter, _color_range, dive_fill_taps, dive_filter_graph, encoder,
                      flow_filter_graph, run_gpu_ffmpeg, stitch_one, v_fov, view_half_width)
@@ -983,6 +983,12 @@ def _reframe_direct(
     if shot.curves and fin is not None and fin.denoise > 0:
         raise LookError(f"shot '{shot.name}': the clean-up pass (\"denoise\") needs one plain projection for the "
                         "whole shot; this shot changes its flattening between keyframes")
+    if fin is not None and fin.guided and fin.denoise > 0:
+        # "auto": as strong as this shot's noise asks for ("denoise_strength" scales it)
+        noise = measure_noise(insv, [shot.start + (shot.end - shot.start) * q for q in (0.15, 0.5, 0.85)])
+        fin = dataclasses.replace(fin, strength=fin.strength * denoise_strength(noise))
+        if show_progress:
+            print(f"  noise: {noise:.1f} levels of 255 -> clean-up at strength {fin.strength:.2f}")
     # with a clean-up pass the shot is stitched at the lens' native scale and enlarged afterwards
     ww, wh = fin.work_size(w, h) if fin else (w, h)
     rolling = None
@@ -1969,7 +1975,7 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
                 insv: Path | str | None = None,
                 direct: bool = False,
                 temporal_fill: bool = False,
-                denoise: int | None = None,
+                denoise: int | str | None = None,
                 finish_over: dict | None = None,
                 defog: float | None = None,
                 look: str | None = None,
@@ -2004,7 +2010,8 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
             fin = Finish.from_plan(plan, raw[i - 1] if i - 1 < len(raw) and isinstance(raw[i - 1], dict) else None,
                                    look=look, grade=grade)
             if denoise is not None:
-                fin = dataclasses.replace(fin, denoise=max(0, int(denoise)))
+                n, guided = denoise_value(denoise)
+                fin = dataclasses.replace(fin, denoise=n, guided=guided)
             if finish_over:
                 fin = dataclasses.replace(fin, **finish_over)
             if defog is not None:

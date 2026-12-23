@@ -195,6 +195,13 @@ def cmd_plan(args):
               f"yaw {s['yaw'][0]:g}  score {s['score']:.2f}  {s.get('note', '')}")
 
 
+def _denoise_arg(text: str):
+    try:
+        return "auto" if text.strip().lower() == "auto" else int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected auto or a number of frames") from None
+
+
 def cmd_frame(args):
     plan = load_plan(Path(args.plan))
     if args.insv:
@@ -664,8 +671,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="direct renders: take out the flicker of 50 / 60 Hz lamps")
     p.add_argument("--defringe", type=float, nargs="?", const=1.0, default=None, metavar="STRENGTH",
                    help="direct renders: take the violet out of fringes beside burnt-out areas (0..1, default 1)")
-    p.add_argument("--denoise", type=int, default=None, metavar="N",
-                   help="direct renders: clean up the camera encoder's ripple / block / mush with a "
+    p.add_argument("--denoise", type=_denoise_arg, default=None, metavar="auto|N",
+                   help="direct renders: \"auto\" cleans in two passes, as strongly as the shot's own noise asks for; "
+                        "a number cleans up the camera encoder's ripple / block / mush with a "
                         "motion-compensated filter over N frames on each side (2 is a good value, 0 = off); "
                         "the shot is stitched at 2/3 size, cleaned and enlarged. Overrides the plan's "
                         "\"denoise\" (plans can also carry \"grade\" and \"fade\")")
