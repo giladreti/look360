@@ -414,7 +414,7 @@ def measure_noise(src: Path, times, *, size: int = 1440) -> float:
     for t in times:
         cmd = (["ffmpeg", "-v", "error", "-noaccurate_seek", "-ss", f"{max(0.0, t):.3f}", "-i", str(src), "-map", "0:v:0",
                 "-vf", f"crop={size}:{size}", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
-        for buf in raw_frames(cmd, size * size):
+        for buf in _seam_frames(cmd, size * size):
             y = np.frombuffer(buf, np.uint8).reshape(size, size).astype(np.float32)
             lap = np.abs(y[:-2, :-2] - 2 * y[:-2, 1:-1] + y[:-2, 2:] - 2 * y[1:-1, :-2] + 4 * y[1:-1, 1:-1]
                          - 2 * y[1:-1, 2:] + y[2:, :-2] - 2 * y[2:, 1:-1] + y[2:, 2:])
