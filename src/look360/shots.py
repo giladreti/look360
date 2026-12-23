@@ -61,6 +61,7 @@ from .gyro import (
 from .calib import _dive_case_on, parse_insv_calibration
 from .media import MediaInfo, inspect
 from .fog import estimate_fog_tables
+from .lensfix import LensFix, measure_flicker
 from .mctf import Finish, mctf_graph
 from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC, DEFAULT_DIVE_WATER_FOV,
                      DiveSpec, RollingShutter, _color_range, dive_fill_taps, dive_filter_graph, encoder,
@@ -914,6 +915,32 @@ def _sound_chain(src: str, spans: list[tuple[float, float, int, float | None]]) 
     return chain + ";" + "".join(f"[ar{i}]" for i in range(len(spans))) + f"concat=n={len(spans)}:v=0:a=1[ao]"
 
 
+def _lens_fix(insv: Path, info: MediaInfo, calib, finish: Finish | None, dive, rotations, pts, f_start: int, n_out: int,
+              seek_t: float, skip: int, show: bool) -> LensFix | None:
+    """The corrections a shot asks for on its lens images (:mod:`look360.lensfix`), or ``None``."""
+    if finish is None or not (finish.color_match or finish.parallax or finish.defringe > 0.0 or finish.deflicker
+                              or finish.bits == 10):
+        return None
+    wanted = [n for n, on in (("color_match", finish.color_match), ("parallax", finish.parallax),
+                              ("defringe", finish.defringe > 0.0), ("deflicker", finish.deflicker)) if on]
+    if dive is not None or info.kind != "dual2":
+        if dive is not None and finish.bits == 10:
+            raise LookError("\"bits\": 10 is for bare-lens renders; the dive-case stitch is 8 bit")
+        if wanted and show:
+            print(f"  {', '.join(wanted)}: only for bare lenses with a stream each, left out here")
+        return LensFix(bits=finish.bits)
+    if _color_range(insv) != "pc" and (finish.color_match or finish.deflicker or finish.defringe > 0.0):
+        raise LookError(f"{insv.name}: colour matching, deflicker and defringe need full-range lens streams")
+    fix = LensFix(match=finish.color_match, parallax=finish.parallax, defringe=finish.defringe, bits=finish.bits)
+    if finish.deflicker:
+        with stage_progress(f"measuring flicker ({insv.name})", show=show, unit=" frames") as tell:
+            fix.flicker, rms = measure_flicker(insv, calib, rotations, f_start, n_out, t0=seek_t, fps=info.fps or 30.0,
+                                               lead=skip, progress=tell)
+        if show:
+            print(f"  flicker: {100 * (2 ** rms - 1):.1f}% of the brightness" + ("" if fix.flicker else ", nothing to take out"))
+    return fix
+
+
 def _reframe_direct(
     insv: Path,
     shot: Shot,
@@ -949,7 +976,8 @@ def _reframe_direct(
     taps = dive_fill_taps(insv, info, temporal=temporal_fill, quiet=not show_progress) if dive else ()
     # decode from the keyframe that still leaves the earliest temporal tap decodable
     seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f_start, lead=-min(taps + (0,)))
-    tail, codec = encoder(chosen_enc, crf)
+    deep = finish is not None and finish.bits == 10
+    tail, codec = encoder(chosen_enc, crf, bits=10 if deep else 8)
     mats = _view_matrices(world_kfs, pts, rotations, f_start, f_end, shot.easing, shot.curve, shot.curves)
     fin = finish if finish is not None and finish.picture else None
     if shot.curves and fin is not None and fin.denoise > 0:
@@ -989,6 +1017,7 @@ def _reframe_direct(
                                     if found else "none found"))
         if not any(t is not None for t in fog):
             fog = None
+    lens_fix = _lens_fix(insv, info, calib, finish, dive, rotations, pts, f_start, n_out, seek_t, skip, show_progress)
     fps_q = Fraction(info.fps or 30.0).limit_denominator(1001)
     # speed: every frame of the shot is stitched and finished as usual (so the clean-up pass still sees
     # true neighbours in time); frames are skipped / repeated after the last GPU stage, by reference
@@ -1021,7 +1050,7 @@ def _reframe_direct(
                     frame_base=f_start, skip=skip, view_mats=mats, view_curve=shot.curve, fog=fog,
                     seam_steady=finish.seam_steady if finish is not None else 0.0,
                     rolling=rolling,
-                    limited_out=True, zero_copy=zero_copy, quiet=not show_progress,
+                    limited_out=True, zero_copy=zero_copy, quiet=not show_progress, lens_fix=lens_fix,
                 )
             if fin:
                 node = ";".join([f"{node}[st]"] + mctf_graph(
@@ -1035,7 +1064,7 @@ def _reframe_direct(
             if chosen_enc in ("vaapi", "h264_vaapi"):
                 v_chain = f"{node},hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=16{retime}[o]"
             else:
-                v_chain = f"{node},hwdownload,format=nv12{tail}{retime}[o]"
+                v_chain = f"{node},hwdownload,format={'p010le' if deep else 'nv12'}{tail}{retime}[o]"
             cmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-init_hw_device", f"vaapi=va:{VAAPI_DEV}",
@@ -1872,6 +1901,8 @@ def frame_picture(plan: dict, t: float, out: Path, *, shot: int | None = None, o
     mini.setdefault("defog_span", [s0, s1])            # the lens fog of the shot, not of half a second
     one = {k: v for k, v in plan.items() if k not in ("objects", "master", "source")}
     one["shots"] = [mini]
+    for d in (one, mini):                              # a picture file has 8 bits
+        d.pop("bits", None)
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="look360_frame_") as td:
@@ -1939,6 +1970,7 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
                 direct: bool = False,
                 temporal_fill: bool = False,
                 denoise: int | None = None,
+                finish_over: dict | None = None,
                 defog: float | None = None,
                 look: str | None = None,
                 grade: dict | None = None,
@@ -1973,6 +2005,8 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
                                    look=look, grade=grade)
             if denoise is not None:
                 fin = dataclasses.replace(fin, denoise=max(0, int(denoise)))
+            if finish_over:
+                fin = dataclasses.replace(fin, **finish_over)
             if defog is not None:
                 fin = dataclasses.replace(fin, defog=max(0.0, float(defog)))
             reframe_direct(Path(insv_src), sh, out, dive, out_w=w, out_h=h, crf=crf,
@@ -1982,6 +2016,8 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
             if sh.curve > 0.0 or sh.curves:
                 raise LookError(f"shot '{sh.name}': \"curve\" needs a direct render (a plan with 'insv', "
                                 "without --from-master)")
+            if any(v and not (k == "bits" and v == 8) for k, v in (finish_over or {}).items()):
+                raise LookError("lens corrections and 10 bit need a direct render (a plan with 'insv', without --from-master)")
             if look or grade:
                 raise LookError("a look / grade needs a direct render (a plan with 'insv', without --from-master)")
             if sh.retimed:

@@ -63,6 +63,8 @@ from .calib import (
     steady_seam_flow,
 )
 from .fog import fog_graph
+from .lensfix import P010_CL, LensFix, lens_lines, tone_maps
+from .seamlens import far_shift, join_flow, look_along
 from .gyro import Mat3, build_flowstate_rotations, keyframe_seek_plan, nearest_frame, video_frame_index
 from .media import MediaInfo, inspect, paired_proxy
 from .util import (VAAPI_DEV, LookError, even, has_opencl, has_vaapi,
@@ -372,9 +374,16 @@ def lens_graph(info: MediaInfo, stream: int, w: int, h: int, *, yaw: float = 0.0
 # encoding
 
 
-def encoder(enc: str, crf: int, gop: int | None = None) -> tuple[str, list]:
+def encoder(enc: str, crf: int, gop: int | None = None, bits: int = 8) -> tuple[str, list]:
     """Return (filter tail, codec args) for the chosen encoder; ``gop`` sets the key-frame
     distance (a short one makes a file quick to scrub through)."""
+    if bits == 10:                    # H.264 has no 10-bit profile the GPU (or a browser) handles: HEVC Main 10
+        if enc in ("vaapi", "h264_vaapi"):
+            return ",format=p010le,hwupload", \
+                   ["-c:v", "hevc_vaapi", "-profile:v", "main10", "-qp", str(crf), "-tag:v", "hvc1"]
+        return ",format=yuv420p10le", \
+               ["-c:v", "libx265", "-profile:v", "main10", "-crf", str(crf), "-preset", "fast", "-tag:v", "hvc1",
+                "-x265-params", "log-level=error"]
     if gop:
         tail, codec = encoder(enc, crf)
         return tail, codec + ["-g", str(int(gop))]
@@ -2429,6 +2438,7 @@ def flow_filter_graph(
     seam_row: tuple[list[float], list[float]] | None = None,
     extra_inputs: list[str] | None = None,
     seam_rows: list[tuple[list[float], list[float]]] | None = None,
+    lens_fix: "LensFix | None" = None,
 ) -> tuple[str, list[str]]:
     """Bare-lens counterpart of :func:`dive_filter_graph`: the factory-calibrated seam-flow stitch
     (1D epipolar parallax, optimal seam, multi-band seam belt) for exactly ``n_frames`` frames
@@ -2447,6 +2457,9 @@ def flow_filter_graph(
     every frame after the first start at once.  ``seam_rows`` does the same for ``n_frames`` frames
     that need not follow each other (the key frames of a stretch, see :func:`look360.shots.sphere_strip`):
     one row per frame, in the order the frames arrive.
+
+    ``lens_fix`` (:class:`look360.lensfix.LensFix`) asks for the corrections of the lens images -- colour
+    matching, flicker, fringes --, for the dense parallax and for 10 bits per sample.
     """
     if info.kind != "dual2":
         zero_copy = False            # the two lenses have to be cropped out of one frame first
@@ -2476,18 +2489,34 @@ def flow_filter_graph(
                 info, calib, swap=swap, color_match=True,
                 window=(max(0.0, pts[f_k0] - 0.0005), (frame_base - f_k0 + n_frames + 12) / fps_f),
             )
-            if seam_steady > 0.0:
+        look = None
+        if lens_fix is not None and (lens_fix.match or lens_fix.parallax):
+            if flow.water_probs and max(flow.water_probs) > 0.0:
+                raise LookError("\"color_match\" and \"parallax\" are for bare lenses in air")
+            with stage_progress(f"matching the lenses along the seam ({src.name})", show=not quiet, unit=" frames") as tell:
+                far = far_shift(src, calib, info.duration, swap=swap)
+                look = look_along(flow, src, calib, t0=max(0.0, pts[f_k0] - 0.0005), fps=fps_f, swap=swap, progress=tell,
+                                  join=lens_fix.parallax, far=far)
+            if lens_fix.parallax:
+                flow = join_flow(flow, look.delta, look.bend, far)
+        if seam_steady > 0.0:
+            with stage_progress(f"holding the seam steady ({src.name})", show=False):
                 flow = steady_seam_flow(flow, fps_f, seam_steady)
     front_cal = calib.rear if swap else calib.front
     rear_cal = calib.front if swap else calib.rear
     rng_main = _color_range(src)
+    deep = lens_fix is not None and lens_fix.bits == 10
+    head = P010_CL if deep else ""
     cl_path = td / "stitch_flow.cl"
-    cl_path.write_text(_format_flow_cl(
+    text = _format_flow_cl(
         flow, w, front_cal, rear_cal, calib.crop_ratio,
         key_base=float(frame_base - f_k0), view_mats=view_mats, view_curve=view_curve,
-        limited_out=limited_out and rng_main == "pc", rolling=rolling, flow_img=rows_in is not None))
+        limited_out=limited_out and rng_main == "pc", rolling=rolling, flow_img=rows_in is not None)
+    if deep:
+        text = _p010_first(text, "stitch_flow")
+    cl_path.write_text(head + text)
     down_path = td / "mb_down.cl"
-    down_path.write_text(_OPENCL_MB_DOWN_SRC)
+    down_path.write_text(head + _OPENCL_MB_DOWN_SRC)
     util_path = td / "gpu_util.cl"
     util_path.write_text(_OPENCL_DIVE_PYR_DOWN_SRC)
 
@@ -2500,11 +2529,25 @@ def flow_filter_graph(
     lines: list[str] = list(fl_lines)
     fl = ("[fl0]", "[fl1]", "[fl2]") if fl_lines else ("", "", "")
     extra = 1 if fl_lines else 0
+    rate = f"{fps.numerator}/{fps.denominator}"
+    maps = None
+    if lens_fix is not None and lens_fix.tone and rows_in is None:
+        maps = tone_maps(lens_fix, look, calib, n_frames=n_frames, key_base=float(frame_base - f_k0),
+                         key_step=flow.key_step_frames, swap=swap)
+    if deep:
+        lines.append(p010_source("p10s", n_frames, rate))
     if info.kind == "dual2":
         front_s, rear_s = ("1", "0") if swap else ("0", "1")
         for lens, stream in enumerate((front_s, rear_s)):
             table = fog[int(stream)] if fog and int(stream) < len(fog) and rng_main == "pc" else None
-            if table is None:
+            if maps is not None or (lens_fix is not None and lens_fix.defringe > 0.0):
+                lines.append(f"[0:v:{stream}]{window},{up}[lxin{lens}]")
+                lines += lens_lines(td, lens_fix, lens, f"lxin{lens}", f"lxout{lens}", lens_w=info.width,
+                                    lens_h=info.height, maps=maps[lens] if maps else None, rate=rate)
+                if table is not None:
+                    lines += fog_graph(td, str(lens), table, info.width, info.height, f"lxout{lens}", f"fgout{lens}")
+                lines.append(f"[{'fgout' if table is not None else 'lxout'}{lens}]split=2[s{lens}a][s{lens}b]")
+            elif table is None:
                 lines.append(f"[0:v:{stream}]{window},{up},split=2[s{lens}a][s{lens}b]")
             else:
                 lines.append(f"[0:v:{stream}]{window},{up}[fgin{lens}]")
@@ -2526,11 +2569,26 @@ def flow_filter_graph(
         f"[m3a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=46x16[m4];"
         f"[m1b][m2b][m3b][m4]{fl[1]}program_opencl=source={cl_path}:kernel=mb_compose:inputs={4 + extra}:size=720x240[mbc]"
     )
-    lines.append(f"[s0b][s1b][mbc]{fl[2]}program_opencl=source={cl_path}:kernel=stitch_flow:inputs={3 + extra}:size={w}x{h}")
+    lines.append(f"{'[p10s]' if deep else ''}[s0b][s1b][mbc]{fl[2]}program_opencl=source={cl_path}:kernel=stitch_flow"
+                 f":inputs={3 + extra + (1 if deep else 0)}:size={w}x{h}")
     in_opts = ["-hwaccel", "vaapi", "-hwaccel_device", "va"]
     if zero_copy:
         in_opts += ["-hwaccel_output_format", "vaapi", "-extra_hw_frames", "16"]
     return ";".join(lines), in_opts
+
+
+def _p010_first(text: str, kernel: str) -> str:
+    """The kernel with one more picture in front of its inputs: ``program_opencl`` writes the format of its
+    first input, so a P010 one there (:func:`p010_source`) makes the result 10 bit."""
+    a, b = text.split(f"__kernel void {kernel}(", 1)
+    return a + f"__kernel void {kernel}(" + b.replace("__read_only image2d_t", "__read_only image2d_t p10h, __read_only image2d_t", 1)
+
+
+def p010_source(label: str, n_frames: int, rate: str) -> str:
+    """A tiny black P010 stream of exactly ``n_frames`` frames (one that is shorter ends the output early)."""
+    num, den = rate.split("/")
+    return (f"color=c=black:s=16x16:r={rate},trim=end_frame={n_frames},settb=expr={den}/{num},setpts=N,"
+            f"format=p010le,hwupload[{label}]")
 
 
 def _stitch_opencl_dive(

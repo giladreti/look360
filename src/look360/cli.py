@@ -213,6 +213,10 @@ def cmd_render(args):
     if args.insv:
         plan = {**plan, "insv": args.insv}
     show = not args.quiet
+    over = {k: v for k, v in (("color_match", args.color_match), ("parallax", args.parallax),
+                              ("deflicker", args.deflicker), ("bits", args.bits)) if v is not None}
+    if args.defringe is not None:
+        over["defringe"] = min(1.0, max(0.0, args.defringe))
     if args.cut or args.keep:
         # trimming for this run: stretches left out of, or alone kept of, whatever shots they fall into
         plan, gone = trim_plan(plan, cuts=[parse_span(c) for c in args.cut or []],
@@ -251,7 +255,7 @@ def cmd_render(args):
                           aspect=args.aspect, crf=args.crf, preset=args.preset,
                           interp=args.interp, audio=not args.no_audio,
                           stabilize=stab, insv=args.insv, direct=direct is not None,
-                          temporal_fill=args.temporal_fill, denoise=args.denoise, defog=args.defog,
+                          temporal_fill=args.temporal_fill, denoise=args.denoise, finish_over=over, defog=args.defog,
                           look=look, grade=grade, show_progress=show)
     for p, sh in results:
         st = verify_stability(p, show_progress=show)
@@ -649,6 +653,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grade", action="append", default=None, metavar="NAME=VALUE[,NAME=VALUE...]",
                    help="direct renders: set single picture controls by hand on top of the look in force, e.g. "
                         "--grade brightness=0.2,contrast=0.3 (names: " + ", ".join(GRADE_KEYS) + "; may be repeated)")
+    p.add_argument("--bits", type=int, choices=(8, 10), default=None,
+                   help="direct renders: bits per sample of the film; 10 = HEVC Main 10, smoother gradients under a "
+                        "strong grade (default: the plan's \"bits\", else 8)")
+    p.add_argument("--color-match", action=argparse.BooleanOptionalAction, default=None,
+                   help="direct renders: bring the two lenses to one brightness and colour where they meet")
+    p.add_argument("--parallax", action=argparse.BooleanOptionalAction, default=None,
+                   help="direct renders: align the lenses for every degree along the seam, for things close to the camera")
+    p.add_argument("--deflicker", action=argparse.BooleanOptionalAction, default=None,
+                   help="direct renders: take out the flicker of 50 / 60 Hz lamps")
+    p.add_argument("--defringe", type=float, nargs="?", const=1.0, default=None, metavar="STRENGTH",
+                   help="direct renders: take the violet out of fringes beside burnt-out areas (0..1, default 1)")
     p.add_argument("--denoise", type=int, default=None, metavar="N",
                    help="direct renders: clean up the camera encoder's ripple / block / mush with a "
                         "motion-compensated filter over N frames on each side (2 is a good value, 0 = off); "

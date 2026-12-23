@@ -27,11 +27,13 @@ uploaded again).
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from .fog import FOG_STRENGTH
+from .lensfix import P010_CL
 from .stitch import VIEW_DIR_CL
 from .util import LookError, even
 
@@ -167,6 +169,10 @@ def _ring(radius: float, n: int, phase: float = 0.0) -> list[tuple[float, float]
 # position in each neighbouring frame (first entry: that position itself)
 MCTF_SPATIAL = _ring(2.0, 8) + _ring(4.5, 8, math.pi / 8.0)
 MCTF_TEMPORAL = [(0.0, 0.0)] + _ring(2.0, 8, math.pi / 8.0)
+def bits_value(v) -> int:
+    if str(v).strip() not in ("8", "10"):
+        raise LookError(f"bits: 8 or 10, not {v!r}")
+    return int(v)
 
 
 @dataclass(frozen=True)
@@ -194,6 +200,11 @@ class Finish:
     rolling_shutter: float = 0.0     # sensor readout in ms to correct for (-1 = the camera file's own value, 0 = off)
     vibrance: float = 0.0            # colour for what has little of it (-1..1)
     blackpoint: float = 0.0          # + deepens the darkest tones, - lifts them (-1..1)
+    color_match: bool = False        # bring the two lenses to one brightness and colour (see look360.lensfix)
+    parallax: bool = False           # one parallax per degree along the seam (see look360.seamlens)
+    defringe: float = 0.0            # strength of the purple-fringe removal (0 = off)
+    deflicker: bool = False          # take the flicker of lamps out (see look360.lensfix)
+    bits: int = 8                    # bits per sample of the delivered film: 8, or 10 (HEVC Main 10)
     through: bool = False            # run the finishing kernel also where it has nothing to change: the pieces of a
                                      # shot with "cuts" all take the way the piece with the shot's fade takes
 
@@ -246,6 +257,14 @@ class Finish:
             if st is not None:
                 cfg["seam_steady"] = (math.inf if st is True or str(st).lower() in ("static", "frozen", "inf")
                                       else max(0.0, float(st or 0.0)))
+            for key in ("color_match", "parallax", "deflicker"):
+                if src.get(key) is not None:
+                    cfg[key] = bool(src[key])
+            fr = src.get("defringe")
+            if fr is not None:
+                cfg["defringe"] = 1.0 if fr is True else min(1.0, max(0.0, float(fr or 0.0)))
+            if src.get("bits") is not None:
+                cfg["bits"] = bits_value(src["bits"])
             span = src.get("defog_span")
             if isinstance(span, (list, tuple)) and len(span) == 2:
                 cfg["defog_span"] = (float(span[0]), float(span[1]))
@@ -954,6 +973,21 @@ def mctf_graph(
     dn_path = td / "mctf_dn.cl"
     dn = lambda size: f"program_opencl=source={dn_path}:kernel=mctf_dn:inputs=1:size={size[0]}x{size[1]}"   # noqa: E731
     low_label = None
+    deep = fin.bits == 10
+    head = P010_CL if deep else ""
+    fps_q = Fraction(fps).limit_denominator(1001)
+    rate = f"{fps_q.numerator}/{fps_q.denominator}"
+
+    def dn_first(src_label: str, size, tag: str) -> str:
+        """The first halving of the picture: an 8-bit one, also of a 10-bit picture."""
+        if not deep:
+            return f"[{src_label}]{dn(size)}"
+        path = td / "mctf_dn10.cl"
+        path.write_text(head + _MCTF_DN.replace("__read_only image2d_t src", "__read_only image2d_t nv, __read_only image2d_t src", 1))
+        lines.append(f"color=c=black:s=16x16:r={rate},trim=end_frame={n_frames},settb=expr={fps_q.denominator}/{fps_q.numerator},"
+                     f"setpts=N,format=nv12,hwupload[{tag}]")
+        return f"[{tag}][{src_label}]program_opencl=source={path}:kernel=mctf_dn:inputs=2:size={size[0]}x{size[1]}"
+
     if radius > 0:
         dn_path.write_text(_MCTF_DN)
         offs = [k for k in range(-radius, radius + 1) if k != 0]
@@ -985,7 +1019,7 @@ def mctf_graph(
                 for i in range(nb)),
         }))
         merge_path = td / "mctf_merge.cl"
-        merge_path.write_text(header + sub(_MCTF_MERGE, {
+        merge_path.write_text(head + header + sub(_MCTF_MERGE, {
             "H1": f"{MCTF_H_LUMA * k_s:.6f}f", "H0": f"{MCTF_H_LUMA * MCTF_H_PIXEL * k_s:.6f}f",
             "HC": f"{MCTF_H_CHROMA * k_s:.6f}f", "SHADOW": f"{MCTF_SHADOW:.4f}f",
             "NS": str(len(MCTF_SPATIAL)), "NT": str(len(MCTF_TEMPORAL)),
@@ -1001,7 +1035,7 @@ def mctf_graph(
         }))
         labels = lambda p: "".join(f"[{p}{i}]" for i in range(nb))                                            # noqa: E731
         lines.append(f"[{cur}]split=3[mc_c][mc_n][mc_p]")
-        lines.append(f"[mc_p]{dn(l1)},split=2[mc_l1][mc_l1b]")
+        lines.append(f"{dn_first('mc_p', l1, 'nv_a')},split=2[mc_l1][mc_l1b]")
         lines.append(f"[mc_l1b]{dn(l2)},split=2[mc_l2][mc_l2b]")
         lines.append(f"[mc_l2b]{dn((gw, gh))},split={nb + 1 + (1 if need_low else 0)}[mc_l3c]{labels('mc_l3s')}"
                      + ("[mc_low]" if need_low else ""))
@@ -1040,7 +1074,7 @@ def mctf_graph(
             dn_path.write_text(_MCTF_DN)
             sizes = low_sizes(w, h)
             lines.append(f"[{cur}]split=2[fi_c][fi_p]")
-            lines.append(f"[fi_p]{','.join(dn(sz) for sz in sizes)}[fi_low]")
+            lines.append(",".join([dn_first("fi_p", sizes[0], "nv_b")] + [dn(sz) for sz in sizes[1:]]) + "[fi_low]")
             cur, low_label, low_size = "fi_c", "fi_low", sizes[-1]
         bright_exp = 2.0 ** (-fin.brightness)
         inv_gamma = 1.0 / max(0.1, fin.gamma)
@@ -1071,7 +1105,7 @@ def mctf_graph(
             lines.append("[fi_ty][fi_tu][fi_tv]mergeplanes=0x001020:yuv420p,format=nv12,hwupload[fi_tone]")
             low_label, tone_label = "fi_la", "fi_tone"
         fin_path = td / "finish.cl"
-        fin_path.write_text(sub(_FINISH, {
+        fin_path.write_text(head + sub(_FINISH, {
             "OUT_W": str(out_w), "N_FRAMES": str(n_frames),
             "TONE": "1" if tone_label else "0", "TONE_COMMON": tone_common if tone_label else "",
             "TONE_ARG": ", __read_only image2d_t tone" if tone_label else "",
