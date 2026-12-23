@@ -91,12 +91,14 @@ _SHOT_KEYS = ("name", "start", "end", "yaw", "pitch", "fov", "keyframes", "ease"
 def shot_fx(plan: dict, raw: dict | None) -> dict:
     """The corrections and finish in force for a shot (plan-level keys, then the shot's own), in
     the form the page edits: fog removal strength (0 = off), rolling-shutter readout (-1 = the
-    camera file's own, 0 = off), seam steadiness (seconds, or "static"), clean-up radius and
-    strength, fades in seconds."""
+    camera file's own, 0 = off), seam steadiness (seconds, or "static"), clean-up radius ("auto": two
+    passes as strong as the shot's noise asks for) and strength, the lens corrections, fades in seconds."""
     f = Finish.from_plan(plan, raw)
     return {"defog": round(f.defog, 4), "rolling_shutter": f.rolling_shutter,
             "seam_steady": "static" if math.isinf(f.seam_steady) else f.seam_steady,
-            "denoise": int(f.denoise), "denoise_strength": f.strength, "fade_in": f.fade_in, "fade_out": f.fade_out}
+            "denoise": "auto" if f.guided else int(f.denoise), "denoise_strength": f.strength,
+            "color_match": f.color_match, "parallax": f.parallax, "deflicker": f.deflicker,
+            "defringe": round(f.defringe, 3), "fade_in": f.fade_in, "fade_out": f.fade_out}
 
 
 def _apply_fx(raw: dict, fx: dict, had: dict) -> None:
@@ -120,12 +122,18 @@ def _apply_fx(raw: dict, fx: dict, had: dict) -> None:
     seam = "static" if str(seam).lower() in ("static", "frozen", "inf") else num("seam_steady", 0.0, 600.0)
     if seam != had["seam_steady"]:
         raw["seam_steady"] = seam if seam == "static" else round(seam, 3)
-    dn = int(round(num("denoise", 0, 4)))
+    dn = "auto" if fx.get("denoise", had["denoise"]) == "auto" else int(round(num("denoise", 0, 4)))
     if dn != had["denoise"]:
         raw["denoise"] = dn
     st = num("denoise_strength", 0.1, 4.0)
     if abs(st - had["denoise_strength"]) > 1e-6:
         raw["denoise_strength"] = round(st, 3)
+    for key in ("color_match", "parallax", "deflicker"):
+        if bool(fx.get(key, had[key])) != had[key]:
+            raw[key] = not had[key]
+    vio = num("defringe", 0.0, 1.0)
+    if abs(vio - had["defringe"]) > 1e-6:
+        raw["defringe"] = False if vio == 0.0 else (True if vio == 1.0 else round(vio, 3))
     fi, fo = num("fade_in", 0.0, 30.0), num("fade_out", 0.0, 30.0)
     if abs(fi - had["fade_in"]) > 1e-6 or abs(fo - had["fade_out"]) > 1e-6:
         raw["fade"] = [round(fi, 2), round(fo, 2)]
@@ -298,7 +306,8 @@ class Editor:
             "strip": {"available": self.can_strip(), "w": min(STRIP_W, self.full_size[0] or STRIP_W),
                       "keys": [round(t, 4) for t in self.key_pts] if self.can_strip() else []},
             "fog_strength": FOG_STRENGTH, "fx_default": shot_fx(self.plan, None),
-            "grade_limits": GRADE_LIMITS,
+            "grade_limits": GRADE_LIMITS, "bits": Finish.from_plan(self.plan).bits,
+            "dive": bool(self.plan.get("dive_case")),
             "library": self.library, "draft": self.draft if self.library else None,
         }
 
@@ -465,7 +474,7 @@ class Editor:
         tmp = self.out_dir / "_editor_plan.json"
         tmp.write_text(json.dumps(plan, indent=1))
         cmd = [sys.executable, "-m", "look360.cli", "render", str(tmp), "-o", str(self.out_dir),
-               "--w", str(w), "--h", str(h)]
+               "--w", str(w), "--h", str(h), "--bits", "10" if bits == 10 else "8"]
         job = {"state": "running", "log": [], "progress": "", "outputs": [], "started": time.time(),
                "what": f"{len(plan['shots'])} shot(s) at {w}x{h}", "proc": None, "error": "",
                "n": len(plan["shots"]), "shot": 0, "phase": "render", "pct": 0.0, "stage": "starting", "checked": 0}
@@ -1218,7 +1227,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return self._json({"saved": str(path), "plan_name": path.name, "shots": ed.client_shots()})
             if self.path == "/api/render":
                 ed.start_render(body.get("shots", []), body.get("only"), int(body.get("w", 3840)),
-                                int(body.get("h", 2160)), bool(body.get("join")))
+                                int(body.get("h", 2160)), bool(body.get("join")), int(body.get("bits", 8)))
                 return self._json({"started": True})
             if self.path == "/api/enhance":
                 return self._json({"grade": ed.enhance(body.get("shots", []), int(body.get("only", 0)))})
@@ -1461,8 +1470,13 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <div class="row"><label class="ck" title="Stabilises every sensor row with the camera rotation of its own exposure moment: removes the wobble that shake leaves in the picture."><input type="checkbox" id="fxrs"> Rolling-shutter correction</label></div>
   <div class="row"><label style="min-width:60px" title="How the stitch line between the two lenses behaves. It normally follows the scene several times a second (right when people walk through it); held steady it stops squeezing the scenery next to something close that stays on the seam.">Seam</label>
    <select id="fxseam"><option value="0">follows the scene</option><option value="1">steady over 1 s</option><option value="3">steady over 3 s</option><option value="static">frozen for the shot</option></select></div>
+  <div class="row"><label class="ck" title="Finds for every degree of the seam where and how the two lenses fit together best, so that things near the camera and long edges run on across it. Takes a few seconds more per second of footage."><input type="checkbox" id="fxpar"> Fine seam (parallax)</label></div>
+  <div class="row"><label class="ck" title="Brings the two lenses to one brightness and colour where they meet, for instance with the sun on one side."><input type="checkbox" id="fxmatch"> Match the lenses' colours</label></div>
+  <div class="row"><label class="ck" title="Takes the violet out of fringes beside burnt-out sky and water. Violet things stay."><input type="checkbox" id="fxvio"> Remove purple fringes</label>
+   <span class="dim">strength</span><input type="number" id="fxvios" step="0.1" min="0.1" max="1" style="width:56px"></div>
+  <div class="row"><label class="ck" title="Takes out the flicker and the travelling bands of 50 / 60 Hz lamps. Daylight is left as it is."><input type="checkbox" id="fxflick"> Remove lamp flicker</label></div>
   <div class="row"><label style="min-width:60px" title="Removes the camera encoder's ripple and block patterns. It trades fine texture for smoothness and renders about five times slower: meant for narrow (zoomed-in) shots.">Clean-up</label>
-   <select id="fxdn"><option value="0">off</option><option value="1">light</option><option value="2">normal</option><option value="3">strong</option></select>
+   <select id="fxdn"><option value="0">off</option><option value="auto">auto</option><option value="1">light</option><option value="2">normal</option><option value="3">strong</option></select>
    <span class="dim">strength</span><input type="number" id="fxdns" step="0.1" min="0.1" max="4" style="width:56px"></div>
   <div class="row"><label style="min-width:60px">Fade</label><span class="dim">in</span><input type="number" id="fxfi" step="0.1" min="0" max="30" style="width:56px">
    <span class="dim">out</span><input type="number" id="fxfo" step="0.1" min="0" max="30" style="width:56px"><span class="dim">s</span></div>
@@ -1489,7 +1503,8 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   </div>
   <div id="rbot">
   <div class="row"><b style="font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim);min-width:52px" title="The shape of the picture belongs to the plan and the preview shows it; how large it is rendered is chosen here each time.">Output size</b><select id="size" title="Shape and size of the rendered picture. Choosing another shape (portrait, square ...) changes the preview and is saved with the plan."></select>
-   <label title="After rendering all shots, join them into one film (the picture is copied, not encoded again)"><input type="checkbox" id="join" checked> one film</label></div>
+   <label title="After rendering all shots, join them into one film (the picture is copied, not encoded again)"><input type="checkbox" id="join" checked> one film</label>
+   <label title="Render with 10 bits per sample (HEVC Main 10): skies and other smooth areas stay free of steps under a strong look. Some older players cannot play it."><input type="checkbox" id="bits10"> 10-bit</label></div>
   <div class="row"><button id="rshot" class="pri">Render this shot</button><button id="rall">Render all shots</button><button id="rframe" title="The frame on screen as a picture (JPEG), exactly as a render shows it -- this view, the look, the corrections -- at the output size chosen above. Without the shot's fades.">Picture of this frame</button><button id="cancel" style="display:none">Cancel</button></div>
   <div id="pbar"><div id="pfill"></div><span id="ptext"></span></div>
   <div id="jstat" class="dim"></div><div id="outs"></div>
@@ -2339,6 +2354,7 @@ function buildGradeUI() {
     lab.ondblclick = () => { const sh = shot(); if (!sh) return; pushUndo(); sh.grade[key] = lookBase(sh)[key]; buildLook(); };
     row.append(lab, rng, num); box.append(row); gradeIn[key] = {rng, num, step};
   };
+  initBits();
   GRADE_UI.forEach(u => mk($('gr1'), u)); GRADE_MORE.forEach(u => mk($('gr2'), u));
   Object.keys(S.looks).forEach(name => {
     const b = document.createElement('button'); b.textContent = S.looks[name].title; b.dataset.look = name;
@@ -5102,7 +5118,10 @@ function buildFx() {
   $('fxfog').checked = f.defog > 0; $('fxfogs').disabled = !(f.defog > 0); $('fxfogs').value = +(f.defog > 0 ? f.defog : S.fog_strength).toFixed(2);
   $('fxrs').checked = f.rolling_shutter !== 0;
   pick('fxseam', f.seam_steady, `steady over ${f.seam_steady} s`); pick('fxdn', f.denoise, `${f.denoise} frames each side`);
-  $('fxdns').disabled = !f.denoise; $('fxdns').value = +f.denoise_strength.toFixed(2);
+  $('fxpar').checked = f.parallax; $('fxmatch').checked = f.color_match; $('fxflick').checked = f.deflicker;
+  $('fxvio').checked = f.defringe > 0; $('fxvios').disabled = !(f.defringe > 0); $('fxvios').value = +(f.defringe || 1).toFixed(2);
+  ['fxpar', 'fxmatch', 'fxflick', 'fxvio'].forEach(id => { if (S.dive) { $(id).disabled = true; $(id).parentNode.title = 'Not for dive-case footage.'; } });
+  $('fxdns').disabled = !f.denoise || f.denoise === 'auto'; $('fxdns').title = f.denoise === 'auto' ? 'measured from the noise in the shot' : ''; $('fxdns').value = +f.denoise_strength.toFixed(2);
   $('fxfi').value = +f.fade_in.toFixed(2); $('fxfo').value = +f.fade_out.toFixed(2);
 }
 const fxSet = fn => () => { const sh = shot(); if (!sh || !sh.fx) return; pushUndo(); fn(sh.fx); buildFx(); };
@@ -5111,7 +5130,12 @@ $('fxfog').onchange = fxSet(f => { f.defog = $('fxfog').checked ? fxNum('fxfogs'
 $('fxfogs').onchange = fxSet(f => { f.defog = fxNum('fxfogs', S.fog_strength, 0.2, 4); });
 $('fxrs').onchange = fxSet(f => { f.rolling_shutter = $('fxrs').checked ? -1 : 0; });
 $('fxseam').onchange = fxSet(f => { const v = $('fxseam').value; f.seam_steady = v === 'static' ? 'static' : parseFloat(v); });
-$('fxdn').onchange = fxSet(f => { f.denoise = parseInt($('fxdn').value, 10) || 0; });
+$('fxdn').onchange = fxSet(f => { f.denoise = $('fxdn').value === 'auto' ? 'auto' : parseInt($('fxdn').value, 10) || 0; });
+$('fxpar').onchange = fxSet(f => { f.parallax = $('fxpar').checked; });
+$('fxmatch').onchange = fxSet(f => { f.color_match = $('fxmatch').checked; });
+$('fxflick').onchange = fxSet(f => { f.deflicker = $('fxflick').checked; });
+$('fxvio').onchange = fxSet(f => { f.defringe = $('fxvio').checked ? fxNum('fxvios', 1, 0.1, 1) : 0; });
+$('fxvios').onchange = fxSet(f => { f.defringe = fxNum('fxvios', 1, 0.1, 1); });
 $('fxdns').onchange = fxSet(f => { f.denoise_strength = fxNum('fxdns', 1, 0.1, 4); });
 $('fxfi').onchange = fxSet(f => { f.fade_in = fxNum('fxfi', 0, 0, 30); });
 $('fxfo').onchange = fxSet(f => { f.fade_out = fxNum('fxfo', 0, 0, 30); });
@@ -5400,12 +5424,17 @@ $('size').onchange = () => {
   try { localStorage.setItem('look360.level', o.dataset.level); } catch (e) { /* private window */ }
   if (Math.abs(shapeRatio(o.dataset.shape) - S.aspect) > 1e-3) { setShape(o.dataset.shape); setDirty(true); say('The picture is now ' + o.dataset.shape + ': the preview shows it, and it is saved with the plan.'); }
 };
+function initBits() {
+  let kept = ''; try { kept = localStorage.getItem('look360.bits') || ''; } catch (e) { /* private window */ }
+  $('bits10').checked = !S.dive && (S.bits === 10 || kept === '10'); $('bits10').disabled = S.dive;
+}
 let polling = null;
 async function render(only) {
   const [w, h] = $('size').value.split('x').map(Number);
-  try { await api('/api/render', {shots, only, w, h, join: only === null && $('join').checked}); pollJob(); }
+  try { await api('/api/render', {shots, only, w, h, join: only === null && $('join').checked, bits: $('bits10').checked ? 10 : 8}); pollJob(); }
   catch (e) { say('Render not started: ' + e.message, 6000); }
 }
+$('bits10').onchange = () => { try { localStorage.setItem('look360.bits', $('bits10').checked ? '10' : '8'); } catch (e) { /* private window */ } };
 $('rshot').onclick = () => render(sel); $('rall').onclick = () => render(null);
 $('rframe').onclick = async () => {      // the frame on screen as a picture
   const sh = shot(), t = shownT(), [w, h] = $('size').value.split('x').map(Number);
