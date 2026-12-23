@@ -10,6 +10,7 @@ from pathlib import Path
 from . import __version__
 from .editor import serve_editor
 from .fog import FOG_STRENGTH
+from .enhance import enhance_plan
 from .mctf import GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, look_name, look_values, parse_grade
 from .media import MediaInfo, inspect, paired_proxy, resolve_card_path
 from .metadata import FIELDS as METADATA_FIELDS, SETTABLE as METADATA_SETTABLE
@@ -215,11 +216,34 @@ def cmd_frame(args):
     print(f"wrote {p}")
 
 
+def _tell_grade(shot, got):
+    print(f"  {shot.name or shot.label()}: " + (", ".join(f"{k} {v:g}" for k, v in got.items()) or "nothing to change"))
+
+
+def cmd_enhance(args):
+    path = Path(args.plan)
+    plan = json.loads(path.read_text())
+    load_plan(path)                              # the same checks a render makes
+    got = enhance_plan(plan, strength=args.strength, tell=_tell_grade)
+    if args.dry_run:
+        return
+    out = Path(args.out) if args.out else path
+    if out == path:
+        keep = path.with_name(path.stem + ".before_enhance.json")
+        if not keep.exists():
+            keep.write_text(path.read_text())
+            print(f"kept the plan as it was: {keep}")
+    out.write_text(json.dumps(got, indent=2, ensure_ascii=False) + "\n")
+    print(f"wrote {out}")
+
+
 def cmd_render(args):
     plan = load_plan(Path(args.plan))
     if args.insv:
         plan = {**plan, "insv": args.insv}
     show = not args.quiet
+    if args.enhance is not None:
+        plan = enhance_plan(plan, strength=args.enhance, tell=_tell_grade if show else None)
     over = {k: v for k, v in (("color_match", args.color_match), ("parallax", args.parallax),
                               ("deflicker", args.deflicker), ("bits", args.bits)) if v is not None}
     if args.defringe is not None:
@@ -660,6 +684,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grade", action="append", default=None, metavar="NAME=VALUE[,NAME=VALUE...]",
                    help="direct renders: set single picture controls by hand on top of the look in force, e.g. "
                         "--grade brightness=0.2,contrast=0.3 (names: " + ", ".join(GRADE_KEYS) + "; may be repeated)")
+    p.add_argument("--enhance", type=float, nargs="?", const=1.0, default=None, metavar="STRENGTH",
+                   help="direct renders: set the picture controls of every shot from what it looks like, for this run "
+                        "(`look360 enhance` writes them into the plan instead)")
     p.add_argument("--bits", type=int, choices=(8, 10), default=None,
                    help="direct renders: bits per sample of the film; 10 = HEVC Main 10, smoother gradients under a "
                         "strong grade (default: the plan's \"bits\", else 8)")
@@ -713,6 +740,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("projections", help="list the flattening strategies")
     p.set_defaults(fn=cmd_projections)
+
+    p = sub.add_parser("enhance", help="set the picture controls of every shot of a plan from what it looks like")
+    p.add_argument("plan")
+    p.add_argument("--strength", type=float, default=1.0, help="0.5 = half of it, 1.5 = more (default 1)")
+    p.add_argument("-o", "--out", help="plan to write (default: the plan itself; the first time it is kept as "
+                                       "NAME.before_enhance.json)")
+    p.add_argument("-n", "--dry-run", action="store_true", help="only print the values")
+    p.set_defaults(fn=cmd_enhance)
 
     p = sub.add_parser("looks", help="list the colour filters and the picture controls of a plan / render")
     p.set_defaults(fn=cmd_looks)

@@ -38,6 +38,7 @@ from pathlib import Path
 from .calib import (load_seam_flow, parse_insv_calibration, save_seam_flow, seam_flow_slice, seam_row,
                     solve_clip_seam_flow, steady_seam_flow)
 from . import detect
+from .enhance import enhance_plan
 from .fog import FOG_STRENGTH, estimate_fog_tables
 from .gyro import build_flowstate_rotations, video_frame_index
 from .mctf import (GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, grade_value, grade_values, look_name,
@@ -442,7 +443,15 @@ class Editor:
         return path
 
     # ---- rendering
-    def start_render(self, shots: list[dict], only: int | None, w: int, h: int, join: bool) -> None:
+    def enhance(self, shots: list[dict], only: int) -> dict:
+        """The picture controls auto enhance would set for one shot, as the page holds it now."""
+        plan = self.merged_plan(shots)
+        if not 0 <= only < len(plan["shots"]):
+            raise LookError("no such shot")
+        got = enhance_plan({**plan, "shots": [{k: v for k, v in plan["shots"][only].items() if k != "grade"}]})
+        return got["shots"][0].get("grade") or {}
+
+    def start_render(self, shots: list[dict], only: int | None, w: int, h: int, join: bool, bits: int = 8) -> None:
         with self.lock:
             if self.job and self.job.get("state") == "running":
                 raise LookError("a render is already running")
@@ -1211,6 +1220,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 ed.start_render(body.get("shots", []), body.get("only"), int(body.get("w", 3840)),
                                 int(body.get("h", 2160)), bool(body.get("join")))
                 return self._json({"started": True})
+            if self.path == "/api/enhance":
+                return self._json({"grade": ed.enhance(body.get("shots", []), int(body.get("only", 0)))})
             if self.path == "/api/draft":            # the page is leaving for another clip: keep what it had
                 ed.draft = body if isinstance(body.get("shots"), list) else None
                 return self._json({"kept": ed.draft is not None})
@@ -1437,6 +1448,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <div class="tab" id="tab-color">
   <h3>Look <span id="lookstate" class="dim" style="text-transform:none;letter-spacing:0"></span></h3>
   <div class="row" id="lookbtns"></div>
+  <div class="row"><button id="enh" title="Looks at a few frames of the selected shot and sets the controls below for it: light, contrast, colour. They are ordinary settings afterwards: move them, or undo.">Auto enhance</button><span id="enhstat" class="dim"></span></div>
   <div id="gr1"></div>
   <details><summary>More: black and white level, gamma</summary><div id="gr2"></div></details>
   <div class="row"><button id="lookall">Use for all shots</button><button id="before" title="B">Hold: without the look</button></div>
@@ -2344,6 +2356,16 @@ function buildLook() {
   for (const k in gradeIn) { const {rng, num, step} = gradeIn[k]; rng.value = sh.grade[k]; if (document.activeElement !== num) num.value = fmtG(sh.grade[k], step); }
   lookState();
 }
+$('enh').onclick = async () => {
+  const sh = shot(); if (!sh) return; const i = sel; $('enh').disabled = true; $('enhstat').textContent = 'looking at the shot ...';
+  try {
+    const r = await api('/api/enhance', {shots, only: i});
+    if (!shots.includes(sh)) return;
+    pushUndo(); sh.grade = Object.assign({}, lookBase(sh), r.grade); buildLook();
+    $('enhstat').textContent = Object.keys(r.grade).length ? 'set for this shot; Undo takes it back' : 'nothing to change in this shot';
+  } catch (e) { $('enhstat').textContent = 'not possible: ' + e.message; }
+  finally { $('enh').disabled = false; }
+};
 $('lookall').onclick = () => {
   const sh = shot(); if (!sh || shots.length < 2) return; pushUndo();
   shots.forEach(o => { o.look = sh.look; o.grade = Object.assign({}, sh.grade); }); say('All ' + shots.length + ' shots now have this look.');

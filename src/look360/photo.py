@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import math
 import struct
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -327,6 +328,21 @@ class PhotoEditor:
         out.write_bytes(data)
         return out
 
+    def enhance(self, data: bytes) -> dict:
+        """The picture controls auto enhance would set for a view, from the page's plain picture of it (a JPEG)."""
+        import numpy as np
+
+        from .enhance import auto_grade
+        if data[:2] != b"\xff\xd8":
+            raise LookError("not a picture")
+        w, h = 192, 108
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-f", "mjpeg", "-i", "-", "-vf",
+                              f"scale={w}:{h}:flags=area:out_color_matrix=bt709:out_range=full,format=yuv444p",
+                              "-frames:v", "1", "-f", "rawvideo", "-"], input=data, capture_output=True).stdout
+        if len(raw) != w * h * 3:
+            raise LookError("the picture could not be read")
+        return auto_grade(np.frombuffer(raw, np.uint8).reshape(3, h, w).transpose(1, 2, 0)[None] / 255.0)
+
     def sphere_file(self, width: int | None = None) -> Path:
         """The stitched sphere, or a smaller copy for a graphics card that cannot hold it."""
         if not width or width >= 5760:
@@ -404,6 +420,7 @@ button:disabled{opacity:.5;cursor:default}
   <div class="sl"><label for="roll" title="Turn the picture about its centre. The photo is level by the camera's own sense of down.">Roll</label><input type="range" id="roll" min="-45" max="45" step="0.1"><span id="rolln"></span></div>
   <h3>Look <span id="lookstate" class="dim" style="text-transform:none;letter-spacing:0"></span></h3>
   <div class="row" id="looks"></div>
+  <div class="row"><button id="enh" title="Sets the controls below from what this view looks like: light, contrast, colour. They are ordinary settings afterwards.">Auto enhance</button><span id="enhstat" class="dim"></span></div>
   <div id="grade"></div>
   <details id="infobox" style="margin-top:12px"><summary style="cursor:pointer;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)">Info</summary><div id="info" class="dim">...</div></details>
   <div class="dim" style="margin-top:12px">Drag the picture to aim, turn the wheel to change the field of view. The photo is stitched as a video frame is and levelled by the camera's sense of down. A picture is drawn by this page, at the size chosen below, exactly as shown here; it has no sharpening.</div>
@@ -547,6 +564,17 @@ async function savePictures(list) {
   } catch (e) { $('jstat').textContent = 'Not saved: ' + e.message; }
   busy = false; $('shot').disabled = $('shotall').disabled = false; need = true;
 }
+$('enh').onclick = async () => {
+  if (busy || !loaded) return; const v = view(); $('enh').disabled = true; busy = true; $('enhstat').textContent = 'looking at the view ...';
+  try {
+    const blob = await picture({...v, grade: {...S.looks.original.values}}, S.aspect >= 1 ? 480 : Math.round(480 * S.aspect), S.aspect >= 1 ? Math.round(480 / S.aspect) : 480);
+    const r = await fetch('/api/enhance', {method: 'POST', headers: {'Content-Type': 'image/jpeg', 'X-Look360': '1'}, body: blob}), j = await r.json();
+    if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+    v.grade = {...S.looks[v.look || 'original'].values, ...j.grade}; changed();
+    $('enhstat').textContent = Object.keys(j.grade).length ? 'set for this view' : 'nothing to change in this view';
+  } catch (e) { $('enhstat').textContent = 'not possible: ' + e.message; }
+  finally { busy = false; need = true; $('enh').disabled = false; }
+};
 $('shot').onclick = () => savePictures([view()]); $('shotall').onclick = () => savePictures(views);
 // ---- aiming
 let drag = null;
