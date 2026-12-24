@@ -401,6 +401,21 @@ def _accel_frames(frm_ts: list[int], ts: list[int], acc: tuple[list[int], list[i
     return ups, mags, spread
 
 
+SHAKEN_MAG = 1.5 * 1024.0        # median accelerometer reading (1 g = 1024) from which a camera counts as shaken hard
+
+
+def _mean_up(r_all: list[Mat3], frm_ts: list[int], ts: list[int], acc: np.ndarray, lag: int) -> Vec3 | None:
+    """The up direction in the t=0 frame from the mean of *all* readings, each turned back by its frame's
+    rotation.  For a camera on a motorbike: single readings are several g of vibration there, and keeping those of
+    about the median length keeps vibration only (38 degrees off on such a clip); it averages out over all."""
+    f = np.clip(np.searchsorted(np.asarray(frm_ts) + lag, np.asarray(ts)), 0, len(r_all) - 1)
+    r = np.asarray(r_all)[f]
+    u = np.stack([acc[:, 2], -acc[:, 0], acc[:, 1]], 1).astype(np.float64)
+    w = np.einsum("nji,nj->ni", r, u).mean(0)
+    n = float(np.linalg.norm(w))
+    return (float(w[0]) / n, float(w[1]) / n, float(w[2]) / n) if n > 1.0 else None
+
+
 def _slow_up_reference(r_c: list[Mat3], frm_ts: list[int], accel: tuple) -> list[Vec3] | None:
     """World up per frame (t=0 frame), following what is left of the gyro drift after the bias fit.
 
@@ -712,7 +727,7 @@ def _gyro_steps(samples: np.ndarray, scale: float):
 # Read back they take 15 ms and are the same numbers bit for bit (float64).  A file that changes
 # (its size or time: `look360 metadata set date`) is solved again; the old entry is left behind.
 # Bump TRACK_VERSION whenever a change here alters a single bit of the result.
-TRACK_VERSION = 1
+TRACK_VERSION = 2
 
 
 def _track_file(resolved_path: str, size: int, mtime_ns: int, lag_us: int | None, scale_g: float | None,
@@ -862,6 +877,8 @@ def _solve_flowstate(
         sum(u[1] for u in inliers),
         sum(u[2] for u in inliers),
     ))
+    if med_mag > SHAKEN_MAG:
+        u_up = _mean_up(r_all, frm_ts, ts, acc, eff_lag) or u_up
     if u_up == (0.0, 0.0, 0.0):
         return tuple(r_all)
 

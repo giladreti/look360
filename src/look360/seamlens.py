@@ -21,7 +21,7 @@ from .calib import DualCalib, LensCalib, SeamFlowSolution, _seam_frames, project
 from .util import LookError, hwaccel_input_args
 
 N_AZ = 360                       # azimuth bins of the dense solution (1 degree)
-TH_LO, TH_HI, TH_STEP = 84.0, 95.0, 0.125     # degrees off a lens' axis a strip covers
+TH_LO, TH_HI, TH_STEP = 82.0, 98.0, 0.125     # degrees off a lens' axis a strip covers
 R_USABLE = 1424.0                # 2880-scale radius up to which a lens image is compared
 S_MAX, S_STEP = 3.75, 0.125      # parallax candidates, degrees
 S_CANDS = np.arange(-0.25, S_MAX + 1e-6, S_STEP)
@@ -373,7 +373,7 @@ def seam_residual(F, R, okF, okR, s_deg: np.ndarray, e_deg: float = 1.0) -> np.n
 
 
 # ---- where to join, and with which shift: decided together ----------------------------------------
-JOIN_DELTAS = np.arange(-4.0, 4.01, 0.5)        # seam offsets from 90 degrees
+JOIN_DELTAS = np.arange(-5.0, 5.01, 0.5)        # seam offsets from 90 degrees (the blend reads the lenses to about 95)
 JOIN_SHIFTS = np.arange(-0.25, 3.76, 0.25)      # parallax shifts
 JOIN_E = np.arange(-0.6, 0.61, 0.3)             # belt angles compared: only what the join itself shows
 JOIN_BEND = 0.1                                 # price of a degree of shift (grey levels): where nothing says which,
@@ -383,6 +383,7 @@ JOIN_OFF = 0.15                                 # ... of a degree away from the 
 JOIN_EDGE = 0.25                                # ... of joining across an edge rather than on something even
 JOIN_DD, JOIN_DS = 0.9, 20.0     # ... of a step of delta / shift from one degree of azimuth to the next (a shift that
 #                                 changes fast puts a kink into straight lines)
+JOIN_CROSS = 0.5                 # ... and of what a sideways step runs through: the mismatch there, per degree of azimuth
 JOIN_BAD = 60.0
 JOIN_RIM = 1.5                                  # degrees either side of the seam that both lenses have to show
 
@@ -441,23 +442,34 @@ def join_path(cost: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     ``(delta, shift)`` in degrees, ``[keys, N_AZ]``.  It starts overhead, where there is mostly sky, and goes a
     quarter further than once round, so that the end meets the start."""
     nk, _, nd, ns = cost.shape
+    # A step sideways pays for what it runs through, like the seam itself.  At a fixed price it jumped from one
+    # side of a thing that only one lens sees there to the other, and the thing ended in the air.
+    bias = JOIN_BEND * np.abs(JOIN_SHIFTS)[None] + JOIN_OFF * np.abs(JOIN_DELTAS)[:, None]
+    miss = np.maximum(cost - bias, 0.0)
+    step = (JOIN_DD + JOIN_CROSS * 0.5 * (miss[:, :, 1:] + miss[:, :, :-1])).astype(np.float32)      # delta n -> n + 1
+    way = np.concatenate([np.zeros((nk, N_AZ, 1, ns), np.float32), np.cumsum(step, 2)], 2)
+    k = np.arange(nk)
     order = [(90 + i) % N_AZ for i in range(N_AZ + 90)]
     dp = np.empty((len(order), nk, nd, ns), np.float32)
     dp[0] = cost[:, order[0]]
     for i, az in enumerate(order[1:], 1):
-        p = _spread(dp[i - 1], 1, JOIN_DD)
+        p, g = dp[i - 1].copy(), step[:, az]
+        for m in range(1, nd):
+            np.minimum(p[:, m], p[:, m - 1] + g[:, m - 1], out=p[:, m])
+        for m in range(nd - 2, -1, -1):
+            np.minimum(p[:, m], p[:, m + 1] + g[:, m], out=p[:, m])
         dp[i] = _spread(p, 2, JOIN_DS) + cost[:, az]
         dp[i] -= dp[i].min((1, 2), keepdims=True)
-    k = np.arange(nk)
     at = dp[-1].reshape(nk, -1).argmin(1)
     delta, shift = np.zeros((nk, N_AZ)), np.zeros((nk, N_AZ))
-    gd, gs = np.arange(nd)[None, :, None], np.arange(ns)[None, None, :]
+    gs = np.arange(ns)[None, None, :]
     for i in range(len(order) - 1, -1, -1):
         m, j = at // ns, at % ns
         if i >= 90:                              # the first quarter is walked again at the end
             delta[k, order[i]], shift[k, order[i]] = JOIN_DELTAS[m], JOIN_SHIFTS[j]
         if i:
-            move = JOIN_DD * np.abs(gd - m[:, None, None]) + JOIN_DS * np.abs(gs - j[:, None, None])
+            w = way[:, order[i]]
+            move = np.abs(w - w[k, m][:, None, :]) + JOIN_DS * np.abs(gs - j[:, None, None])
             at = (dp[i - 1] + move).reshape(nk, -1).argmin(1)
     return delta, shift
 

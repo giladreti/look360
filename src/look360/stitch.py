@@ -2524,6 +2524,11 @@ def seam_row_image(shifts: list[float], seams: list[float]) -> tuple[bytes, int,
     return bytes(luma) + bytes(chroma), 2 * n, 4
 
 
+# The last seam solutions: a render that falls back to another way of decoding (run_gpu_ffmpeg) builds its graph
+# again, and solving takes minutes on two 3840x3840 streams.
+_SEAMS: dict = {}
+
+
 def _seam_level_below(flow: SeamFlowSolution) -> SeamFlowSolution:
     """The seam in the middle of the overlap (90 degrees) straight below the camera.  The solver puts it a degree
     or two towards the front lens there, out of the way of the stick, and what it then cuts is a line over the
@@ -2613,22 +2618,31 @@ def flow_filter_graph(
         fl_lines.append(f"[1:v]settb=expr={fps.denominator}/{fps.numerator},setpts=N,hwupload,split=3[fl0][fl1][fl2]")
         f_k0 = frame_base
     else:
-        with stage_progress(f"solving optical-flow seam ({src.name})", show=not quiet):
-            flow = solve_clip_seam_flow(
-                info, calib, swap=swap, color_match=True,
-                window=(max(0.0, pts[f_k0] - 0.0005), (frame_base - f_k0 + n_frames + 12) / fps_f),
-            )
-        look = None
-        wet = bool(flow.water_probs) and max(flow.water_probs) > 0.0
-        if wet and lens_fix is not None and lens_fix.match:
-            raise LookError("\"color_match\" is for bare lenses in air")
-        if lens_fix is not None and (lens_fix.match or lens_fix.parallax) and not wet:     # the default: left out in water
-            with stage_progress(f"matching the lenses along the seam ({src.name})", show=not quiet, unit=" frames") as tell:
-                far = far_shift(src, calib, info.duration, swap=swap)
-                look = look_along(flow, src, calib, t0=max(0.0, pts[f_k0] - 0.0005), fps=fps_f, swap=swap, progress=tell,
-                                  join=lens_fix.parallax, far=far)
-            if lens_fix.parallax:
-                flow = join_flow(flow, look.delta, look.bend, far)
+        matched = lens_fix is not None and (lens_fix.match or lens_fix.parallax)
+        joined = lens_fix is not None and lens_fix.parallax
+        st = src.stat()
+        solved = (str(src.resolve()), st.st_size, st.st_mtime_ns, repr(calib), swap, f_k0, frame_base, n_frames, fps_f,
+                  pts[f_k0], matched, joined)
+        flow, look, far = _SEAMS.get(solved, (None, None, None))
+        if flow is None:
+            with stage_progress(f"solving optical-flow seam ({src.name})", show=not quiet):
+                flow = solve_clip_seam_flow(
+                    info, calib, swap=swap, color_match=True,
+                    window=(max(0.0, pts[f_k0] - 0.0005), (frame_base - f_k0 + n_frames + 12) / fps_f),
+                )
+            wet = bool(flow.water_probs) and max(flow.water_probs) > 0.0
+            if wet and lens_fix is not None and lens_fix.match:
+                raise LookError("\"color_match\" is for bare lenses in air")
+            if matched and not wet:                      # "parallax" is on by default: left out in water
+                with stage_progress(f"matching the lenses along the seam ({src.name})", show=not quiet, unit=" frames") as tell:
+                    far = far_shift(src, calib, info.duration, swap=swap)
+                    look = look_along(flow, src, calib, t0=max(0.0, pts[f_k0] - 0.0005), fps=fps_f, swap=swap, progress=tell,
+                                      join=joined, far=far)
+            while len(_SEAMS) >= 2:
+                _SEAMS.pop(next(iter(_SEAMS)), None)
+            _SEAMS[solved] = (flow, look, far)
+        if joined and look is not None:
+            flow = join_flow(flow, look.delta, look.bend, far)
         if seam_steady > 0.0:
             with stage_progress(f"holding the seam steady ({src.name})", show=False):
                 flow = steady_seam_flow(flow, fps_f, seam_steady)
