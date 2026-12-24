@@ -921,7 +921,7 @@ def _lens_fix(insv: Path, info: MediaInfo, calib, finish: Finish | None, dive, r
     if finish is None or not (finish.color_match or finish.parallax or finish.defringe > 0.0 or finish.deflicker
                               or finish.bits == 10):
         return None
-    wanted = [n for n, on in (("color_match", finish.color_match), ("parallax", finish.parallax),
+    wanted = [n for n, on in (("color_match", finish.color_match), ("parallax", finish.parallax and finish.parallax_asked),
                               ("defringe", finish.defringe > 0.0), ("deflicker", finish.deflicker)) if on]
     if dive is not None or info.kind != "dual2":
         if dive is not None and finish.bits == 10:
@@ -1058,6 +1058,7 @@ def _reframe_direct(
                     seam_steady=finish.seam_steady if finish is not None else 0.0,
                     rolling=rolling,
                     limited_out=True, zero_copy=zero_copy, quiet=not show_progress, lens_fix=lens_fix,
+                    steady_blend=finish is not None and finish.seam_blend,
                 )
             if fin:
                 node = ";".join([f"{node}[st]"] + mctf_graph(

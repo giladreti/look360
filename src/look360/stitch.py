@@ -36,7 +36,7 @@ import re
 import subprocess
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -484,6 +484,52 @@ __kernel void mb_down(__write_only image2d_t dst,
     }
     write_imagef(dst, loc, clamp(acc, 0.0f, 1.0f));
 }
+"""
+
+# "seam_blend": "steady": frames on either side the wide layers of the seam blend are averaged over, and the
+# difference between the lenses (luma, chroma; 0..1) from which a place counts as something only one of them sees
+BLEND_REACH = 12
+BLEND_REACH_FINE = 2             # ... and of the finest layer: by itself in every frame it flickered most
+BLEND_OBJECT_Y, BLEND_OBJECT_C = 0.12, 0.04
+# One wide layer: the lenses' difference along the seam alone (+-2 degrees), as a ring.  The belt further out
+# holds each lens' darkening towards its rim, which is no difference to spread over the picture.
+_OPENCL_MB_RING_SRC = f"""
+__kernel void mb_ring(__write_only image2d_t dst, unsigned int index, __read_only image2d_t src)
+{{
+    const sampler_t lin = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_REPEAT | CLK_FILTER_LINEAR;
+    int2 loc = (int2)(get_global_id(0), get_global_id(1));
+    int2 dsz = get_image_dim(dst);
+    if (loc.x >= dsz.x || loc.y >= dsz.y) return;
+    int is_uv = (get_image_channel_order(src) != CLK_R);
+    const float lim = is_uv ? {BLEND_OBJECT_C}f : {BLEND_OBJECT_Y}f;
+    float kf = ((float)index + KEY_BASE) / KEY_STEP;
+    int k0 = clamp((int)floor(kf), 0, N_KEYS - 1);
+    int k1 = min(k0 + 1, N_KEYS - 1);
+    float kt = clamp(kf - (float)k0, 0.0f, 1.0f);
+    float u = ((float)loc.x + 0.5f) / (float)dsz.x;
+    float reach = 540.0f / (float)(dsz.x * (is_uv ? 2 : 1));      // sigma along the ring, degrees: 3, 6, 12
+    float2 acc = (float2)(0.0f);
+    float sum = 0.0f;
+    for (int i = -8; i <= 8; i++) {{
+        float a = (float)i * 0.25f;                                // in sigmas
+        float ui = u + a * reach / 360.0f;
+        ui -= floor(ui);
+        float az = ui * 6.283185307179586f;
+        float2 sp = SEAM_PARAMS(az);
+        for (int j = -2; j <= 2; j++) {{
+            float v = (sp.y + (float)j * 0.0174533f - BELT_ANG_MIN) / BELT_ANG_SPAN;
+            float2 c = read_imagef(src, lin, (float2)(ui, v)).xy;
+            float2 d = (c - 0.5f) * 2.0f / lim;
+            float q = is_uv ? dot(d, d) : d.x * d.x;
+            float w = exp(-0.5f * a * a) / (1.0f + q * q);
+            acc += w * c;
+            sum += w;
+        }}
+    }}
+    // nothing but objects around here: no correction rather than theirs
+    acc = (acc + 0.25f) / (sum + 0.5f);
+    write_imagef(dst, loc, (float4)(clamp(acc, 0.0f, 1.0f), 0.0f, 1.0f));
+}}
 """
 
 # Virtual-camera projection shared by every flat-view kernel (stitchers here, the clean-up pass in
@@ -2478,6 +2524,20 @@ def seam_row_image(shifts: list[float], seams: list[float]) -> tuple[bytes, int,
     return bytes(luma) + bytes(chroma), 2 * n, 4
 
 
+def _seam_level_below(flow: SeamFlowSolution) -> SeamFlowSolution:
+    """The seam in the middle of the overlap (90 degrees) straight below the camera.  The solver puts it a degree
+    or two towards the front lens there, out of the way of the stick, and what it then cuts is a line over the
+    ground; in the middle the cross-fade has its full width and less of the stick's handle is seen."""
+    nb = flow.n_bins
+    out = list(flow.seam_delta_rad)
+    for b in range(nb):
+        m = min(1.0, max(0.0, (math.sin((b + 0.5) * 2.0 * math.pi / nb) + 0.84) / 0.12))     # 0 below, 1 elsewhere
+        if m < 1.0:
+            for k in range(flow.n_keys):
+                out[k * nb + b] *= m
+    return replace(flow, seam_delta_rad=out)
+
+
 def flow_filter_graph(
     td: Path,
     src: Path,
@@ -2503,6 +2563,7 @@ def flow_filter_graph(
     extra_inputs: list[str] | None = None,
     seam_rows: list[tuple[list[float], list[float]]] | None = None,
     lens_fix: "LensFix | None" = None,
+    steady_blend: bool = False,
 ) -> tuple[str, list[str]]:
     """Bare-lens counterpart of :func:`dive_filter_graph`: the factory-calibrated seam-flow stitch
     (1D epipolar parallax, optimal seam, multi-band seam belt) for exactly ``n_frames`` frames
@@ -2524,6 +2585,10 @@ def flow_filter_graph(
 
     ``lens_fix`` (:class:`look360.lensfix.LensFix`) asks for the corrections of the lens images -- colour
     matching, flicker, fringes --, for the dense parallax and for 10 bits per sample.
+
+    ``steady_blend`` (plan ``"seam_blend": "steady"``) averages the wide layers of the seam blend over
+    ``BLEND_REACH`` frames on either side, leaves out of them what only one lens sees, and carries the
+    blend in 10 bits (AGENTS.md, item 28).
     """
     if info.kind != "dual2":
         zero_copy = False            # the two lenses have to be cropped out of one frame first
@@ -2554,9 +2619,10 @@ def flow_filter_graph(
                 window=(max(0.0, pts[f_k0] - 0.0005), (frame_base - f_k0 + n_frames + 12) / fps_f),
             )
         look = None
-        if lens_fix is not None and (lens_fix.match or lens_fix.parallax):
-            if flow.water_probs and max(flow.water_probs) > 0.0:
-                raise LookError("\"color_match\" and \"parallax\" are for bare lenses in air")
+        wet = bool(flow.water_probs) and max(flow.water_probs) > 0.0
+        if wet and lens_fix is not None and lens_fix.match:
+            raise LookError("\"color_match\" is for bare lenses in air")
+        if lens_fix is not None and (lens_fix.match or lens_fix.parallax) and not wet:     # the default: left out in water
             with stage_progress(f"matching the lenses along the seam ({src.name})", show=not quiet, unit=" frames") as tell:
                 far = far_shift(src, calib, info.duration, swap=swap)
                 look = look_along(flow, src, calib, t0=max(0.0, pts[f_k0] - 0.0005), fps=fps_f, swap=swap, progress=tell,
@@ -2570,7 +2636,10 @@ def flow_filter_graph(
     rear_cal = calib.front if swap else calib.rear
     rng_main = _color_range(src)
     deep = lens_fix is not None and lens_fix.bits == 10
-    head = P010_CL if deep else ""
+    steady_blend = steady_blend and rows_in is None
+    if steady_blend:
+        flow = _seam_level_below(flow)
+    head = P010_CL if deep or steady_blend else ""
     has_fog = fog is not None and any(t is not None for t in fog)
     # The fog removal and the lens corrections work on full-range lens images: others are widened first
     widen = (rng_main != "pc" and limited_out and info.kind == "dual2"
@@ -2586,6 +2655,17 @@ def flow_filter_graph(
         limited_out=limited_out and full, rolling=rolling, flow_img=rows_in is not None)
     if deep:
         text = _p010_first(text, "stitch_flow")
+    if steady_blend:                     # every layer is read at the seam, not at the pixel's own angle
+        at = "float vc = clamp(v, 0.04f, 0.96f);"
+        assert text.count(at) == 1
+        text = text.replace(at, "float vc = clamp((sp.y - BELT_ANG_MIN) / BELT_ANG_SPAN, 0.04f, 0.96f);") + _OPENCL_MB_RING_SRC
+        # in 8 bits "no difference" (127.5) is stored as 128: a step of one level at the seam, in all three planes
+        text = _p010_first(text, "mb_belt")
+        # straight below: no correction and a cut-off one degree wide in the other blend, a line over the ground
+        for old, new in (("float nad_ok = clamp((sa + 0.90f) / 0.08f, 0.0f, 1.0f);", "float nad_ok = 1.0f;"),
+                         ("if (sin_az < -0.84f && p0.z > nadir_lo)", "if (0)")):
+            assert text.count(old) == 1, old
+            text = text.replace(old, new)
     cl_path.write_text(head + text)
     down_path = td / "mb_down.cl"
     down_path.write_text(head + _OPENCL_MB_DOWN_SRC)
@@ -2639,15 +2719,31 @@ def flow_filter_graph(
         lines.append(f"[0:v]{window},split=2[pa][pb]")
         lines.append(f"[pa]{fl},{up},split=2[s0a][s0b]")
         lines.append(f"[pb]{rl},{up},split=2[s1a][s1b]")
-    # Exact GPU 5-level Burt-Adelson multi-band Laplacian pyramid on the pole-free seam belt
-    lines.append(
-        f"[s0a][s1a]{fl[0]}program_opencl=source={cl_path}:kernel=mb_belt:inputs={2 + extra}:size=720x240[mb0];"
-        f"[mb0]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=360x120,split=2[m1a][m1b];"
-        f"[m1a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=180x60,split=2[m2a][m2b];"
-        f"[m2a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=90x30,split=2[m3a][m3b];"
-        f"[m3a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=46x16[m4];"
-        f"[m1b][m2b][m3b][m4]{fl[1]}program_opencl=source={cl_path}:kernel=mb_compose:inputs={4 + extra}:size=720x240[mbc]"
-    )
+    if steady_blend:
+        # the layers are tiny (360x120 and less): they cross to the CPU, where the wide ones are averaged over time
+        def mean(reach: int) -> str:
+            return (f",tpad=stop={reach}:stop_mode=clone,tmix=frames={2 * reach + 1},"
+                    f"trim=start_frame={reach}:end_frame={reach + n_frames},"
+                    f"settb=expr={fps.denominator}/{fps.numerator},setpts=N")
+        lines.append(p010_source("p10b", n_frames, rate))
+        lines.append(f"[p10b][s0a][s1a]program_opencl=source={cl_path}:kernel=mb_belt:inputs=3:size=720x240[mb0];"
+                     f"[mb0]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=360x120,split=4[m1][m2][m3][m4]")
+        same = "scale=in_range=pc:out_range=pc"          # left alone, the luma is squeezed to limited range: a step at the seam
+        for n, size in ((1, None), (2, "180x16"), (3, "90x16"), (4, "46x16")):
+            ring = f"program_opencl=source={cl_path}:kernel=mb_ring:inputs=1:size={size}," if size else ""
+            lines.append(f"[m{n}]{ring}hwdownload,format=p010le,{same},format=yuv420p16le"
+                         f"{mean(BLEND_REACH if size else BLEND_REACH_FINE)},{same},format=p010le,hwupload[c{n}]")
+        lines.append(f"[c1][c2][c3][c4]program_opencl=source={cl_path}:kernel=mb_compose:inputs=4:size=720x240[mbc]")
+    else:
+        # Exact GPU 5-level Burt-Adelson multi-band Laplacian pyramid on the pole-free seam belt
+        lines.append(
+            f"[s0a][s1a]{fl[0]}program_opencl=source={cl_path}:kernel=mb_belt:inputs={2 + extra}:size=720x240[mb0];"
+            f"[mb0]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=360x120,split=2[m1a][m1b];"
+            f"[m1a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=180x60,split=2[m2a][m2b];"
+            f"[m2a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=90x30,split=2[m3a][m3b];"
+            f"[m3a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=46x16[m4];"
+            f"[m1b][m2b][m3b][m4]{fl[1]}program_opencl=source={cl_path}:kernel=mb_compose:inputs={4 + extra}:size=720x240[mbc]"
+        )
     lines.append(f"{'[p10s]' if deep else ''}[s0b][s1b][mbc]{fl[2]}program_opencl=source={cl_path}:kernel=stitch_flow"
                  f":inputs={3 + extra + (1 if deep else 0)}:size={w}x{h}")
     in_opts = ["-hwaccel", "vaapi", "-hwaccel_device", "va"]

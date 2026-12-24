@@ -246,6 +246,8 @@ def cmd_render(args):
         plan = enhance_plan(plan, strength=args.enhance, tell=_tell_grade if show else None)
     over = {k: v for k, v in (("color_match", args.color_match), ("parallax", args.parallax),
                               ("deflicker", args.deflicker), ("bits", args.bits)) if v is not None}
+    if args.parallax:
+        over["parallax_asked"] = True
     if args.defringe is not None:
         over["defringe"] = min(1.0, max(0.0, args.defringe))
     if args.cut or args.keep:
@@ -693,7 +695,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--color-match", action=argparse.BooleanOptionalAction, default=None,
                    help="direct renders: bring the two lenses to one brightness and colour where they meet")
     p.add_argument("--parallax", action=argparse.BooleanOptionalAction, default=None,
-                   help="direct renders: align the lenses for every degree along the seam, for things close to the camera")
+                   help="direct renders: align the lenses for every degree along the seam, for things close to the camera (on by "
+                        "default; --no-parallax for the older, quicker seam)")
     p.add_argument("--deflicker", action=argparse.BooleanOptionalAction, default=None,
                    help="direct renders: take out the flicker of 50 / 60 Hz lamps")
     p.add_argument("--defringe", type=float, nargs="?", const=1.0, default=None, metavar="STRENGTH",

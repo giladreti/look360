@@ -24,7 +24,7 @@
 look360 render PLAN.json -o OUT [--w W --h H | --aspect 9:16] [--join FILM.mp4]
         [--cut FROM-TO ...] [--keep FROM-TO ...]
         [--look NAME] [--grade name=value,...] [--defog [STRENGTH]] [--denoise auto|N]
-        [--parallax] [--color-match] [--defringe [STRENGTH]] [--deflicker]
+        [--no-parallax] [--color-match] [--defringe [STRENGTH]] [--deflicker]
         [--bits 10] [--enhance [STRENGTH]]
         [--no-audio] [-q]
 ```

@@ -176,7 +176,8 @@ written by hand or by a program:
 | `defog` | plan, shot | measure and remove the grey veil of a fogged or smeared lens |
 | `rolling_shutter` | plan, shot | stabilise every sensor row with the rotation of its own moment |
 | `seam_steady` | plan, shot | `"static"` holds the seam still when something close sits on it |
-| `parallax` | plan, shot | solve the seam and the parallax together: for things close to the camera on the join, or a clip where the join shows things twice |
+| `seam_blend` | plan, shot | `"steady"` (default): no line and no faint clouds of colour at the seam on snow, sand or plain sky; `"frame"`: the older blend |
+| `parallax` | plan, shot | on unless `false`: solves the seam and the parallax together, so that things close to the camera run on across the join; `false` renders faster, with the older seam |
 | `color_match` | plan, shot | bring the two lenses to one brightness and colour |
 | `defringe` | plan, shot | take the violet out of fringes beside burnt-out areas (`true`, or a strength from 0 to 1) |
 | `deflicker` | plan, shot | take out the flicker of lamps on 50 / 60 Hz mains |

@@ -221,9 +221,12 @@ class Finish:
     blackpoint: float = 0.0          # + deepens the darkest tones, - lifts them (-1..1)
     guided: bool = False             # the clean-up in two passes ("denoise": "auto"): the second is guided by the first
     color_match: bool = False        # bring the two lenses to one brightness and colour (see look360.lensfix)
-    parallax: bool = False           # one parallax per degree along the seam (see look360.seamlens)
+    parallax: bool = False           # one parallax per degree along the seam (see look360.seamlens); on for every plan
+                                     # that does not say "parallax": false (from_plan)
+    parallax_asked: bool = False     # ... and asked for by name: then a shot it cannot be used on says so
     defringe: float = 0.0            # strength of the purple-fringe removal (0 = off)
     deflicker: bool = False          # take the flicker of lamps out (see look360.lensfix)
+    seam_blend: bool = False         # the seam blend held steady; on for every plan that does not say "seam_blend": "frame"
     bits: int = 8                    # bits per sample of the delivered film: 8, or 10 (HEVC Main 10)
     through: bool = False            # run the finishing kernel also where it has nothing to change: the pieces of a
                                      # shot with "cuts" all take the way the piece with the shot's fade takes
@@ -258,6 +261,7 @@ class Finish:
         """Settings of a shot from the plan and the shot's own keys; ``look`` / ``grade`` override
         both (see :func:`grade_values`)."""
         cfg: dict = dict(grade_values(plan, shot_extra, look=look, grade=grade)[1])
+        cfg["parallax"] = cfg["seam_blend"] = True           # unless the plan says otherwise
         for src in (plan, shot_extra or {}):
             d = src.get("denoise")
             if d is not None:
@@ -280,6 +284,13 @@ class Finish:
             for key in ("color_match", "parallax", "deflicker"):
                 if src.get(key) is not None:
                     cfg[key] = bool(src[key])
+                    if key == "parallax":
+                        cfg["parallax_asked"] = cfg[key]
+            sb = src.get("seam_blend")
+            if sb is not None:
+                if sb not in (True, False, "steady", "frame"):
+                    raise LookError(f"\"seam_blend\": {sb!r} -- use \"steady\" (the default) or \"frame\"")
+                cfg["seam_blend"] = sb in (True, "steady")
             fr = src.get("defringe")
             if fr is not None:
                 cfg["defringe"] = 1.0 if fr is True else min(1.0, max(0.0, float(fr or 0.0)))

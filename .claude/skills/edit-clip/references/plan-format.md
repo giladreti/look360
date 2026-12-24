@@ -118,9 +118,10 @@ All on the plan or on a shot.
 | --- | --- | --- |
 | `"rolling_shutter": true` | stabilises every sensor row with the camera rotation of its own moment | anything shot in motion: it removes the wobble that shake leaves in a stabilised picture |
 | `"seam_steady": "static"` | holds the stitch seam still for the shot (a number is a smoothing time in seconds) | the seam lies inside a wide frame and something close, such as the carrier, sits on it |
+| `"seam_blend": "frame"` | goes back to the older blend, worked out anew in every frame; the default (`"steady"`) evens the two lenses out by their difference at the seam alone, held steady over almost a second | a plan has to render as before 2026-12-24. The older blend leaves a faint line at the seam and drifting clouds on snow, sand or plain sky |
 | `"defog": true` | measures a fogged or smeared patch on each lens over the shot and removes its grey veil (a number is the strength; `true` is 1.8) | haze that stays at the same place of the frame while the scene moves behind it |
 | `"defog_span": [t0, t1]` | measures the fog over a longer stretch than the shot | short or static shots, where the lens never looked at anything dark |
-| `"parallax": true` | solves the seam and the parallax together instead of one after the other | something close (a hand, a rail) is cut or doubled on the join, or distant things stand there twice. A few seconds more per second of footage |
+| `"parallax": false` | goes back to the older seam: seam and parallax one after the other instead of together (together is the default) | a plan has to render exactly as before 2026-12-24, or a long film has to be quick: the default costs a few seconds more per second of footage |
 | `"color_match": true` | brings the two lenses to one brightness and colour | a visible step in sky or water at the join. Not a cure for a wet or fogged lens |
 | `"defringe": true` | takes violet out of the edges beside burnt-out areas (a number from 0 to 1 is the strength) | twigs or railings against a white sky |
 | `"deflicker": true` | takes out the moving bands of lamps on 50 / 60 Hz mains; does nothing where there are none | indoor or night footage under lamps |
