@@ -126,8 +126,9 @@ as "Camera holder".
 
 ![The HDR look and its controls](docs/color.jpg)
 
-**Corrections.** Per shot: lens-fog removal, rolling shutter, a steady seam,
-clean-up, fades.
+**Corrections.** Per shot: lens-fog removal, rolling shutter, a steady seam, the fine
+seam and the steady blend (both on unless switched off), lens colours, purple fringes,
+lamp flicker, clean-up, fades.
 
 **Info.** What the camera file says about itself: when it was recorded, its length,
 camera and firmware, and which files of the project belong to it.
@@ -236,7 +237,7 @@ executes it.
   (what you see is what is saved); they get the look, not sharpening or the video
   corrections, and `look360 render` does not take a photo's plan.
 - The preview shows framing, motion and the look. Sharpening, rolling-shutter
-  correction, the fine seam, lens colours, fringes, flicker, clean-up and fades only
+  correction, the fine seam, the steady blend, lens colours, fringes, flicker, clean-up and fades only
   appear in a render.
 - The camera records 8 bits; a 10-bit render keeps what blending and grading make of
   them, it does not add what was not recorded. Flicker removal was only tested with
