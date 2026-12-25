@@ -83,7 +83,8 @@ look360 render plans/<clip>.json --cut 12.5-20 --cut 1:02-1:30   # without these
 
 Drag the picture to aim the camera. While the video plays, dragging steers and the
 path is recorded as keyframes. A paused frame is shown at the camera's full
-resolution, stitched on the spot with the shot's fog removal and seam setting.
+resolution, stitched on the spot with the shot's fog removal and seam setting; a few
+seconds later its fine seam and steady blend are in it too.
 
 The side panel has **Save** at the top and **Render** at the bottom, both always
 visible, and tabs in between:
@@ -236,9 +237,9 @@ executes it.
 - Photos: the 5888x2944 `.insp` of the X4. Their pictures are drawn by the editor page
   (what you see is what is saved); they get the look, not sharpening or the video
   corrections, and `look360 render` does not take a photo's plan.
-- The preview shows framing, motion and the look. Sharpening, rolling-shutter
-  correction, the fine seam, the steady blend, lens colours, fringes, flicker, clean-up and fades only
-  appear in a render.
+- The preview shows framing, motion and the look. The fine seam and the steady blend
+  show in a paused frame, not while the video plays. Sharpening, rolling-shutter
+  correction, lens colours, fringes, flicker, clean-up and fades only appear in a render.
 - The camera records 8 bits; a 10-bit render keeps what blending and grading make of
   them, it does not add what was not recorded. Flicker removal was only tested with
   flicker put into clips: none of the test footage was shot under such lamps.

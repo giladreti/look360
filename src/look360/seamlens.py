@@ -12,12 +12,13 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from .calib import DualCalib, LensCalib, SeamFlowSolution, _seam_frames, project_lens_norm
+from .calib import DualCalib, LensCalib, SeamFlowSolution, _seam_frames, project_lens_norm, seam_row, steady_seam_flow
 from .util import LookError, hwaccel_input_args
 
 N_AZ = 360                       # azimuth bins of the dense solution (1 degree)
@@ -494,6 +495,67 @@ def join_along(costs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         delta[ks], shift[ks] = join_path(agg)
     t = lambda m: sum(q * m[np.clip(np.arange(n) + o, 0, n - 1)] for q, o in zip(w, range(-2, 3)))     # noqa: E731
     return _ring_smooth(t(delta), 1.5), _ring_smooth(t(shift), 4.0)
+
+
+def _join_costs(src: Path, calib: DualCalib, far: np.ndarray, *, t0: float, dur: float, fps: float | None,
+                size: int = 720) -> list[np.ndarray]:
+    out = []
+    for f, r in lens_frames(src, t0, dur, fps, size):
+        pl = [_from_far(strips(f[c], r[c], calib), far) for c in range(3)]
+        out.append(join_cost([x[0] for x in pl], [x[1] for x in pl], pl[0][2], pl[0][3]))
+    return out
+
+
+NEAR_KEYS = 4                    # keys either side that have a say in a frame's join (join_along looks at two, twice)
+STEADY_MOMENTS = 12              # moments a seam that is held steady is worked out from, for one frame
+
+
+def join_near(src: Path, calib: DualCalib, base_row, frame: int, *, first: int, last: int, pts, fps: float,
+              duration: float, key_step: float, steady: float = 0.0, cheap=()) -> tuple[list[float], list[float]]:
+    """The seam parameters (as :func:`look360.calib.seam_row` gives them) of one ``frame`` with the join of a render
+    of the frames ``first`` .. ``last``: solved on the keys such a render has around that frame, and only on those.
+    ``base_row(frame)`` is the row of the older solution, used around the stick.  With ``steady`` (seconds,
+    ``math.inf`` = frozen) the render looks at every key of the shot; here the median of ``STEADY_MOMENTS``
+    moments stands in for that, taken from the ``cheap`` frames (the camera file's key frames, which decode by
+    themselves) where there are enough of them."""
+    far = far_shift(src, calib, duration)
+
+    def solution(frames, delta, shift):
+        rows = [base_row(int(min(max(q, 0), len(pts) - 1))) for q in frames]
+        flow = SeamFlowSolution(n_keys=len(rows), n_bins=len(rows[0][0]), key_step_frames=key_step,
+                                shifts_rad=[v for r in rows for v in r[0]], seam_delta_rad=[v for r in rows for v in r[1]],
+                                color_gains=[], rad_scales=[1.0] * len(rows), water_probs=[0.0] * len(rows))
+        return join_flow(flow, delta, shift, far)
+
+    if steady > 0.0:
+        reach = float("inf") if math.isinf(steady) else steady * fps
+        a, b = max(first, frame - reach), min(last, frame + reach)
+        at = sorted({int(round(v)) for v in np.linspace(a, b, STEADY_MOMENTS)})
+        near = [q for q in cheap if a <= q <= b]
+        if len(near) >= STEADY_MOMENTS // 2:
+            at = sorted({min(near, key=lambda q: abs(q - v)) for v in at})
+        costs, used = [], []
+        with ThreadPoolExecutor(3) as pool:                      # most of a moment is starting its decoder
+            looks = list(pool.map(lambda q: _join_costs(src, calib, far, t0=max(0.0, pts[q] - 0.0005), dur=0.04, fps=None), at))
+        for q, got in zip(at, looks):
+            if got:
+                costs.append(got[0])
+                used.append(q)
+        if not costs:
+            raise LookError(f"{Path(src).name}: no frames to match the lenses on")
+        d, s = join_path(np.stack(costs))
+        flow = solution(used, _ring_smooth(d, 1.5), _ring_smooth(s, 4.0))
+        return seam_row(steady_seam_flow(flow, fps, math.inf), 0.0)
+    origin = max(0, first - 6)                                   # where a render's keys begin (flow_filter_graph)
+    k = (frame - origin) / key_step
+    k_end = int((last - origin + 13) / key_step)
+    k0, k1 = max(0, int(k) - NEAR_KEYS), min(k_end, int(k) + 1 + NEAR_KEYS)
+    t0 = max(0.0, pts[origin] - 0.0005) + k0 * key_step / fps
+    costs = _join_costs(src, calib, far, t0=t0, dur=(k1 - k0 + 1) * key_step / fps, fps=fps / key_step)
+    if not costs:
+        raise LookError(f"{Path(src).name}: no frames to match the lenses on")
+    flow = solution([origin + (k0 + i) * key_step for i in range(len(costs))], *join_along(np.stack(costs)))
+    return seam_row(flow, k - k0)
 
 
 def join_flow(flow: SeamFlowSolution, delta: np.ndarray, shift: np.ndarray, far: np.ndarray) -> SeamFlowSolution:

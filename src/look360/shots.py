@@ -63,7 +63,7 @@ from .media import MediaInfo, inspect
 from .fog import estimate_fog_tables
 from .lensfix import LensFix, denoise_strength, measure_flicker, measure_noise
 from .mctf import Finish, denoise_value, mctf_graph
-from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC, DEFAULT_DIVE_WATER_FOV,
+from .stitch import (BLEND_REACH, DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC, DEFAULT_DIVE_WATER_FOV,
                      DiveSpec, RollingShutter, _color_range, dive_fill_taps, dive_filter_graph, encoder,
                      flow_filter_graph, run_gpu_ffmpeg, stitch_one, v_fov, view_half_width)
 from .util import (
@@ -1723,7 +1723,7 @@ def sphere_size(insv: Path) -> tuple[int, int]:
 def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, quality: int = 3,
                  matrix: str = "bt601", seam_row: tuple[list[float], list[float]] | None = None,
                  fog: list | None = None, gpu_jpeg: bool = False, kernel_dir: Path | None = None,
-                 calib=None) -> Path:
+                 calib=None, blend_span: tuple[int, int] | None = None) -> Path:
     """One frame of the stitched sphere (equirect) straight from a bare-lens camera file, as a
     JPEG: the frame nearest ``t`` through the factory-calibrated seam-flow stitch of a direct
     render, at the lenses' full resolution unless ``width`` asks for less.
@@ -1738,6 +1738,9 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
     :func:`look360.fog.estimate_fog_tables`) takes the veil off the lenses first, as a render with
     ``"defog"`` does.
 
+    ``blend_span`` (first and last frame of the shot, with ``seam_row``) blends the lenses as a render with
+    ``"seam_blend": "steady"`` does, averaged over the frames of the shot around this one.
+
     ``matrix="bt709"`` leaves the picture in the camera's own YCbCr matrix instead of converting
     it to the one a JPEG is read with (for a reader that undoes that itself).  ``gpu_jpeg`` also
     encodes the JPEG on the GPU (VAAPI; full-range lenses only), which always leaves that matrix."""
@@ -1750,7 +1753,11 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
     if len(pts) < 2:
         raise LookError(f"{insv.name}: cannot read video frame timestamps")
     f = min(len(pts) - 1, _nearest_frame(pts, t))
-    seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f, lead=0)
+    around = (0, 0)
+    if blend_span is not None and seam_row is not None:
+        around = (min(BLEND_REACH, max(0, f - max(0, blend_span[0]))),
+                  min(BLEND_REACH, max(0, min(len(pts) - 1, blend_span[1]) - f)))
+    seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f, lead=around[0])
     full_w, _ = sphere_size(insv)
     w = full_w if not width else max(1024, min(full_w, even(width)))
     h = even(w // 2)
@@ -1770,7 +1777,8 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
             extra: list[str] = []
             node, in_opts = flow_filter_graph(td, insv, info, calib, w=w, h=h, n_frames=1, pts=pts,
                                               frame_base=f, skip=skip, fog=fog, zero_copy=zero_copy, quiet=True,
-                                              seam_row=seam_row, extra_inputs=extra if seam_row is not None else None)
+                                              seam_row=seam_row, extra_inputs=extra if seam_row is not None else None,
+                                              steady_blend=blend_span is not None, blend_around=around)
             cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                    "-init_hw_device", f"vaapi=va:{VAAPI_DEV}", "-init_hw_device", "opencl=ocl@va",
                    "-filter_hw_device", "ocl"] + in_opts
