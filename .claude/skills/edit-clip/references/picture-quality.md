@@ -11,9 +11,15 @@ which always looks fine.
 | the picture wobbles or "breathes" with every shake | rolling shutter | `"rolling_shutter": true` |
 | an edge is squeezed and released | the camera path itself, seen through a wide projection | slow the path down, one direction only |
 | scenery twitches next to the carrier | the seam chasing something close | `"seam_steady": "static"` |
+| faint pink, green or grey clouds on snow | the older seam blend, or the camera's own colour steps, made stronger by saturation and contrast | no `"seam_blend": "frame"` in the plan, and in the grade `"vibrance": -0.6` with a little more `"saturation"` |
 | smoke or haze that stays put in the frame | fog or a smear on a lens | `"defog": true` |
+| something close is cut or doubled at the join of the lenses | the parallax there | make sure the plan does not say `"parallax": false` (it is on by default) |
+| a step in brightness or colour in sky or water | the lenses were exposed differently | `"color_match": true` |
+| violet edges on twigs against a white sky | fringing of the lens | `"defringe": true` |
+| bands of light and dark that run through the picture | lamps on the mains | `"deflicker": true` |
+| steps in a sky after a strong look | 8 bits per sample | `"bits": 10` |
 | horizon tilted | very rare; long clips are corrected by themselves | check the pitch and the keyframes first |
-| flat, dull colours | no look set | `"look": "hdr"` or a `grade` |
+| flat, dull colours | no look set | `look360 enhance`, `"look": "hdr"` or a `grade` |
 
 ## Width and sharpness
 
@@ -88,6 +94,10 @@ is in the lens frames themselves. Enlarged 2.5 times it reads as coarse grain.
 `"denoise": 2` removes it, and softens real fine texture with it, because the two
 look alike. It also renders about five times slower. Use it for shots that have to
 stay narrow, and leave it off for wide ones.
+
+`"denoise": "auto"` is gentler: it measures the shot's noise, works only as hard as
+that, and leaves clean footage practically as it is. Use it for dark shots; for the
+hatching of an enlarged narrow view the number is still the stronger tool.
 
 ## Looks
 

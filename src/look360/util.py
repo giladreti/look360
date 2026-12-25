@@ -22,7 +22,21 @@ def die(msg: str, code: int = 2):
     sys.exit(code)
 
 
-def run(cmd: list, capture: bool = True, quiet: bool = True) -> str:
+# What ffmpeg writes when a decoder gave frames up; it may still end with success, frames short or no file at all
+# (or could not hand them to the kernels: then the two lenses go on with frames of different moments).
+DECODE_ERRORS = ("Failed to sync surface", "Error while processing the decoded data",
+                 "Error processing packet in decoder", "Decoder thread returned error",
+                 "Failed to map frame", "Failed to acquire surface", "Failed to transfer data to output frame",
+                 "Failed to inject frame", "Error while filtering")
+
+
+def check_decoded(cmd: list, stderr: str, fail_on: tuple[str, ...] = DECODE_ERRORS) -> None:
+    """Raise LookError when a command that ended with success says it lost frames."""
+    if any(m in stderr for m in fail_on):
+        raise LookError(f"frames were lost while decoding: {' '.join(str(c) for c in cmd)}\n{stderr.strip()[-2000:]}")
+
+
+def run(cmd: list, capture: bool = True, quiet: bool = True, fail_on: tuple[str, ...] = ()) -> str:
     """Run a command, raising LookError with the stderr tail on failure."""
     p = subprocess.run(
         [str(c) for c in cmd],
@@ -33,6 +47,8 @@ def run(cmd: list, capture: bool = True, quiet: bool = True) -> str:
     if p.returncode != 0:
         tail = (p.stderr or "").strip()[-2000:]
         raise LookError(f"command failed: {' '.join(str(c) for c in cmd)}\n{tail}")
+    if fail_on:
+        check_decoded(cmd, p.stderr or "", fail_on)
     return p.stdout or ""
 
 
@@ -132,6 +148,19 @@ def stage_progress(stage: str, *, show: bool = True, unit: str = ""):
     sys.stderr.flush()
 
 
+def software_decode(cmd: list) -> list:
+    """An ffmpeg command without its hardware decoder options."""
+    out, skip = [], False
+    for a in cmd:
+        if skip:
+            skip = False
+        elif str(a) in ("-hwaccel", "-hwaccel_device", "-hwaccel_output_format", "-extra_hw_frames"):
+            skip = True
+        else:
+            out.append(a)
+    return out
+
+
 def run_progress(
     cmd: list,
     *,
@@ -139,10 +168,12 @@ def run_progress(
     total_s: float = 0.0,
     total_frames: int = 0,
     show: bool = True,
+    fail_on: tuple[str, ...] = (),
 ) -> None:
-    """Run an ffmpeg command with a live progress bar showing stage, %, fps, and ETA."""
+    """Run an ffmpeg command with a live progress bar showing stage, %, fps, and ETA.  ``fail_on``:
+    texts in its error output that make the run a failure whatever it returns (``DECODE_ERRORS``)."""
     if not show:
-        run(cmd)
+        run(cmd, fail_on=fail_on)
         return
 
     args = [str(c) for c in cmd]
@@ -266,6 +297,10 @@ def run_progress(
                 emit(done=False)
 
         rc = proc.wait()
+        proc.stdout.close()
+        if rc == 0 and fail_on:
+            err_f.seek(0)
+            check_decoded(args, err_f.read(), fail_on)
         if rc != 0:
             if is_tty:
                 sys.stderr.write("\n")

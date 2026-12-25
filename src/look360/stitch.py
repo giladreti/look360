@@ -36,7 +36,7 @@ import re
 import subprocess
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -63,10 +63,12 @@ from .calib import (
     steady_seam_flow,
 )
 from .fog import fog_graph
+from .lensfix import LENS_FULL_CL, P010_CL, LensFix, lens_lines, tone_maps
+from .seamlens import far_shift, join_flow, look_along
 from .gyro import Mat3, build_flowstate_rotations, keyframe_seek_plan, nearest_frame, video_frame_index
 from .media import MediaInfo, inspect, paired_proxy
-from .util import (VAAPI_DEV, LookError, even, has_opencl, has_vaapi,
-                   hwaccel_input_args, run_progress, stage_progress,
+from .util import (DECODE_ERRORS, VAAPI_DEV, LookError, even, has_opencl, has_vaapi,
+                   hwaccel_input_args, run_progress, software_decode, stage_progress,
                    wrap_deg)
 
 MASTER_SIZE = (5760, 2880)     # X4 stitched output
@@ -372,9 +374,16 @@ def lens_graph(info: MediaInfo, stream: int, w: int, h: int, *, yaw: float = 0.0
 # encoding
 
 
-def encoder(enc: str, crf: int, gop: int | None = None) -> tuple[str, list]:
+def encoder(enc: str, crf: int, gop: int | None = None, bits: int = 8) -> tuple[str, list]:
     """Return (filter tail, codec args) for the chosen encoder; ``gop`` sets the key-frame
     distance (a short one makes a file quick to scrub through)."""
+    if bits == 10:                    # H.264 has no 10-bit profile the GPU (or a browser) handles: HEVC Main 10
+        if enc in ("vaapi", "h264_vaapi"):
+            return ",format=p010le,hwupload", \
+                   ["-c:v", "hevc_vaapi", "-profile:v", "main10", "-qp", str(crf), "-tag:v", "hvc1"]
+        return ",format=yuv420p10le", \
+               ["-c:v", "libx265", "-profile:v", "main10", "-crf", str(crf), "-preset", "fast", "-tag:v", "hvc1",
+                "-x265-params", "log-level=error"]
     if gop:
         tail, codec = encoder(enc, crf)
         return tail, codec + ["-g", str(int(gop))]
@@ -477,6 +486,52 @@ __kernel void mb_down(__write_only image2d_t dst,
 }
 """
 
+# "seam_blend": "steady": frames on either side the wide layers of the seam blend are averaged over, and the
+# difference between the lenses (luma, chroma; 0..1) from which a place counts as something only one of them sees
+BLEND_REACH = 12
+BLEND_REACH_FINE = 2             # ... and of the finest layer: by itself in every frame it flickered most
+BLEND_OBJECT_Y, BLEND_OBJECT_C = 0.12, 0.04
+# One wide layer: the lenses' difference along the seam alone (+-2 degrees), as a ring.  The belt further out
+# holds each lens' darkening towards its rim, which is no difference to spread over the picture.
+_OPENCL_MB_RING_SRC = f"""
+__kernel void mb_ring(__write_only image2d_t dst, unsigned int index, __read_only image2d_t src FL_ARG)
+{{
+    const sampler_t lin = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_REPEAT | CLK_FILTER_LINEAR;
+    int2 loc = (int2)(get_global_id(0), get_global_id(1));
+    int2 dsz = get_image_dim(dst);
+    if (loc.x >= dsz.x || loc.y >= dsz.y) return;
+    int is_uv = (get_image_channel_order(src) != CLK_R);
+    const float lim = is_uv ? {BLEND_OBJECT_C}f : {BLEND_OBJECT_Y}f;
+    float kf = ((float)index + KEY_BASE) / KEY_STEP;
+    int k0 = clamp((int)floor(kf), 0, N_KEYS - 1);
+    int k1 = min(k0 + 1, N_KEYS - 1);
+    float kt = clamp(kf - (float)k0, 0.0f, 1.0f);
+    float u = ((float)loc.x + 0.5f) / (float)dsz.x;
+    float reach = 540.0f / (float)(dsz.x * (is_uv ? 2 : 1));      // sigma along the ring, degrees: 3, 6, 12
+    float2 acc = (float2)(0.0f);
+    float sum = 0.0f;
+    for (int i = -8; i <= 8; i++) {{
+        float a = (float)i * 0.25f;                                // in sigmas
+        float ui = u + a * reach / 360.0f;
+        ui -= floor(ui);
+        float az = ui * 6.283185307179586f;
+        float2 sp = SEAM_PARAMS(az);
+        for (int j = -2; j <= 2; j++) {{
+            float v = (sp.y + (float)j * 0.0174533f - BELT_ANG_MIN) / BELT_ANG_SPAN;
+            float2 c = read_imagef(src, lin, (float2)(ui, v)).xy;
+            float2 d = (c - 0.5f) * 2.0f / lim;
+            float q = is_uv ? dot(d, d) : d.x * d.x;
+            float w = exp(-0.5f * a * a) / (1.0f + q * q);
+            acc += w * c;
+            sum += w;
+        }}
+    }}
+    // nothing but objects around here: no correction rather than theirs
+    acc = (acc + 0.25f) / (sum + 0.5f);
+    write_imagef(dst, loc, (float4)(clamp(acc, 0.0f, 1.0f), 0.0f, 1.0f));
+}}
+"""
+
 # Virtual-camera projection shared by every flat-view kernel (stitchers here, the clean-up pass in
 # mctf.py).  ``VIEW_CURVED`` (0 / 1) and ``VIEW_CURVE`` (float) must be defined before it.
 VIEW_DIR_CL = r"""
@@ -539,9 +594,12 @@ _OPENCL_STITCH_TEMPLATE = """\
 #define FEATHER_WATER {feather_water:.6f}f
 
 // Per-lens factory calibration (Record 0x0101 132096):
-// [rot(9), R/crop_h, cx_off/crop_h, cy_off/crop_h, c0, c1, c2, c3] = 16 floats
-__constant float FRONT_CAL[16] = {{ {front_cal} }};
-__constant float REAR_CAL[16]  = {{ {rear_cal} }};
+// [rot(9), R/crop_h, cx_off/crop_h, cy_off/crop_h, c0, c1, c2, c3] = 16 floats, or (LENS_MODEL) the file's
+// own camera model: [rot(9), fx/crop_h, cx_off/crop_h, cy_off/crop_h, fy/crop_h, xi, k1..k4, p1, p2, rim unit] = 21
+#define LENS_MODEL {lens_model}
+#define CAL_N {cal_n}
+__constant float FRONT_CAL[CAL_N] = {{ {front_cal} }};
+__constant float REAR_CAL[CAL_N]  = {{ {rear_cal} }};
 
 // Spatio-temporally smoothed 1D epipolar radial parallax shifts (radians)
 __constant float S_FLOW[N_KEYS * N_BINS] = {{
@@ -619,11 +677,27 @@ inline float4 sample_cubic(__read_only image2d_t img, float2 uv) {{
     return clamp(acc, 0.0f, 1.0f);
 }}
 
+#if LENS_MODEL
+// Offset from the principal point (frame widths) of a ray ``th`` off the axis towards (cx, cy) in the image
+inline float2 lens_offset(__constant float *cal, float cx, float cy, float th) {{
+    float m = sin(th) / (cos(th) + cal[13]);
+    float x = m * cx, y = m * cy, q = m * m;
+    float g = 1.0f + q * (cal[14] + q * (cal[15] + q * (cal[16] + q * cal[17])));
+    return (float2)(cal[9]  * (x * g + 2.0f * cal[18] * x * y + cal[19] * (q + 2.0f * x * x)),
+                    cal[12] * (y * g + cal[18] * (q + 2.0f * y * y) + 2.0f * cal[19] * x * y));
+}}
+#endif
+
 inline float3 project_lens(__constant float *cal, float vx, float vy, float vz, float rad_scale, float d_theta) {{
     float rx = cal[0]*vx + cal[1]*vy + cal[2]*vz;
     float ry = cal[3]*vx + cal[4]*vy + cal[5]*vz;
     float rz = cal[6]*vx + cal[7]*vy + cal[8]*vz;
     float th = clamp(acos(clamp(rz, -1.0f, 1.0f)) * rad_scale + d_theta, 0.0f, 1.7592919f);
+#if LENS_MODEL
+    float inv_n = rsqrt(rx*rx + ry*ry + 1e-12f);
+    float2 off = lens_offset(cal, rx * inv_n, ry * inv_n, th);
+    return (float3)(0.5f + cal[10] + off.x, 0.5f + cal[11] + off.y, length(off) * cal[20]);
+#else
     float ut = th * 0.6366197723675814f;  // theta / (pi/2)
     float rf = ut * (cal[12] + ut * (cal[13] + ut * (cal[14] + ut * cal[15])));
     float rad_n = cal[9] * rf;
@@ -631,6 +705,7 @@ inline float3 project_lens(__constant float *cal, float vx, float vy, float vz, 
     float u = 0.5f + cal[10] + rad_n * (rx * inv_n);
     float v = 0.5f + cal[11] + rad_n * (ry * inv_n);
     return (float3)(u, v, rad_n * 2880.0f);
+#endif
 }}
 
 #if RS_N > 0
@@ -686,13 +761,19 @@ inline float2 clamp_clean_uv(__constant float *cal, float vx, float vy, float vz
     float ry = cal[3]*vx + cal[4]*vy + cal[5]*vz;
     float rz = cal[6]*vx + cal[7]*vy + cal[8]*vz;
     float th = clamp(acos(clamp(rz, -1.0f, 1.0f)) * rad_scale + d_theta, 0.0f, 1.7592919f);
+    float inv_n = rsqrt(rx*rx + ry*ry + 1e-12f);
+#if LENS_MODEL
+    float2 off = lens_offset(cal, rx * inv_n, ry * inv_n, th);
+    off *= min(1.0f, r_clamp / (cal[20] * length(off) + 1e-6f));
+    return clamp((float2)(0.5f + cal[10] + off.x, 0.5f + cal[11] + off.y), 0.004f, 0.996f);
+#else
     float ut = th * 0.6366197723675814f;
     float rf = ut * (cal[12] + ut * (cal[13] + ut * (cal[14] + ut * cal[15])));
     float rad_n = min(cal[9] * rf, r_clamp / 2880.0f);
-    float inv_n = rsqrt(rx*rx + ry*ry + 1e-12f);
     float u = 0.5f + cal[10] + rad_n * (rx * inv_n);
     float v = 0.5f + cal[11] + rad_n * (ry * inv_n);
     return clamp((float2)(u, v), 0.004f, 0.996f);
+#endif
 }}
 
 inline float2 lookup_seam_params(int k0, int k1, float kt, float az) {{
@@ -1781,6 +1862,10 @@ DIVE_PYR_SIZES = ((720, 360), (360, 180), (180, 90))
 def _format_lens_cal(lens, crop_ratio: float) -> str:
     crop_h = lens.ref_h * crop_ratio
     r = lens.rot
+    if lens.model:
+        xi, fx, fy, k1, k2, k3, k4, p1, p2 = lens.model
+        return ", ".join(f"{v:.8f}f" for v in (*r[0], *r[1], *r[2], fx / crop_h, lens.cx_off / crop_h, lens.cy_off / crop_h,
+                                               fy / crop_h, xi, k1, k2, k3, k4, p1, p2, lens.unit))
     vals = (
         r[0][0], r[0][1], r[0][2],
         r[1][0], r[1][1], r[1][2],
@@ -1854,6 +1939,8 @@ def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ra
         mat_rows=",\n".join("  " + ", ".join(f"{v:.8f}f" for v in m) for m in (view_mats or [])),
         feather_rad=math.radians(2.6),
         feather_water=math.radians(3.0),
+        lens_model=1 if front_cal.model else 0,
+        cal_n=21 if front_cal.model else 16,
         front_cal=_format_lens_cal(front_cal, crop_ratio),
         rear_cal=_format_lens_cal(rear_cal, crop_ratio),
         s_flow_rows=",\n".join(s_rows),
@@ -1888,6 +1975,8 @@ def _stitch_opencl_flow(
     gop: int | None = None,
 ) -> Path:
     """GPU OpenCL factory-calibrated optical-flow dual-fisheye stitcher."""
+    if _dive_case_on(dive_case):
+        calib = calib.for_dive()
     with stage_progress(f"solving optical-flow seam ({src.name})", show=not quiet):
         flow = solve_clip_seam_flow(
             info, calib, swap=swap, color_match=color_match,
@@ -2001,6 +2090,17 @@ def _color_range(path: Path) -> str:
     except Exception:
         return "tv"
     return "pc" if ("yuvj" in txt or "pc" in txt.split()) else "tv"
+
+
+@functools.lru_cache(maxsize=64)
+def _ten_bit(path: Path) -> bool:
+    """Whether the first video stream has 10 bits per sample (an X6 records so)."""
+    try:
+        txt = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=pix_fmt",
+                                       "-of", "default=nw=1:nk=1", str(path)], text=True)
+    except Exception:
+        return False
+    return "10" in txt
 
 
 # Underwater blind-band fill (see ``_OPENCL_DIVE_TEMPLATE``)
@@ -2183,6 +2283,7 @@ def dive_filter_graph(
     ``zero_copy`` keeps the decoded lens frames on the GPU (decoder surface -> OpenCL) instead of
     downloading and re-uploading every one of them (~5x less per-frame overhead).
     """
+    calib = calib.for_dive()
     water_segments = [tuple(s) for s in dive.water_segments]
     flow = dive_case_solution(info, water_segments=water_segments)
     front_cal = calib.rear if swap else calib.front
@@ -2372,13 +2473,31 @@ def dive_filter_graph(
 
 def run_gpu_ffmpeg(build, *, stage: str, n_frames: int, fps: float, show: bool) -> None:
     """Run ``build(zero_copy) -> ffmpeg command``: zero-copy first, software frame upload if the
-    driver cannot map its decoder surfaces into OpenCL."""
+    driver cannot map its decoder surfaces into OpenCL, software decoding if the decoder itself fails.
+
+    The GPU decoder turns frames down now and then ("HW busy", two 3840x3840 streams while another
+    program decodes).  ffmpeg drops those frames, delivers later ones in their place and ends without an error: a
+    picture of another moment, or no file.  So on the GPU one frame that does not decode fails the run; the
+    flags do not catch every case, its error output does."""
+    def go(cmd: list, fail_on: tuple[str, ...] = ()) -> None:
+        run_progress(cmd, stage=stage, total_frames=n_frames, total_s=n_frames / fps, show=show, fail_on=fail_on)
+
+    def strict(cmd: list) -> list:
+        return [cmd[0], "-xerror", "-max_error_rate", "0", *cmd[1:]]
+
     try:
-        run_progress(build(True), stage=stage, total_frames=n_frames, total_s=n_frames / fps, show=show)
+        go(strict(build(True)), DECODE_ERRORS)
+        return
     except LookError:
         if show:
             print("  zero-copy GPU decode failed on this driver; retrying with software frame upload")
-        run_progress(build(False), stage=stage, total_frames=n_frames, total_s=n_frames / fps, show=show)
+    try:
+        go(strict(build(False)), DECODE_ERRORS)
+        return
+    except LookError:
+        if show:
+            print("  the GPU decoder failed; decoding in software (slower, same picture)")
+    go(software_decode(build(False)))
 
 
 FLOW_IMG_RANGE = 0.5              # rad covered by the 16-bit codes of a seam data image (kernel: FLOW_IMG_RANGE)
@@ -2405,6 +2524,32 @@ def seam_row_image(shifts: list[float], seams: list[float]) -> tuple[bytes, int,
     return bytes(luma) + bytes(chroma), 2 * n, 4
 
 
+# The last seam solutions: a render that falls back to another way of decoding (run_gpu_ffmpeg) builds its graph
+# again, and solving takes minutes on two 3840x3840 streams.
+_SEAMS: dict = {}
+
+
+def _seam_level_below(flow: SeamFlowSolution) -> SeamFlowSolution:
+    """The seam in the middle of the overlap (90 degrees) straight below the camera.  The solver puts it a degree
+    or two towards the front lens there, out of the way of the stick, and what it then cuts is a line over the
+    ground; in the middle the cross-fade has its full width and less of the stick's handle is seen."""
+    nb = flow.n_bins
+    out = list(flow.seam_delta_rad)
+    for b in range(nb):
+        m = min(1.0, max(0.0, (math.sin((b + 0.5) * 2.0 * math.pi / nb) + 0.84) / 0.12))     # 0 below, 1 elsewhere
+        if m < 1.0:
+            for k in range(flow.n_keys):
+                out[k * nb + b] *= m
+    return replace(flow, seam_delta_rad=out)
+
+
+def _row_level_below(row: tuple[list[float], list[float]]) -> tuple[list[float], list[float]]:
+    """:func:`_seam_level_below` for the seam parameters of one frame."""
+    flow = SeamFlowSolution(n_keys=1, n_bins=len(row[0]), key_step_frames=1.0, shifts_rad=row[0], seam_delta_rad=row[1],
+                            color_gains=[])
+    return row[0], _seam_level_below(flow).seam_delta_rad
+
+
 def flow_filter_graph(
     td: Path,
     src: Path,
@@ -2429,6 +2574,9 @@ def flow_filter_graph(
     seam_row: tuple[list[float], list[float]] | None = None,
     extra_inputs: list[str] | None = None,
     seam_rows: list[tuple[list[float], list[float]]] | None = None,
+    lens_fix: "LensFix | None" = None,
+    steady_blend: bool = False,
+    blend_around: tuple[int, int] = (0, 0),
 ) -> tuple[str, list[str]]:
     """Bare-lens counterpart of :func:`dive_filter_graph`: the factory-calibrated seam-flow stitch
     (1D epipolar parallax, optimal seam, multi-band seam belt) for exactly ``n_frames`` frames
@@ -2447,6 +2595,15 @@ def flow_filter_graph(
     every frame after the first start at once.  ``seam_rows`` does the same for ``n_frames`` frames
     that need not follow each other (the key frames of a stretch, see :func:`look360.shots.sphere_strip`):
     one row per frame, in the order the frames arrive.
+
+    ``lens_fix`` (:class:`look360.lensfix.LensFix`) asks for the corrections of the lens images -- colour
+    matching, flicker, fringes --, for the dense parallax and for 10 bits per sample.
+
+    ``steady_blend`` (plan ``"seam_blend": "steady"``) averages the wide layers of the seam blend over
+    ``BLEND_REACH`` frames on either side, leaves out of them what only one lens sees, and carries the
+    blend in 10 bits (AGENTS.md, item 28).  With ``seam_row`` that takes ``blend_around = (before, after)``: how many
+    frames on either side of the one frame there are to average over (at most ``BLEND_REACH``; ``skip`` has to
+    leave room for them); beyond them the first and the last stand in, as at the ends of a shot.
     """
     if info.kind != "dual2":
         zero_copy = False            # the two lenses have to be cropped out of one frame first
@@ -2454,12 +2611,15 @@ def flow_filter_graph(
     f_k0 = max(0, frame_base - 6)                       # first seam keyframe: a few frames of lead
     fps = Fraction(fps_f).limit_denominator(1001)
     fl_lines: list[str] = []
+    still_blend = steady_blend and seam_row is not None and not seam_rows
     rows_in = list(seam_rows) if seam_rows else ([seam_row] if seam_row is not None else None)
     if rows_in is not None:
         # the frame's seam parameters as data: nothing frame-specific in the kernel text
         n_bins = len(rows_in[0][0])
         flow = SeamFlowSolution(n_keys=1, n_bins=n_bins, key_step_frames=1.0, shifts_rad=[0.0] * n_bins,
                                 seam_delta_rad=[0.0] * n_bins, color_gains=[], rad_scales=[1.0], water_probs=[0.0])
+        if seam_row is not None and steady_blend:
+            rows_in = [_row_level_below(seam_row)] * (blend_around[0] + 1 + blend_around[1])
         blobs = [seam_row_image(r[0], r[1]) for r in rows_in]
         dw, dh = blobs[0][1], blobs[0][2]
         row_path = td / f"seam_row_{os.getpid()}_{threading.get_ident()}.nv12"       # data, not kernel text
@@ -2468,43 +2628,115 @@ def flow_filter_graph(
             raise LookError("seam_row needs extra_inputs for the data image's ffmpeg input")
         extra_inputs += ["-f", "rawvideo", "-pixel_format", "nv12", "-video_size", f"{dw}x{dh}",
                          "-framerate", f"{fps.numerator}/{fps.denominator}", "-i", str(row_path)]
-        fl_lines.append(f"[1:v]settb=expr={fps.denominator}/{fps.numerator},setpts=N,hwupload,split=3[fl0][fl1][fl2]")
+        fl_lines.append(f"[1:v]settb=expr={fps.denominator}/{fps.numerator},setpts=N,hwupload,"
+                        + ("split=6[fl0][fla][flb][fl3][fl4][fl5];[fla]trim=end_frame=1[fl1];[flb]trim=end_frame=1[fl2]" if still_blend
+                           else "split=3[fl0][fl1][fl2]"))
         f_k0 = frame_base
     else:
-        with stage_progress(f"solving optical-flow seam ({src.name})", show=not quiet):
-            flow = solve_clip_seam_flow(
-                info, calib, swap=swap, color_match=True,
-                window=(max(0.0, pts[f_k0] - 0.0005), (frame_base - f_k0 + n_frames + 12) / fps_f),
-            )
-            if seam_steady > 0.0:
+        matched = lens_fix is not None and (lens_fix.match or lens_fix.parallax)
+        joined = lens_fix is not None and lens_fix.parallax
+        st = src.stat()
+        solved = (str(src.resolve()), st.st_size, st.st_mtime_ns, repr(calib), swap, f_k0, frame_base, n_frames, fps_f,
+                  pts[f_k0], matched, joined)
+        flow, look, far = _SEAMS.get(solved, (None, None, None))
+        if flow is None:
+            with stage_progress(f"solving optical-flow seam ({src.name})", show=not quiet):
+                flow = solve_clip_seam_flow(
+                    info, calib, swap=swap, color_match=True,
+                    window=(max(0.0, pts[f_k0] - 0.0005), (frame_base - f_k0 + n_frames + 12) / fps_f),
+                )
+            wet = bool(flow.water_probs) and max(flow.water_probs) > 0.0
+            if wet and lens_fix is not None and lens_fix.match:
+                raise LookError("\"color_match\" is for bare lenses in air")
+            if matched and not wet:                      # "parallax" is on by default: left out in water
+                with stage_progress(f"matching the lenses along the seam ({src.name})", show=not quiet, unit=" frames") as tell:
+                    far = far_shift(src, calib, info.duration, swap=swap)
+                    look = look_along(flow, src, calib, t0=max(0.0, pts[f_k0] - 0.0005), fps=fps_f, swap=swap, progress=tell,
+                                      join=joined, far=far)
+            while len(_SEAMS) >= 2:
+                _SEAMS.pop(next(iter(_SEAMS)), None)
+            _SEAMS[solved] = (flow, look, far)
+        if joined and look is not None:
+            flow = join_flow(flow, look.delta, look.bend, far)
+        if seam_steady > 0.0:
+            with stage_progress(f"holding the seam steady ({src.name})", show=False):
                 flow = steady_seam_flow(flow, fps_f, seam_steady)
     front_cal = calib.rear if swap else calib.front
     rear_cal = calib.front if swap else calib.rear
     rng_main = _color_range(src)
+    deep = lens_fix is not None and lens_fix.bits == 10
+    steady_blend = steady_blend and (rows_in is None or still_blend)
+    if steady_blend and not still_blend:
+        flow = _seam_level_below(flow)
+    head = P010_CL if deep or steady_blend else ""
+    has_fog = fog is not None and any(t is not None for t in fog)
+    # The fog removal and the lens corrections work on full-range lens images: others are widened first
+    widen = (rng_main != "pc" and limited_out and info.kind == "dual2"
+             and (has_fog or (lens_fix is not None and (lens_fix.tone or lens_fix.defringe > 0.0))))
+    full = rng_main == "pc" or widen
+    # 10-bit lens images stay so for a 10-bit clip; the fog kernels and an 8-bit encoder want 8
+    src10 = _ten_bit(src)
+    lens10 = src10 and deep and not has_fog
     cl_path = td / "stitch_flow.cl"
-    cl_path.write_text(_format_flow_cl(
+    text = _format_flow_cl(
         flow, w, front_cal, rear_cal, calib.crop_ratio,
         key_base=float(frame_base - f_k0), view_mats=view_mats, view_curve=view_curve,
-        limited_out=limited_out and rng_main == "pc", rolling=rolling, flow_img=rows_in is not None))
+        limited_out=limited_out and full, rolling=rolling, flow_img=rows_in is not None)
+    if deep:
+        text = _p010_first(text, "stitch_flow")
+    if steady_blend:                     # every layer is read at the seam, not at the pixel's own angle
+        at = "float vc = clamp(v, 0.04f, 0.96f);"
+        assert text.count(at) == 1
+        text = text.replace(at, "float vc = clamp((sp.y - BELT_ANG_MIN) / BELT_ANG_SPAN, 0.04f, 0.96f);") + _OPENCL_MB_RING_SRC
+        # in 8 bits "no difference" (127.5) is stored as 128: a step of one level at the seam, in all three planes
+        text = _p010_first(text, "mb_belt")
+        # straight below: no correction and a cut-off one degree wide in the other blend, a line over the ground
+        for old, new in (("float nad_ok = clamp((sa + 0.90f) / 0.08f, 0.0f, 1.0f);", "float nad_ok = 1.0f;"),
+                         ("if (sin_az < -0.84f && p0.z > nadir_lo)", "if (0)")):
+            assert text.count(old) == 1, old
+            text = text.replace(old, new)
+    cl_path.write_text(head + text)
     down_path = td / "mb_down.cl"
-    down_path.write_text(_OPENCL_MB_DOWN_SRC)
+    down_path.write_text(head + _OPENCL_MB_DOWN_SRC)
     util_path = td / "gpu_util.cl"
     util_path.write_text(_OPENCL_DIVE_PYR_DOWN_SRC)
 
-    window = (f"trim=start_frame={skip}:end_frame={skip + n_frames},"
+    before, after = blend_around if still_blend else (0, 0)
+    window = (f"trim=start_frame={skip - before}:end_frame={skip + n_frames + after},"
               f"settb=expr={fps.denominator}/{fps.numerator},setpts=N")
     if zero_copy:
         up = f"hwmap=derive_device=opencl,program_opencl=source={util_path}:kernel=dive_copy:inputs=1"
+        if src10 and not lens10:
+            up = "scale_vaapi=format=nv12," + up
     else:
-        up = f"scale=in_range={rng_main}:out_range={rng_main},format=nv12,hwupload=derive_device=opencl"
+        up = (f"scale=in_range={rng_main}:out_range={rng_main},format={'p010le' if lens10 else 'nv12'},"
+              "hwupload=derive_device=opencl")
+    if widen:
+        full_path = td / "lens_full.cl"
+        full_path.write_text(P010_CL + LENS_FULL_CL)
+        up += f",program_opencl=source={full_path}:kernel=lens_full:inputs=1"
     lines: list[str] = list(fl_lines)
     fl = ("[fl0]", "[fl1]", "[fl2]") if fl_lines else ("", "", "")
     extra = 1 if fl_lines else 0
+    rate = f"{fps.numerator}/{fps.denominator}"
+    maps = None
+    if lens_fix is not None and lens_fix.tone and rows_in is None:
+        maps = tone_maps(lens_fix, look, calib, n_frames=n_frames, key_base=float(frame_base - f_k0),
+                         key_step=flow.key_step_frames, swap=swap)
+    if deep:
+        lines.append(p010_source("p10s", n_frames, rate))
     if info.kind == "dual2":
         front_s, rear_s = ("1", "0") if swap else ("0", "1")
         for lens, stream in enumerate((front_s, rear_s)):
-            table = fog[int(stream)] if fog and int(stream) < len(fog) and rng_main == "pc" else None
-            if table is None:
+            table = fog[int(stream)] if fog and int(stream) < len(fog) and full else None
+            if maps is not None or (lens_fix is not None and lens_fix.defringe > 0.0):
+                lines.append(f"[0:v:{stream}]{window},{up}[lxin{lens}]")
+                lines += lens_lines(td, lens_fix, lens, f"lxin{lens}", f"lxout{lens}", lens_w=info.width,
+                                    lens_h=info.height, maps=maps[lens] if maps else None, rate=rate, ten=lens10)
+                if table is not None:
+                    lines += fog_graph(td, str(lens), table, info.width, info.height, f"lxout{lens}", f"fgout{lens}")
+                lines.append(f"[{'fgout' if table is not None else 'lxout'}{lens}]split=2[s{lens}a][s{lens}b]")
+            elif table is None:
                 lines.append(f"[0:v:{stream}]{window},{up},split=2[s{lens}a][s{lens}b]")
             else:
                 lines.append(f"[0:v:{stream}]{window},{up}[fgin{lens}]")
@@ -2517,20 +2749,62 @@ def flow_filter_graph(
         lines.append(f"[0:v]{window},split=2[pa][pb]")
         lines.append(f"[pa]{fl},{up},split=2[s0a][s0b]")
         lines.append(f"[pb]{rl},{up},split=2[s1a][s1b]")
-    # Exact GPU 5-level Burt-Adelson multi-band Laplacian pyramid on the pole-free seam belt
-    lines.append(
-        f"[s0a][s1a]{fl[0]}program_opencl=source={cl_path}:kernel=mb_belt:inputs={2 + extra}:size=720x240[mb0];"
-        f"[mb0]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=360x120,split=2[m1a][m1b];"
-        f"[m1a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=180x60,split=2[m2a][m2b];"
-        f"[m2a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=90x30,split=2[m3a][m3b];"
-        f"[m3a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=46x16[m4];"
-        f"[m1b][m2b][m3b][m4]{fl[1]}program_opencl=source={cl_path}:kernel=mb_compose:inputs={4 + extra}:size=720x240[mbc]"
-    )
-    lines.append(f"[s0b][s1b][mbc]{fl[2]}program_opencl=source={cl_path}:kernel=stitch_flow:inputs={3 + extra}:size={w}x{h}")
+    if steady_blend:
+        # the layers are tiny (360x120 and less): they cross to the CPU, where the wide ones are averaged over time
+        def mean(reach: int) -> str:
+            if still_blend:                              # one frame out of the few around it
+                a, b = min(before, reach), min(after, reach)
+                return (f",trim=start_frame={before - a}:end_frame={before + b + 1},setpts=N,"
+                        f"tpad=start={reach - a}:start_mode=clone:stop={reach - b}:stop_mode=clone,tmix=frames={2 * reach + 1},"
+                        f"trim=start_frame={2 * reach}:end_frame={2 * reach + 1},"
+                        f"settb=expr={fps.denominator}/{fps.numerator},setpts=N")
+            return (f",tpad=stop={reach}:stop_mode=clone,tmix=frames={2 * reach + 1},"
+                    f"trim=start_frame={reach}:end_frame={reach + n_frames},"
+                    f"settb=expr={fps.denominator}/{fps.numerator},setpts=N")
+        lines.append(p010_source("p10b", before + n_frames + after, rate))
+        lines.append(f"[p10b][s0a][s1a]{fl[0]}program_opencl=source={cl_path}:kernel=mb_belt:inputs={3 + extra}:size=720x240[mb0];"
+                     f"[mb0]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=360x120,split=4[m1][m2][m3][m4]")
+        same = "scale=in_range=pc:out_range=pc"          # left alone, the luma is squeezed to limited range: a step at the seam
+        for n, size in ((1, None), (2, "180x16"), (3, "90x16"), (4, "46x16")):
+            ring = f"program_opencl=source={cl_path}:kernel=mb_ring:inputs={1 + extra}:size={size}," if size else ""
+            seam = f"[fl{n + 1}]" if size and extra else ""
+            lines.append(f"[m{n}]{seam}{ring}hwdownload,format=p010le,{same},format=yuv420p16le"
+                         f"{mean(BLEND_REACH if size else BLEND_REACH_FINE)},{same},format=p010le,hwupload[c{n}]")
+        lines.append(f"[c1][c2][c3][c4]{fl[1]}program_opencl=source={cl_path}:kernel=mb_compose:inputs={4 + extra}:size=720x240[mbc]")
+        if still_blend:                                  # the stitch itself is for the one frame
+            one = f"trim=start_frame={before}:end_frame={before + 1},setpts=N"
+            lines += [f"[s0b]{one}[s0c]", f"[s1b]{one}[s1c]"]
+    else:
+        # Exact GPU 5-level Burt-Adelson multi-band Laplacian pyramid on the pole-free seam belt
+        lines.append(
+            f"[s0a][s1a]{fl[0]}program_opencl=source={cl_path}:kernel=mb_belt:inputs={2 + extra}:size=720x240[mb0];"
+            f"[mb0]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=360x120,split=2[m1a][m1b];"
+            f"[m1a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=180x60,split=2[m2a][m2b];"
+            f"[m2a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=90x30,split=2[m3a][m3b];"
+            f"[m3a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=46x16[m4];"
+            f"[m1b][m2b][m3b][m4]{fl[1]}program_opencl=source={cl_path}:kernel=mb_compose:inputs={4 + extra}:size=720x240[mbc]"
+        )
+    s_in = "[s0c][s1c]" if still_blend else "[s0b][s1b]"
+    lines.append(f"{'[p10s]' if deep else ''}{s_in}[mbc]{fl[2]}program_opencl=source={cl_path}:kernel=stitch_flow"
+                 f":inputs={3 + extra + (1 if deep else 0)}:size={w}x{h}")
     in_opts = ["-hwaccel", "vaapi", "-hwaccel_device", "va"]
     if zero_copy:
         in_opts += ["-hwaccel_output_format", "vaapi", "-extra_hw_frames", "16"]
     return ";".join(lines), in_opts
+
+
+def _p010_first(text: str, kernel: str) -> str:
+    """The kernel with one more picture in front of its inputs: ``program_opencl`` writes the format of its
+    first input, so a P010 one there (:func:`p010_source`) makes the result 10 bit."""
+    a, b = text.split(f"__kernel void {kernel}(", 1)
+    return a + f"__kernel void {kernel}(" + b.replace("__read_only image2d_t", "__read_only image2d_t p10h, __read_only image2d_t", 1)
+
+
+def p010_source(label: str, n_frames: int, rate: str) -> str:
+    """A tiny black P010 stream of exactly ``n_frames`` frames (one that is shorter ends the output early)."""
+    num, den = rate.split("/")
+    return (f"color=c=black:s=16x16:r={rate},trim=end_frame={n_frames},settb=expr={den}/{num},setpts=N,"
+            f"format=p010le,hwupload[{label}]")
 
 
 def _stitch_opencl_dive(

@@ -79,11 +79,49 @@ look360 render plans/<clip>.json --join film.mp4          # and one film of all 
 look360 render plans/<clip>.json --cut 12.5-20 --cut 1:02-1:30   # without these stretches of the clip
 ```
 
+## Trim a camera file
+
+Keep part of a recording as a new, editable `.insv`. The matching `.lrv` follows it
+unless you pass `--no-lrv`. Both files keep the same picture times, lens calibration,
+gyro, accelerometer and exposure data. Originals are never overwritten.
+
+```bash
+look360 trim recording.insv --start 1:20 --end 1:35 -o run.insv
+look360 trim recording.insv --start 42 --duration 12 --keyframe
+look360 insv trim recording.insv -o aligned.insv
+```
+
+Times are seconds or `H:MM:SS.s`, rounded to the nearest frame. The end is
+exclusive. Keep at least two frames. Omit `-o` to append `-trim` to the name.
+
+- **For a fast cut**, use `--keyframe`. The start moves back to the previous
+  keyframe when necessary. The command prints the actual interval.
+- **For an exact start**, leave that option off. A cut on a keyframe copies the
+  X4 lens streams. Between keyframes, lossless HEVC encoding of the selected
+  frames preserves every decoded pixel but can take much longer and use much
+  more space. A shorter cut re-encodes sound as AAC and can re-encode the
+  preview as H.264.
+- **To make an already trimmed clip self-contained**, omit both time bounds. The command
+  keeps the existing video and audio bytes and rebuilds the sensor records.
+  This works for a continuous trim with a verified original time map. If the
+  map is missing and the clocks disagree, trim the original recording instead.
+
+Some trimmed clips keep the entire recording's gyro history. You can open
+them directly. The editor and renderer read the embedded time map (record
+`0x80`) to find each picture's original exposure time. The trim command
+requires a continuous run of source frames so it can copy the corresponding
+sensor records.
+
+Tested with X4 and X4 Air dual-stream camera files. The output is for look360.
+It omits the camera's cached thumbnails, which could show discarded footage.
+Compatibility with other editors has not been verified.
+
 ## The editor
 
 Drag the picture to aim the camera. While the video plays, dragging steers and the
 path is recorded as keyframes. A paused frame is shown at the camera's full
-resolution, stitched on the spot with the shot's fog removal and seam setting.
+resolution, stitched on the spot with the shot's fog removal and seam setting; a few
+seconds later its fine seam and steady blend are in it too.
 
 The side panel has **Save** at the top and **Render** at the bottom, both always
 visible, and tabs in between:
@@ -126,8 +164,9 @@ as "Camera holder".
 
 ![The HDR look and its controls](docs/color.jpg)
 
-**Corrections.** Per shot: lens-fog removal, rolling shutter, a steady seam,
-clean-up, fades.
+**Corrections.** Per shot: lens-fog removal, rolling shutter, a steady seam, the fine
+seam and the steady blend (both on unless switched off), lens colours, purple fringes,
+lamp flicker, clean-up, fades.
 
 **Info.** What the camera file says about itself: when it was recorded, its length,
 camera and firmware, and which files of the project belong to it.
@@ -176,7 +215,13 @@ written by hand or by a program:
 | `defog` | plan, shot | measure and remove the grey veil of a fogged or smeared lens |
 | `rolling_shutter` | plan, shot | stabilise every sensor row with the rotation of its own moment |
 | `seam_steady` | plan, shot | `"static"` holds the seam still when something close sits on it |
-| `denoise`, `fade` | plan, shot | clean-up for narrow views; fade in and out, in seconds |
+| `seam_blend` | plan, shot | `"steady"` (default): no line and no faint clouds of colour at the seam on snow, sand or plain sky; `"frame"`: the older blend |
+| `parallax` | plan, shot | on unless `false`: solves the seam and the parallax together, so that things close to the camera run on across the join; `false` renders faster, with the older seam |
+| `color_match` | plan, shot | bring the two lenses to one brightness and colour |
+| `defringe` | plan, shot | take the violet out of fringes beside burnt-out areas (`true`, or a strength from 0 to 1) |
+| `deflicker` | plan, shot | take out the flicker of lamps on 50 / 60 Hz mains |
+| `denoise`, `fade` | plan, shot | clean-up, `"auto"` (as strong as the shot's noise asks for) or a number; fade in and out, in seconds |
+| `bits` | plan, shot | `10` renders HEVC with 10 bits per sample |
 | `dive_case`, `water` | plan | dive-case footage and the time spans spent under water |
 | `objects` | plan | named directions over time, for the editor's Objects tab |
 
@@ -193,7 +238,8 @@ wide view (`"curve": 1`, fov 130 to 150) enlarges it about 1.5 times and stays c
 | --- | --- |
 | `probe PATH` | list clips, their layout and length |
 | `edit PLAN.json`, `edit CLIP.insv`, `edit PHOTO.insp` or `edit FOLDER` | the web editor: a clip, a photo, or everything in a folder |
-| `render PLAN.json` | render every shot of a plan (`--join`, `--cut`, `--keep`, `--look`, `--grade`, `--defog`, `--denoise`, `--aspect 9:16`) |
+| `render PLAN.json` | render every shot of a plan (`--join`, `--cut`, `--keep`, `--look`, `--grade`, `--defog`, `--denoise`, `--parallax`, `--color-match`, `--defringe`, `--deflicker`, `--bits 10`, `--enhance`, `--aspect 9:16`) |
+| `enhance PLAN.json` | set the picture controls of every shot from what it looks like (`-n` only prints them) |
 | `frame PLAN.json --t 12.3 -o PIC.jpg` | one frame of a plan as a picture, as a render shows it (JPEG or PNG) |
 | `sheet FILE -o OUT` | contact sheets: times down, directions across, labelled |
 | `view FILE -o PNG` | one flat still at a time, yaw, pitch and fov |
@@ -228,8 +274,12 @@ executes it.
 - Photos: the 5888x2944 `.insp` of the X4. Their pictures are drawn by the editor page
   (what you see is what is saved); they get the look, not sharpening or the video
   corrections, and `look360 render` does not take a photo's plan.
-- The preview shows framing, motion and the look. Sharpening, rolling-shutter
-  correction, clean-up and fades only appear in a render.
+- The preview shows framing, motion and the look. The fine seam and the steady blend
+  show in a paused frame, not while the video plays. Sharpening, rolling-shutter
+  correction, lens colours, fringes, flicker, clean-up and fades only appear in a render.
+- The camera records 8 bits; a 10-bit render keeps what blending and grading make of
+  them, it does not add what was not recorded. Flicker removal was only tested with
+  flicker put into clips: none of the test footage was shot under such lamps.
 - Object suggestions know people, animals and vehicles, and scenery that stands
   apart from what is around it as one shape (a sea stack against the sea; not a
   peak among peaks or a house among houses). For anything else there is

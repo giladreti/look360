@@ -23,10 +23,12 @@ from __future__ import annotations
 import json
 import math
 import struct
+import subprocess
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
-from .calib import parse_insv_calibration
+from .calib import DEFAULT_CROP_RATIO, parse_insv_calibration
 from .gyro import INSV_MAGIC
 from .media import inspect
 from .shots import sphere_still
@@ -34,6 +36,7 @@ from .util import VAAPI_DEV, LookError, has_opencl, has_vaapi, run
 
 PHOTO_SIZE = (5888, 2944)       # the photos this was measured on (X4)
 LENS = 2880                     # the video's lens frame inside a photo's lens square
+MAX_LENS = 3840                 # larger lens squares (72 MP photos) are scaled down to this
 CLIP_FRAMES = 12                # identical frames of the lens clip: enough for the seam solver's window
 
 
@@ -102,28 +105,35 @@ def photo_sphere(insp: Path, out: Path, *, kernel_dir: Path | None = None) -> Pa
     """The photo as one stitched sphere (equirect JPEG, 5760x2880, camera coordinates)."""
     insp = Path(insp)
     info = inspect(insp, kind="dfisheye")
-    if (info.width, info.height) != PHOTO_SIZE:
-        raise LookError(f"{insp.name}: {info.width}x{info.height} is a photo size the stitch has not been "
-                        f"measured for (only {PHOTO_SIZE[0]}x{PHOTO_SIZE[1]})")
     calib = parse_insv_calibration(insp)
     if calib is None:
         raise LookError(f"{insp.name}: no factory lens calibration in the photo")
+    half = info.width // 2
+    if calib.front.model and info.height == half:       # the file says itself which part of the sensor it holds
+        edge, size = 0, half
+    elif (info.width, info.height) == PHOTO_SIZE:
+        calib = replace(calib, crop_ratio=DEFAULT_CROP_RATIO)
+        edge, size = (info.height - LENS) // 2, LENS
+    else:
+        raise LookError(f"{insp.name}: {info.width}x{info.height} is a photo size the stitch has not been "
+                        f"measured for (only {PHOTO_SIZE[0]}x{PHOTO_SIZE[1]})")
     if not (has_vaapi() and has_opencl()):
         raise LookError("photos are stitched on the GPU (VAAPI + OpenCL), which this machine does not offer")
-    half, edge = info.width // 2, (info.height - LENS) // 2
+    lens = min(size, MAX_LENS)
+    fit = f",scale={lens}:{lens}:flags=lanczos" if lens != size else ""
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="look360_photo_") as td:
         clip = Path(td) / "lenses.mp4"
         # the JPEG is BT.601 full range, the camera's video BT.709 full range
         graph = (f"[0:v]scale=in_color_matrix=bt601:in_range=pc:out_color_matrix=bt709:out_range=pc,format=nv12,"
                  f"loop=loop={CLIP_FRAMES - 1}:size=1:start=0,setpts=N/30/TB,split=2[a][b];"
-                 f"[a]crop={LENS}:{LENS}:{half + edge}:{edge},hwupload[f];[b]crop={LENS}:{LENS}:{edge}:{edge},hwupload[r]")
+                 f"[a]crop={size}:{size}:{half + edge}:{edge}{fit},hwupload[f];[b]crop={size}:{size}:{edge}:{edge}{fit},hwupload[r]")
         run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-vaapi_device", VAAPI_DEV, "-i", insp,
              "-filter_complex", graph, "-map", "[f]", "-map", "[r]", "-r", "30", "-c:v", "hevc_vaapi", "-qp", "8",
              "-color_range", "pc", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
              "-tag:v", "hvc1", clip])
         tmp = out.with_name(out.stem + ".part.jpg")
-        sphere_still(clip, (CLIP_FRAMES // 2) / 30.0, tmp, quality=2, calib=calib, kernel_dir=kernel_dir)
+        sphere_still(clip, (CLIP_FRAMES // 2) / 30.0, tmp, width=5760, quality=2, calib=calib, kernel_dir=kernel_dir)
         tmp.replace(out)
     return out
 
@@ -327,6 +337,21 @@ class PhotoEditor:
         out.write_bytes(data)
         return out
 
+    def enhance(self, data: bytes) -> dict:
+        """The picture controls auto enhance would set for a view, from the page's plain picture of it (a JPEG)."""
+        import numpy as np
+
+        from .enhance import auto_grade
+        if data[:2] != b"\xff\xd8":
+            raise LookError("not a picture")
+        w, h = 192, 108
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-f", "mjpeg", "-i", "-", "-vf",
+                              f"scale={w}:{h}:flags=area:out_color_matrix=bt709:out_range=full,format=yuv444p",
+                              "-frames:v", "1", "-f", "rawvideo", "-"], input=data, capture_output=True).stdout
+        if len(raw) != w * h * 3:
+            raise LookError("the picture could not be read")
+        return auto_grade(np.frombuffer(raw, np.uint8).reshape(3, h, w).transpose(1, 2, 0)[None] / 255.0)
+
     def sphere_file(self, width: int | None = None) -> Path:
         """The stitched sphere, or a smaller copy for a graphics card that cannot hold it."""
         if not width or width >= 5760:
@@ -404,6 +429,7 @@ button:disabled{opacity:.5;cursor:default}
   <div class="sl"><label for="roll" title="Turn the picture about its centre. The photo is level by the camera's own sense of down.">Roll</label><input type="range" id="roll" min="-45" max="45" step="0.1"><span id="rolln"></span></div>
   <h3>Look <span id="lookstate" class="dim" style="text-transform:none;letter-spacing:0"></span></h3>
   <div class="row" id="looks"></div>
+  <div class="row"><button id="enh" title="Sets the controls below from what this view looks like: light, contrast, colour. They are ordinary settings afterwards.">Auto enhance</button><span id="enhstat" class="dim"></span></div>
   <div id="grade"></div>
   <details id="infobox" style="margin-top:12px"><summary style="cursor:pointer;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)">Info</summary><div id="info" class="dim">...</div></details>
   <div class="dim" style="margin-top:12px">Drag the picture to aim, turn the wheel to change the field of view. The photo is stitched as a video frame is and levelled by the camera's sense of down. A picture is drawn by this page, at the size chosen below, exactly as shown here; it has no sharpening.</div>
@@ -493,7 +519,7 @@ function prepare(v) {
   }
   gl.uniform4f(uni.GA, g.black, g.white, Math.pow(2, -g.brightness) / Math.max(0.1, g.gamma), g.contrast);
   gl.uniform4f(uni.GB, g.saturation, (-g.warmth + 0.5 * g.tint) / 224, (0.8 * g.warmth + 0.5 * g.tint) / 224, lowOn ? g.clarity : 0);
-  gl.uniform4f(uni.GC, g.shadows, g.highlights, toneOn && lowOn ? 1 : 0, 1);
+  gl.uniform4f(uni.GC, g.shadows, g.highlights, toneOn && lowOn ? 1 : 0, 1); gl.uniform2f(uni.GD, g.vibrance, 0.12 * g.blackpoint);
   gl.uniform1f(uni.MODE, 0);
 }
 function fitCanvas() {
@@ -547,6 +573,17 @@ async function savePictures(list) {
   } catch (e) { $('jstat').textContent = 'Not saved: ' + e.message; }
   busy = false; $('shot').disabled = $('shotall').disabled = false; need = true;
 }
+$('enh').onclick = async () => {
+  if (busy || !loaded) return; const v = view(); $('enh').disabled = true; busy = true; $('enhstat').textContent = 'looking at the view ...';
+  try {
+    const blob = await picture({...v, grade: {...S.looks.original.values}}, S.aspect >= 1 ? 480 : Math.round(480 * S.aspect), S.aspect >= 1 ? Math.round(480 / S.aspect) : 480);
+    const r = await fetch('/api/enhance', {method: 'POST', headers: {'Content-Type': 'image/jpeg', 'X-Look360': '1'}, body: blob}), j = await r.json();
+    if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+    v.grade = {...S.looks[v.look || 'original'].values, ...j.grade}; changed();
+    $('enhstat').textContent = Object.keys(j.grade).length ? 'set for this view' : 'nothing to change in this view';
+  } catch (e) { $('enhstat').textContent = 'not possible: ' + e.message; }
+  finally { busy = false; need = true; $('enh').disabled = false; }
+};
 $('shot').onclick = () => savePictures([view()]); $('shotall').onclick = () => savePictures(views);
 // ---- aiming
 let drag = null;
@@ -663,7 +700,7 @@ async function start() {
   views.forEach(v => { v.roll = v.roll || 0; });
   $('title').textContent = 'Photo: ' + S.name; $('lib').style.display = S.library ? '' : 'none';
   if (!gl) { say('WebGL is not available in this browser: no picture.', 60000); return; }
-  [prog, uni] = mkProg(FS, ['T', 'LOW', 'TON', 'M', 'CF', 'HW', 'D', 'G', 'MODE', 'LSZ', 'GA', 'GB', 'GC']);
+  [prog, uni] = mkProg(FS, ['T', 'LOW', 'TON', 'M', 'CF', 'HW', 'D', 'G', 'MODE', 'LSZ', 'GA', 'GB', 'GC', 'GD']);
   [progDn, uniDn] = mkProg(FS_DN, ['A', 'SSZ']); [progTone, uniTone] = mkProg(FS_TONE, ['LOW', 'WIDE', 'WSZ', 'P', 'SH']);
   const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
   gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);

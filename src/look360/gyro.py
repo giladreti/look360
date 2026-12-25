@@ -23,6 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .insv import directory, record, timing
 from .media import resolve_card_path
 from .util import ffprobe, run
 
@@ -251,68 +252,48 @@ def _parse_r101_imu_meta(r101: bytes) -> tuple[int | None, float | None, float |
     return first_frame_ts, gyro_scale, rolling_ms
 
 
+def imu_window(samples: np.ndarray, first: int, last: int) -> np.ndarray:
+    """Keep gyro readings for these exposures, including both ends of the sensor readout."""
+    lo, hi = np.searchsorted(samples["ts"], [max(0, first - 25000), last + 25000])
+    return samples[lo:hi]
+
+
 def parse_insv_imu(insv_path: Path) -> ImuTrack | None:
     """Read Record ``0x0003`` (1000 Hz IMU), ``0x0004`` (frame timestamps), and ``0x0101`` sync metadata."""
     path = Path(insv_path)
     if not path.is_file():
         return None
-    r101: bytes = b""
     try:
-        sz = path.stat().st_size
-        if sz < 128:
-            return None
         with path.open("rb") as f:
-            f.seek(sz - 72)
-            footer = f.read(72)
-            if len(footer) != 72 or footer[40:72] != INSV_MAGIC:
+            records = directory(f, path.stat().st_size)
+            if 3 not in records or 4 not in records:
                 return None
-            extra_size = struct.unpack("<I", footer[32:36])[0]
-            if extra_size < 78 or extra_size > sz:
-                return None
-            start_meta = sz - extra_size
-
-            # v3 directory header immediately before the 72-byte footer
-            f.seek(sz - 78)
-            rec_id, rec_len = struct.unpack("<HI", f.read(6))
-            if rec_id != 0 or rec_len < 10 or rec_len > extra_size - 78:
-                return None
-            f.seek(sz - 78 - rec_len)
-            tbl = f.read(rec_len)
-            records: dict[int, tuple[int, int]] = {}
-            for off in range(0, len(tbl) - 9, 10):
-                rid, rlen, roff = struct.unpack("<HII", tbl[off:off + 10])
-                records[rid] = (rlen, roff)
-
-            if 0x0003 not in records or 0x0004 not in records:
-                return None
-            r3_len, r3_off = records[0x0003]
-            r4_len, r4_off = records[0x0004]
-            if r3_len < 20 or r4_len < 16:
-                return None
-            if r3_off + r3_len > extra_size or r4_off + r4_len > extra_size:
-                return None
-
-            f.seek(start_meta + r3_off)
-            r3 = f.read(r3_len)
-            f.seek(start_meta + r4_off)
-            r4 = f.read(r4_len)
-            if 0x0101 in records:
-                r101_len, r101_off = records[0x0101]
-                if 0 < r101_len <= extra_size and r101_off + r101_len <= extra_size:
-                    f.seek(start_meta + r101_off)
-                    r101 = f.read(r101_len)
-    except OSError:
+            r3 = record(f, records, 3)
+            r4 = record(f, records, 4) if 0x80 not in records else b""
+            r101 = record(f, records, 0x0101)
+    except (OSError, struct.error):
         return None
 
     n_imu = len(r3) // 20
-    n_frm = len(r4) // 16
-    if n_imu < 10 or n_frm < 2:
+    if n_imu < 10:
         return None
 
     samples = np.frombuffer(r3, dtype=IMU_SAMPLE, count=n_imu)
-    # Record 0x0004: 16 bytes a frame, its time first (``<Qd``)
-    frame_ts = tuple(np.frombuffer(r4, dtype=[("ts", "<u8"), ("x", "<f8")], count=n_frm)["ts"].tolist())
     first_frame_ts, gyro_scale, rolling_ms = _parse_r101_imu_meta(r101) if r101 else (None, None, None)
+    if 0x80 in records:
+        # Both the orientation solver and rolling shutter use this picture clock.
+        # Never fall back to the beginning of the take on an unreadable edit map.
+        frame_ts = timing(path).mapped_ts
+        if not frame_ts:
+            return None
+        first_frame_ts = frame_ts[0]
+        samples = imu_window(samples, frame_ts[0], frame_ts[-1])
+        if len(samples) < 10:
+            return None
+    else:
+        if len(r4) < 32:
+            return None
+        frame_ts = tuple(np.frombuffer(r4, "<u8", count=len(r4) // 16 * 2)[::2].tolist())
     return ImuTrack(
         insv_path=path,
         samples=samples,
@@ -399,6 +380,21 @@ def _accel_frames(frm_ts: list[int], ts: list[int], acc: tuple[list[int], list[i
                 mean = m1 / cnt
                 spread[f] = math.sqrt(max(0.0, m2 / cnt - mean * mean)) / mean if mean > 0.0 else 1.0
     return ups, mags, spread
+
+
+SHAKEN_MAG = 1.5 * 1024.0        # median accelerometer reading (1 g = 1024) from which a camera counts as shaken hard
+
+
+def _mean_up(r_all: list[Mat3], frm_ts: list[int], ts: list[int], acc: np.ndarray, lag: int) -> Vec3 | None:
+    """The up direction in the t=0 frame from the mean of *all* readings, each turned back by its frame's
+    rotation.  For a camera on a motorbike: single readings are several g of vibration there, and keeping those of
+    about the median length keeps vibration only (38 degrees off on such a clip); it averages out over all."""
+    f = np.clip(np.searchsorted(np.asarray(frm_ts) + lag, np.asarray(ts)), 0, len(r_all) - 1)
+    r = np.asarray(r_all)[f]
+    u = np.stack([acc[:, 2], -acc[:, 0], acc[:, 1]], 1).astype(np.float64)
+    w = np.einsum("nji,nj->ni", r, u).mean(0)
+    n = float(np.linalg.norm(w))
+    return (float(w[0]) / n, float(w[1]) / n, float(w[2]) / n) if n > 1.0 else None
 
 
 def _slow_up_reference(r_c: list[Mat3], frm_ts: list[int], accel: tuple) -> list[Vec3] | None:
@@ -559,6 +555,7 @@ def _frame_clock(track: ImuTrack, lag_us: int | None, scale_g: float | None) -> 
 RS_SAMPLES = 5
 RS_SIGN = 1.0
 RS_OFFSET_MS = 1.0
+RS_OFFSET_BY_CAMERA = {"Insta360 X6": -1.5}      # measured like the X4's, on one calm indoor clip (19.52 ms readout)
 RS_AXIS = 0
 RS_REAR_FLIP = False
 
@@ -711,7 +708,7 @@ def _gyro_steps(samples: np.ndarray, scale: float):
 # Read back they take 15 ms and are the same numbers bit for bit (float64).  A file that changes
 # (its size or time: `look360 metadata set date`) is solved again; the old entry is left behind.
 # Bump TRACK_VERSION whenever a change here alters a single bit of the result.
-TRACK_VERSION = 1
+TRACK_VERSION = 4
 
 
 def _track_file(resolved_path: str, size: int, mtime_ns: int, lag_us: int | None, scale_g: float | None,
@@ -861,6 +858,8 @@ def _solve_flowstate(
         sum(u[1] for u in inliers),
         sum(u[2] for u in inliers),
     ))
+    if med_mag > SHAKEN_MAG:
+        u_up = _mean_up(r_all, frm_ts, ts, acc, eff_lag) or u_up
     if u_up == (0.0, 0.0, 0.0):
         return tuple(r_all)
 

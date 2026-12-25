@@ -41,7 +41,7 @@ from pathlib import Path
 
 from .gyro import (
     RS_AXIS,
-    RS_OFFSET_MS,
+    RS_OFFSET_BY_CAMERA, RS_OFFSET_MS,
     RS_REAR_FLIP,
     RS_SAMPLES,
     RS_SIGN,
@@ -58,11 +58,12 @@ from .gyro import (
     video_frame_index,
     world_to_v360,
 )
-from .calib import _dive_case_on, parse_insv_calibration
+from .calib import _dive_case_on, parse_insv_calibration, seam_base
 from .media import MediaInfo, inspect
 from .fog import estimate_fog_tables
-from .mctf import Finish, mctf_graph
-from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC, DEFAULT_DIVE_WATER_FOV,
+from .lensfix import LensFix, denoise_strength, measure_flicker, measure_noise
+from .mctf import Finish, denoise_value, mctf_graph
+from .stitch import (BLEND_REACH, DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC, DEFAULT_DIVE_WATER_FOV,
                      DiveSpec, RollingShutter, _color_range, dive_fill_taps, dive_filter_graph, encoder,
                      flow_filter_graph, run_gpu_ffmpeg, stitch_one, v_fov, view_half_width)
 from .util import (
@@ -914,6 +915,32 @@ def _sound_chain(src: str, spans: list[tuple[float, float, int, float | None]]) 
     return chain + ";" + "".join(f"[ar{i}]" for i in range(len(spans))) + f"concat=n={len(spans)}:v=0:a=1[ao]"
 
 
+def _lens_fix(insv: Path, info: MediaInfo, calib, finish: Finish | None, dive, rotations, pts, f_start: int, n_out: int,
+              seek_t: float, skip: int, show: bool) -> LensFix | None:
+    """The corrections a shot asks for on its lens images (:mod:`look360.lensfix`), or ``None``."""
+    if finish is None or not (finish.color_match or finish.parallax or finish.defringe > 0.0 or finish.deflicker
+                              or finish.bits == 10):
+        return None
+    wanted = [n for n, on in (("color_match", finish.color_match), ("parallax", finish.parallax and finish.parallax_asked),
+                              ("defringe", finish.defringe > 0.0), ("deflicker", finish.deflicker)) if on]
+    if dive is not None or info.kind != "dual2":
+        if dive is not None and finish.bits == 10:
+            raise LookError("\"bits\": 10 is for bare-lens renders; the dive-case stitch is 8 bit")
+        if wanted and show:
+            print(f"  {', '.join(wanted)}: only for bare lenses with a stream each, left out here")
+        return LensFix(bits=finish.bits)
+    fix = LensFix(match=finish.color_match, parallax=finish.parallax, defringe=finish.defringe, bits=finish.bits)
+    if finish.deflicker:
+        track = parse_insv_imu(insv)
+        ms = track.rolling_shutter_ms if track else None
+        with stage_progress(f"measuring flicker ({insv.name})", show=show, unit=" frames") as tell:
+            fix.flicker, rms = measure_flicker(insv, calib, rotations, f_start, n_out, t0=seek_t, fps=info.fps or 30.0,
+                                               lead=skip, progress=tell, **({"readout": ms / 1000.0} if ms else {}))
+        if show:
+            print(f"  flicker: {100 * (2 ** rms - 1):.1f}% of the brightness" + ("" if fix.flicker else ", nothing to take out"))
+    return fix
+
+
 def _reframe_direct(
     insv: Path,
     shot: Shot,
@@ -949,12 +976,19 @@ def _reframe_direct(
     taps = dive_fill_taps(insv, info, temporal=temporal_fill, quiet=not show_progress) if dive else ()
     # decode from the keyframe that still leaves the earliest temporal tap decodable
     seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f_start, lead=-min(taps + (0,)))
-    tail, codec = encoder(chosen_enc, crf)
+    deep = finish is not None and finish.bits == 10
+    tail, codec = encoder(chosen_enc, crf, bits=10 if deep else 8)
     mats = _view_matrices(world_kfs, pts, rotations, f_start, f_end, shot.easing, shot.curve, shot.curves)
     fin = finish if finish is not None and finish.picture else None
     if shot.curves and fin is not None and fin.denoise > 0:
         raise LookError(f"shot '{shot.name}': the clean-up pass (\"denoise\") needs one plain projection for the "
                         "whole shot; this shot changes its flattening between keyframes")
+    if fin is not None and fin.guided and fin.denoise > 0:
+        # "auto": as strong as this shot's noise asks for ("denoise_strength" scales it)
+        noise = measure_noise(insv, [shot.start + (shot.end - shot.start) * q for q in (0.15, 0.5, 0.85)])
+        fin = dataclasses.replace(fin, strength=fin.strength * denoise_strength(noise))
+        if show_progress:
+            print(f"  noise: {noise:.1f} levels of 255 -> clean-up at strength {fin.strength:.2f}")
     # with a clean-up pass the shot is stitched at the lens' native scale and enlarged afterwards
     ww, wh = fin.work_size(w, h) if fin else (w, h)
     rolling = None
@@ -966,7 +1000,8 @@ def _reframe_direct(
             sign = float(os.environ.get("LOOK360_RS_SIGN", RS_SIGN))
             rs_rows = rolling_shutter_vectors(
                 insv, f_start, f_end, readout_s=sign * ms / 1000.0,
-                offset_s=float(os.environ.get("LOOK360_RS_OFFSET_MS", RS_OFFSET_MS)) / 1000.0, n=RS_SAMPLES,
+                offset_s=float(os.environ.get("LOOK360_RS_OFFSET_MS",
+                                              RS_OFFSET_BY_CAMERA.get(getattr(calib, "camera", ""), RS_OFFSET_MS))) / 1000.0, n=RS_SAMPLES,
                 track=track)                            # read above: not parsed a second time
             if rs_rows:
                 rolling = RollingShutter(
@@ -989,6 +1024,7 @@ def _reframe_direct(
                                     if found else "none found"))
         if not any(t is not None for t in fog):
             fog = None
+    lens_fix = _lens_fix(insv, info, calib, finish, dive, rotations, pts, f_start, n_out, seek_t, skip, show_progress)
     fps_q = Fraction(info.fps or 30.0).limit_denominator(1001)
     # speed: every frame of the shot is stitched and finished as usual (so the clean-up pass still sees
     # true neighbours in time); frames are skipped / repeated after the last GPU stage, by reference
@@ -1021,7 +1057,8 @@ def _reframe_direct(
                     frame_base=f_start, skip=skip, view_mats=mats, view_curve=shot.curve, fog=fog,
                     seam_steady=finish.seam_steady if finish is not None else 0.0,
                     rolling=rolling,
-                    limited_out=True, zero_copy=zero_copy, quiet=not show_progress,
+                    limited_out=True, zero_copy=zero_copy, quiet=not show_progress, lens_fix=lens_fix,
+                    steady_blend=finish is not None and finish.seam_blend,
                 )
             if fin:
                 node = ";".join([f"{node}[st]"] + mctf_graph(
@@ -1035,7 +1072,7 @@ def _reframe_direct(
             if chosen_enc in ("vaapi", "h264_vaapi"):
                 v_chain = f"{node},hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=16{retime}[o]"
             else:
-                v_chain = f"{node},hwdownload,format=nv12{tail}{retime}[o]"
+                v_chain = f"{node},hwdownload,format={'p010le' if deep else 'nv12'}{tail}{retime}[o]"
             cmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-init_hw_device", f"vaapi=va:{VAAPI_DEV}",
@@ -1686,7 +1723,7 @@ def sphere_size(insv: Path) -> tuple[int, int]:
 def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, quality: int = 3,
                  matrix: str = "bt601", seam_row: tuple[list[float], list[float]] | None = None,
                  fog: list | None = None, gpu_jpeg: bool = False, kernel_dir: Path | None = None,
-                 calib=None) -> Path:
+                 calib=None, blend_span: tuple[int, int] | None = None) -> Path:
     """One frame of the stitched sphere (equirect) straight from a bare-lens camera file, as a
     JPEG: the frame nearest ``t`` through the factory-calibrated seam-flow stitch of a direct
     render, at the lenses' full resolution unless ``width`` asks for less.
@@ -1701,6 +1738,9 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
     :func:`look360.fog.estimate_fog_tables`) takes the veil off the lenses first, as a render with
     ``"defog"`` does.
 
+    ``blend_span`` (first and last frame of the shot, with ``seam_row``) blends the lenses as a render with
+    ``"seam_blend": "steady"`` does, averaged over the frames of the shot around this one.
+
     ``matrix="bt709"`` leaves the picture in the camera's own YCbCr matrix instead of converting
     it to the one a JPEG is read with (for a reader that undoes that itself).  ``gpu_jpeg`` also
     encodes the JPEG on the GPU (VAAPI; full-range lenses only), which always leaves that matrix."""
@@ -1713,7 +1753,11 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
     if len(pts) < 2:
         raise LookError(f"{insv.name}: cannot read video frame timestamps")
     f = min(len(pts) - 1, _nearest_frame(pts, t))
-    seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f, lead=0)
+    around = (0, 0)
+    if blend_span is not None and seam_row is not None:
+        around = (min(BLEND_REACH, max(0, f - max(0, blend_span[0]))),
+                  min(BLEND_REACH, max(0, min(len(pts) - 1, blend_span[1]) - f)))
+    seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f, lead=around[0])
     full_w, _ = sphere_size(insv)
     w = full_w if not width else max(1024, min(full_w, even(width)))
     h = even(w // 2)
@@ -1733,7 +1777,8 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
             extra: list[str] = []
             node, in_opts = flow_filter_graph(td, insv, info, calib, w=w, h=h, n_frames=1, pts=pts,
                                               frame_base=f, skip=skip, fog=fog, zero_copy=zero_copy, quiet=True,
-                                              seam_row=seam_row, extra_inputs=extra if seam_row is not None else None)
+                                              seam_row=seam_row, extra_inputs=extra if seam_row is not None else None,
+                                              steady_blend=blend_span is not None, blend_around=around)
             cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                    "-init_hw_device", f"vaapi=va:{VAAPI_DEV}", "-init_hw_device", "opencl=ocl@va",
                    "-filter_hw_device", "ocl"] + in_opts
@@ -1783,7 +1828,8 @@ def sphere_strip(insv: Path, t0: float, t1: float, out_dir: Path, *, width: int 
     if not keys:
         return []
     frames = [min(len(pts) - 1, _nearest_frame(pts, k)) for k in keys]
-    rows = [rows_for(f) if rows_for else ([0.0] * 72, [0.0] * 72) for f in frames]
+    plain = ([seam_base(info, calib)] * 72, [0.0] * 72)
+    rows = [(rows_for(f) if rows_for else None) or plain for f in frames]
     full_w, _ = sphere_size(insv)
     w = max(1024, min(full_w, even(width)))
     h = even(w // 2)
@@ -1872,6 +1918,8 @@ def frame_picture(plan: dict, t: float, out: Path, *, shot: int | None = None, o
     mini.setdefault("defog_span", [s0, s1])            # the lens fog of the shot, not of half a second
     one = {k: v for k, v in plan.items() if k not in ("objects", "master", "source")}
     one["shots"] = [mini]
+    for d in (one, mini):                              # a picture file has 8 bits
+        d.pop("bits", None)
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="look360_frame_") as td:
@@ -1938,7 +1986,8 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
                 insv: Path | str | None = None,
                 direct: bool = False,
                 temporal_fill: bool = False,
-                denoise: int | None = None,
+                denoise: int | str | None = None,
+                finish_over: dict | None = None,
                 defog: float | None = None,
                 look: str | None = None,
                 grade: dict | None = None,
@@ -1972,7 +2021,10 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
             fin = Finish.from_plan(plan, raw[i - 1] if i - 1 < len(raw) and isinstance(raw[i - 1], dict) else None,
                                    look=look, grade=grade)
             if denoise is not None:
-                fin = dataclasses.replace(fin, denoise=max(0, int(denoise)))
+                n, guided = denoise_value(denoise)
+                fin = dataclasses.replace(fin, denoise=n, guided=guided)
+            if finish_over:
+                fin = dataclasses.replace(fin, **finish_over)
             if defog is not None:
                 fin = dataclasses.replace(fin, defog=max(0.0, float(defog)))
             reframe_direct(Path(insv_src), sh, out, dive, out_w=w, out_h=h, crf=crf,
@@ -1982,6 +2034,8 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
             if sh.curve > 0.0 or sh.curves:
                 raise LookError(f"shot '{sh.name}': \"curve\" needs a direct render (a plan with 'insv', "
                                 "without --from-master)")
+            if any(v and not (k == "bits" and v == 8) for k, v in (finish_over or {}).items()):
+                raise LookError("lens corrections and 10 bit need a direct render (a plan with 'insv', without --from-master)")
             if look or grade:
                 raise LookError("a look / grade needs a direct render (a plan with 'insv', without --from-master)")
             if sh.retimed:

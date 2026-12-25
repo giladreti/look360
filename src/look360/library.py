@@ -363,6 +363,8 @@ class _LibHandler(_Handler):
                 q = re.search(r"[?&]name=([^&]+)", self.path)
                 out = ph.picture(urllib.parse.unquote(q.group(1)) if q else "", raw)
                 return self._json({"saved": str(out), "name": out.name})
+            if path == "/api/enhance":
+                return self._json({"grade": ph.enhance(raw)})
             body = json.loads(raw or b"{}")
             if path == "/api/save":
                 return self._json({"saved": str(ph.save(body.get("views"), body.get("aspect")))})

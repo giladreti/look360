@@ -23,7 +23,9 @@
 ```
 look360 render PLAN.json -o OUT [--w W --h H | --aspect 9:16] [--join FILM.mp4]
         [--cut FROM-TO ...] [--keep FROM-TO ...]
-        [--look NAME] [--grade name=value,...] [--defog [STRENGTH]] [--denoise N]
+        [--look NAME] [--grade name=value,...] [--defog [STRENGTH]] [--denoise auto|N]
+        [--no-parallax] [--color-match] [--defringe [STRENGTH]] [--deflicker]
+        [--bits 10] [--enhance [STRENGTH]]
         [--no-audio] [-q]
 ```
 
@@ -43,6 +45,12 @@ look360 render PLAN.json -o OUT [--w W --h H | --aspect 9:16] [--join FILM.mp4]
   time left.
 - `--denoise 2` switches the clean-up on (about 2 frames a second at 4K), `--denoise
   0` off.
+- `--denoise auto` measures the shot's noise and cleans as strongly as it asks for.
+- `--parallax`, `--color-match`, `--deflicker` (or `--no-...`), `--defringe` and
+  `--bits 10` switch what the plan keys of those names do, for this run.
+- `--enhance` sets every shot's picture controls from what it looks like, for this run
+  only; `look360 enhance PLAN.json [--strength S] [-n] [-o OUT]` writes them into the
+  plan, which is kept as it was as `NAME.before_enhance.json`.
 - `--join FILM.mp4` joins the rendered shots afterwards. The picture is copied, not
   encoded again; the sound is cut to each shot and faded like its `"fade"`.
 - `--temporal-fill` (dive-case footage) fills the unseen band with objects from

@@ -10,6 +10,7 @@ from pathlib import Path
 from . import __version__
 from .editor import serve_editor
 from .fog import FOG_STRENGTH
+from .enhance import enhance_plan
 from .mctf import GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, look_name, look_values, parse_grade
 from .media import MediaInfo, inspect, paired_proxy, resolve_card_path
 from .metadata import FIELDS as METADATA_FIELDS, SETTABLE as METADATA_SETTABLE
@@ -46,6 +47,21 @@ def _media(path: Path, kind: str | None = None) -> MediaInfo:
     if m.kind in ("error", "unknown", "flat"):
         die(f"cannot use {path.name}: {m.kind} {m.note}".strip())
     return m
+
+
+def cmd_trim(args):
+    from .trim import trim_insv
+    start = parse_time(args.start)
+    end = parse_time(args.end) if args.end is not None else None
+    if args.duration is not None:
+        end = start + parse_time(args.duration)
+    try:
+        files = trim_insv(Path(args.file), Path(args.out) if args.out else None, start=start, end=end,
+                          keyframe=args.keyframe, with_lrv=not args.no_lrv)
+    except OSError as e:
+        raise LookError(str(e)) from e
+    for path in files:
+        print(f"wrote {path}")
 
 
 def cmd_probe(args):
@@ -195,6 +211,13 @@ def cmd_plan(args):
               f"yaw {s['yaw'][0]:g}  score {s['score']:.2f}  {s.get('note', '')}")
 
 
+def _denoise_arg(text: str):
+    try:
+        return "auto" if text.strip().lower() == "auto" else int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected auto or a number of frames") from None
+
+
 def cmd_frame(args):
     plan = load_plan(Path(args.plan))
     if args.insv:
@@ -208,11 +231,40 @@ def cmd_frame(args):
     print(f"wrote {p}")
 
 
+def _tell_grade(shot, got):
+    print(f"  {shot.name or shot.label()}: " + (", ".join(f"{k} {v:g}" for k, v in got.items()) or "nothing to change"))
+
+
+def cmd_enhance(args):
+    path = Path(args.plan)
+    plan = json.loads(path.read_text())
+    load_plan(path)                              # the same checks a render makes
+    got = enhance_plan(plan, strength=args.strength, tell=_tell_grade)
+    if args.dry_run:
+        return
+    out = Path(args.out) if args.out else path
+    if out == path:
+        keep = path.with_name(path.stem + ".before_enhance.json")
+        if not keep.exists():
+            keep.write_text(path.read_text())
+            print(f"kept the plan as it was: {keep}")
+    out.write_text(json.dumps(got, indent=2, ensure_ascii=False) + "\n")
+    print(f"wrote {out}")
+
+
 def cmd_render(args):
     plan = load_plan(Path(args.plan))
     if args.insv:
         plan = {**plan, "insv": args.insv}
     show = not args.quiet
+    if args.enhance is not None:
+        plan = enhance_plan(plan, strength=args.enhance, tell=_tell_grade if show else None)
+    over = {k: v for k, v in (("color_match", args.color_match), ("parallax", args.parallax),
+                              ("deflicker", args.deflicker), ("bits", args.bits)) if v is not None}
+    if args.parallax:
+        over["parallax_asked"] = True
+    if args.defringe is not None:
+        over["defringe"] = min(1.0, max(0.0, args.defringe))
     if args.cut or args.keep:
         # trimming for this run: stretches left out of, or alone kept of, whatever shots they fall into
         plan, gone = trim_plan(plan, cuts=[parse_span(c) for c in args.cut or []],
@@ -251,7 +303,7 @@ def cmd_render(args):
                           aspect=args.aspect, crf=args.crf, preset=args.preset,
                           interp=args.interp, audio=not args.no_audio,
                           stabilize=stab, insv=args.insv, direct=direct is not None,
-                          temporal_fill=args.temporal_fill, denoise=args.denoise, defog=args.defog,
+                          temporal_fill=args.temporal_fill, denoise=args.denoise, finish_over=over, defog=args.defog,
                           look=look, grade=grade, show_progress=show)
     for p, sh in results:
         st = verify_stability(p, show_progress=show)
@@ -325,7 +377,8 @@ def cmd_looks(args):
         "saturation": "0 = black and white, 1 = as shot", "warmth": "+ warmer, - cooler", "tint": "+ magenta, - green",
         "shadows": "+ opens up dark areas", "highlights": "- pulls bright sky and cloud down",
         "clarity": "local contrast", "sharpen": "unsharp mask", "black": "input level shown as black",
-        "white": "input level shown as white", "gamma": "mid-tone gamma on the luma alone",
+        "white": "input level shown as white", "vibrance": "colour for what has little of it; skin is held back",
+        "blackpoint": "+ deepens the darkest tones, - lifts them", "gamma": "mid-tone gamma on the luma alone",
     }
     neutral = look_values()
     for k in GRADE_KEYS:
@@ -478,6 +531,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("path")
     kind_opt(p)
     p.set_defaults(fn=cmd_probe)
+
+    def trim_options(p):
+        p.add_argument("file", help="source .insv (the matching .lrv follows it when present)")
+        p.add_argument("-o", "--out", help="new .insv file (default: append -trim)")
+        p.add_argument("--start", default="0", help="first frame, in seconds or H:MM:SS.s (default: 0)")
+        stop = p.add_mutually_exclusive_group()
+        stop.add_argument("--end", help="exclusive end time (default: end of clip)")
+        stop.add_argument("--duration", help="length to keep from --start")
+        p.add_argument("--keyframe", action="store_true",
+                       help="start at the preceding keyframe to avoid re-encoding the lenses")
+        p.add_argument("--no-lrv", action="store_true", help="skip the companion preview")
+        p.set_defaults(fn=cmd_trim)
+
+    trim_options(sub.add_parser("trim", help="trim a camera .insv with sound, gyro and lens metadata"))
+    insv = sub.add_parser("insv", help="camera file operations")
+    trim_options(insv.add_subparsers(required=True).add_parser("trim", help="same as look360 trim"))
 
     p = sub.add_parser("stitch", help="stitch .insv/.lrv dual fisheye -> equirect 360")
     p.add_argument("path")
@@ -648,8 +717,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grade", action="append", default=None, metavar="NAME=VALUE[,NAME=VALUE...]",
                    help="direct renders: set single picture controls by hand on top of the look in force, e.g. "
                         "--grade brightness=0.2,contrast=0.3 (names: " + ", ".join(GRADE_KEYS) + "; may be repeated)")
-    p.add_argument("--denoise", type=int, default=None, metavar="N",
-                   help="direct renders: clean up the camera encoder's ripple / block / mush with a "
+    p.add_argument("--enhance", type=float, nargs="?", const=1.0, default=None, metavar="STRENGTH",
+                   help="direct renders: set the picture controls of every shot from what it looks like, for this run "
+                        "(`look360 enhance` writes them into the plan instead)")
+    p.add_argument("--bits", type=int, choices=(8, 10), default=None,
+                   help="direct renders: bits per sample of the film; 10 = HEVC Main 10, smoother gradients under a "
+                        "strong grade (default: the plan's \"bits\", else 8)")
+    p.add_argument("--color-match", action=argparse.BooleanOptionalAction, default=None,
+                   help="direct renders: bring the two lenses to one brightness and colour where they meet")
+    p.add_argument("--parallax", action=argparse.BooleanOptionalAction, default=None,
+                   help="direct renders: align the lenses for every degree along the seam, for things close to the camera (on by "
+                        "default; --no-parallax for the older, quicker seam)")
+    p.add_argument("--deflicker", action=argparse.BooleanOptionalAction, default=None,
+                   help="direct renders: take out the flicker of 50 / 60 Hz lamps")
+    p.add_argument("--defringe", type=float, nargs="?", const=1.0, default=None, metavar="STRENGTH",
+                   help="direct renders: take the violet out of fringes beside burnt-out areas (0..1, default 1)")
+    p.add_argument("--denoise", type=_denoise_arg, default=None, metavar="auto|N",
+                   help="direct renders: \"auto\" cleans in two passes, as strongly as the shot's own noise asks for; "
+                        "a number cleans up the camera encoder's ripple / block / mush with a "
                         "motion-compensated filter over N frames on each side (2 is a good value, 0 = off); "
                         "the shot is stitched at 2/3 size, cleaned and enlarged. Overrides the plan's "
                         "\"denoise\" (plans can also carry \"grade\" and \"fade\")")
@@ -689,6 +774,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("projections", help="list the flattening strategies")
     p.set_defaults(fn=cmd_projections)
+
+    p = sub.add_parser("enhance", help="set the picture controls of every shot of a plan from what it looks like")
+    p.add_argument("plan")
+    p.add_argument("--strength", type=float, default=1.0, help="0.5 = half of it, 1.5 = more (default 1)")
+    p.add_argument("-o", "--out", help="plan to write (default: the plan itself; the first time it is kept as "
+                                       "NAME.before_enhance.json)")
+    p.add_argument("-n", "--dry-run", action="store_true", help="only print the values")
+    p.set_defaults(fn=cmd_enhance)
 
     p = sub.add_parser("looks", help="list the colour filters and the picture controls of a plan / render")
     p.set_defaults(fn=cmd_looks)

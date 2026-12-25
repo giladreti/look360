@@ -38,11 +38,14 @@ from pathlib import Path
 from .calib import (load_seam_flow, parse_insv_calibration, save_seam_flow, seam_flow_slice, seam_row,
                     solve_clip_seam_flow, steady_seam_flow)
 from . import detect
+from .enhance import enhance_plan
 from .fog import FOG_STRENGTH, estimate_fog_tables
 from .gyro import build_flowstate_rotations, video_frame_index
+from .insv import video_frame_count
 from .mctf import (GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, grade_value, grade_values, look_name,
                    look_values)
 from .media import inspect, paired_proxy
+from .seamlens import join_near
 from .shots import (SPEED_MAX, SPEED_MIN, TRANSITIONS, Shot, _nearest_frame, _to_world_keyframes, clean_cuts, join_clips,
                     load_plan, sphere_strip,
                     speed_value, sphere_size, sphere_still, transition_name)
@@ -90,12 +93,14 @@ _SHOT_KEYS = ("name", "start", "end", "yaw", "pitch", "fov", "keyframes", "ease"
 def shot_fx(plan: dict, raw: dict | None) -> dict:
     """The corrections and finish in force for a shot (plan-level keys, then the shot's own), in
     the form the page edits: fog removal strength (0 = off), rolling-shutter readout (-1 = the
-    camera file's own, 0 = off), seam steadiness (seconds, or "static"), clean-up radius and
-    strength, fades in seconds."""
+    camera file's own, 0 = off), seam steadiness (seconds, or "static"), clean-up radius ("auto": two
+    passes as strong as the shot's noise asks for) and strength, the lens corrections, fades in seconds."""
     f = Finish.from_plan(plan, raw)
     return {"defog": round(f.defog, 4), "rolling_shutter": f.rolling_shutter,
             "seam_steady": "static" if math.isinf(f.seam_steady) else f.seam_steady,
-            "denoise": int(f.denoise), "denoise_strength": f.strength, "fade_in": f.fade_in, "fade_out": f.fade_out}
+            "denoise": "auto" if f.guided else int(f.denoise), "denoise_strength": f.strength,
+            "color_match": f.color_match, "parallax": f.parallax, "seam_blend": f.seam_blend, "deflicker": f.deflicker,
+            "defringe": round(f.defringe, 3), "fade_in": f.fade_in, "fade_out": f.fade_out}
 
 
 def _apply_fx(raw: dict, fx: dict, had: dict) -> None:
@@ -119,12 +124,20 @@ def _apply_fx(raw: dict, fx: dict, had: dict) -> None:
     seam = "static" if str(seam).lower() in ("static", "frozen", "inf") else num("seam_steady", 0.0, 600.0)
     if seam != had["seam_steady"]:
         raw["seam_steady"] = seam if seam == "static" else round(seam, 3)
-    dn = int(round(num("denoise", 0, 4)))
+    dn = "auto" if fx.get("denoise", had["denoise"]) == "auto" else int(round(num("denoise", 0, 4)))
     if dn != had["denoise"]:
         raw["denoise"] = dn
     st = num("denoise_strength", 0.1, 4.0)
     if abs(st - had["denoise_strength"]) > 1e-6:
         raw["denoise_strength"] = round(st, 3)
+    for key in ("color_match", "parallax", "deflicker"):
+        if bool(fx.get(key, had[key])) != had[key]:
+            raw[key] = not had[key]
+    if bool(fx.get("seam_blend", had["seam_blend"])) != had["seam_blend"]:
+        raw["seam_blend"] = "frame" if had["seam_blend"] else "steady"
+    vio = num("defringe", 0.0, 1.0)
+    if abs(vio - had["defringe"]) > 1e-6:
+        raw["defringe"] = False if vio == 0.0 else (True if vio == 1.0 else round(vio, 3))
     fi, fo = num("fade_in", 0.0, 30.0), num("fade_out", 0.0, 30.0)
     if abs(fi - had["fade_in"]) > 1e-6 or abs(fo - had["fade_out"]) > 1e-6:
         raw["fade"] = [round(fi, 2), round(fo, 2)]
@@ -180,12 +193,29 @@ def editor_proxy(plan: dict, insv: Path, *, show_progress: bool = True) -> Path:
             pass
     out = insv.parent / "processed" / "proxies" / f"{insv.stem}.mp4"
     alt = Path.cwd() / "processed" / "proxies" / f"{insv.stem}.mp4"
-    for cand in (alt, out):
-        if cand.is_file():
+    frames = video_frame_count(insv)
+
+    def complete(path: Path) -> bool:
+        if not frames:
+            return True
+        n = video_frame_count(path)
+        # Some original X4 previews have one extra final picture.
+        return frames <= n <= frames + 1
+
+    for cand in dict.fromkeys((alt, out)):
+        if cand.is_file() and complete(cand):
             return cand
     out = alt if alt.parent.is_dir() else out
+    if out.exists():
+        # An incomplete cached stitch can still have sound for the whole clip.
+        # Leave the old file alone and reuse the corrected copy on subsequent opens.
+        out = out.with_name(f"{insv.stem}.{frames}f.mp4")
+        if out.is_file() and complete(out):
+            return out
     out.parent.mkdir(parents=True, exist_ok=True)
     lrv = paired_proxy(insv)
+    if lrv is not None and not complete(lrv):
+        lrv = None
     stitch_src = lrv if lrv is not None else insv
     size = None
     if lrv is not None:
@@ -194,9 +224,14 @@ def editor_proxy(plan: dict, insv: Path, *, show_progress: bool = True) -> Path:
     if show_progress:
         print(f"stitching a preview proxy from {stitch_src.name} -> {out}")
     dive = bool(plan.get("dive_case"))
-    stitch_one(stitch_src, out, quality="proxy", size=size, quiet=not show_progress,
-               dive_case="on" if dive else "off",
-               water_segments=[tuple(s) for s in plan.get("water", [])] if dive else None)
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        built = Path(tmp) / out.name
+        stitch_one(stitch_src, built, quality="proxy", size=size, quiet=not show_progress,
+                   dive_case="on" if dive else "off",
+                   water_segments=[tuple(s) for s in plan.get("water", [])] if dive else None)
+        if not complete(built):
+            raise LookError(f"could not create a complete preview for {insv.name}")
+        built.replace(out)
     return out
 
 
@@ -218,6 +253,8 @@ class Editor:
         self.seam_state = {"state": "idle", "started": 0.0, "error": ""}
         self.sharp_job: dict | None = None
         self.still_lock = threading.Lock()
+        self.join_lock = threading.Lock()
+        self._joins: dict[tuple, tuple] = {}
         self.fog_lock = threading.Lock()
         self.fog_state = {"state": "idle", "done": 0, "total": 0}      # a lens-fog measurement that is running, for the page
         self.still_dir = tempfile.TemporaryDirectory(prefix="look360_stills_")
@@ -297,7 +334,8 @@ class Editor:
             "strip": {"available": self.can_strip(), "w": min(STRIP_W, self.full_size[0] or STRIP_W),
                       "keys": [round(t, 4) for t in self.key_pts] if self.can_strip() else []},
             "fog_strength": FOG_STRENGTH, "fx_default": shot_fx(self.plan, None),
-            "grade_limits": GRADE_LIMITS,
+            "grade_limits": GRADE_LIMITS, "bits": Finish.from_plan(self.plan).bits,
+            "dive": bool(self.plan.get("dive_case")),
             "library": self.library, "draft": self.draft if self.library else None,
         }
 
@@ -442,7 +480,15 @@ class Editor:
         return path
 
     # ---- rendering
-    def start_render(self, shots: list[dict], only: int | None, w: int, h: int, join: bool) -> None:
+    def enhance(self, shots: list[dict], only: int) -> dict:
+        """The picture controls auto enhance would set for one shot, as the page holds it now."""
+        plan = self.merged_plan(shots)
+        if not 0 <= only < len(plan["shots"]):
+            raise LookError("no such shot")
+        got = enhance_plan({**plan, "shots": [{k: v for k, v in plan["shots"][only].items() if k != "grade"}]})
+        return got["shots"][0].get("grade") or {}
+
+    def start_render(self, shots: list[dict], only: int | None, w: int, h: int, join: bool, bits: int = 8) -> None:
         with self.lock:
             if self.job and self.job.get("state") == "running":
                 raise LookError("a render is already running")
@@ -456,7 +502,7 @@ class Editor:
         tmp = self.out_dir / "_editor_plan.json"
         tmp.write_text(json.dumps(plan, indent=1))
         cmd = [sys.executable, "-m", "look360.cli", "render", str(tmp), "-o", str(self.out_dir),
-               "--w", str(w), "--h", str(h)]
+               "--w", str(w), "--h", str(h), "--bits", "10" if bits == 10 else "8"]
         job = {"state": "running", "log": [], "progress": "", "outputs": [], "started": time.time(),
                "what": f"{len(plan['shots'])} shot(s) at {w}x{h}", "proc": None, "error": "",
                "n": len(plan["shots"]), "shot": 0, "phase": "render", "pct": 0.0, "stage": "starting", "checked": 0}
@@ -695,9 +741,15 @@ class Editor:
                     self.seam_state.update(state="failed", error=str(exc))
             # one frame per shot now, so that the kernels (the stitch, each shot's fog map) are compiled
             # and cached by the time somebody pauses
+            warm = False
             for fx, start, end, span in shots or [({"defog": 0.0, "seam_steady": 0.0}, 0.0, 0.0, None)]:
                 try:
-                    self.still(0.5 * (start + end), None, defog=fx["defog"], span=span, seam=fx["seam_steady"])
+                    at = dict(defog=fx["defog"], span=span, seam=fx["seam_steady"])
+                    self.still(0.5 * (start + end), None, **at)
+                    if not warm and (fx.get("parallax") or fx.get("seam_blend")):       # its kernels are the same for all shots
+                        warm = True
+                        self.still(0.5 * (start + end), None, **at, shot=(start, end), parallax=fx["parallax"],
+                                   steady_blend=fx["seam_blend"])
                 except Exception:                                       # noqa: BLE001
                     pass
 
@@ -737,14 +789,43 @@ class Editor:
                 return seam_row(self._steady[key], kpos - k0)
         return seam_row(flow, kpos)
 
+    def _join_row(self, f: int, shot: tuple[int, int], seam) -> tuple[list[float], list[float]]:
+        """Seam parameters of frame ``f`` with the fine seam (``"parallax"``) a render of the frames ``shot`` has
+        there, solved for this frame alone (:func:`look360.seamlens.join_near`) and kept."""
+        steady = math.inf if str(seam).lower() in ("static", "frozen", "inf") else float(seam or 0.0)
+        key = (-1 if math.isinf(steady) else f, shot, steady)
+        with self.join_lock:
+            if key not in self._joins:
+                near: dict[int, tuple] = {}
+
+                def base(q: int):
+                    if self.seam_flow is not None:
+                        return seam_row(self.seam_flow, q / self.seam_flow.key_step_frames)
+                    if not near:                        # the clip is still being solved: this neighbourhood does
+                        near[0] = self._seam_row(f, None, 0.0)
+                    return near[0]
+
+                row = join_near(self.insv, self.calib, base, f, first=shot[0], last=shot[1], pts=self.pts, fps=self.fps,
+                                duration=self.info.duration, steady=steady,
+                                key_step=max(1.0, self.fps / 6.0),
+                                cheap=[_nearest_frame(self.pts, q) for q in self.key_pts] if steady > 0.0 else ())
+                while len(self._joins) >= 64:
+                    self._joins.pop(next(iter(self._joins)))
+                self._joins[key] = row
+            return self._joins[key]
+
     def still(self, t: float, width: int | None = None, *, defog: float = 0.0,
-              span: tuple[float, float] | None = None, seam=0.0) -> Path:
+              span: tuple[float, float] | None = None, seam=0.0, shot: tuple[float, float] | None = None,
+              parallax: bool = False, steady_blend: bool = False) -> Path:
         """The sphere at the frame nearest ``t`` as a JPEG at the camera's full resolution, stitched
         from the camera file for that one frame (:func:`look360.shots.sphere_still` with the seam
         parameters fed in as data: about two seconds once the kernels are compiled).  ``defog`` and
         ``seam`` are the shot's corrections (fog removal strength, seam steadiness) over the shot's
         ``span``, so the frame shows them as a render would.  The JPEG holds the camera's BT.709
-        YCbCr; the page undoes the BT.601 matrix a JPEG is read with."""
+        YCbCr; the page undoes the BT.601 matrix a JPEG is read with.
+
+        ``parallax`` and ``steady_blend`` join the lenses as a render of the ``shot`` does with those two
+        corrections (a few seconds more: the page asks for the frame without them first)."""
         if not self.can_still:
             raise LookError("full-resolution frames are not available for this clip")
         f = min(len(self.pts) - 1, max(0, _nearest_frame(self.pts, t)))
@@ -752,7 +833,13 @@ class Editor:
         defog = max(0.0, min(4.0, float(defog or 0.0)))
         if span is None or not (span[0] <= self.pts[f] + 0.5 and self.pts[f] - 0.5 <= span[1]):
             span, defog, seam = None, 0.0, 0.0                          # outside the shot: as shot
-        key = (f, w, round(defog, 3), span, str(seam), self.seam_flow is not None)
+        ends = None
+        if shot is not None and shot[0] <= self.pts[f] + 0.5 and self.pts[f] - 0.5 <= shot[1]:
+            ends = (min(f, _nearest_frame(self.pts, shot[0])), max(f, _nearest_frame(self.pts, shot[1])))
+        parallax, steady_blend = bool(parallax and ends), bool(steady_blend and ends)
+        key = (f, w, round(defog, 3), span, str(seam), self.seam_flow is not None, parallax, steady_blend,
+               ends if parallax or steady_blend else None)
+        row = self._join_row(f, ends, seam) if parallax else None       # before the lock: it does not need the GPU's kernels
         with self.still_lock:
             for k, path in self.stills:
                 if k == key and path.is_file():
@@ -761,7 +848,8 @@ class Editor:
             fog = self._fog(defog, span[0], span[1]) if defog > 0.0 and span else None
             try:
                 sphere_still(self.insv, self.pts[f], out, width=w, matrix="bt709", gpu_jpeg=True,
-                             seam_row=self._seam_row(f, span, seam), fog=fog, kernel_dir=self.kernel_dir)
+                             seam_row=row or self._seam_row(f, span, seam), fog=fog, kernel_dir=self.kernel_dir,
+                             blend_span=ends if steady_blend else None)
             except LookError:
                 if not self.full.is_file():
                     raise
@@ -794,9 +882,9 @@ class Editor:
         w = max(1024, min(self.full_size[0], int(w or STRIP_W) // 4 * 4))
         flow = self.seam_flow
 
-        def rows_for(f: int) -> tuple[list[float], list[float]]:
+        def rows_for(f: int) -> tuple[list[float], list[float]] | None:
             if flow is None:
-                return [0.0] * 72, [0.0] * 72
+                return None                     # the seam where the clip's lenses meet on distant things
             return seam_row(flow, f / flow.key_step_frames)
 
         with self.still_lock, tempfile.TemporaryDirectory(prefix="strip_", dir=self.still_dir.name) as td:
@@ -1139,6 +1227,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             try:
                 one = lambda k, d="": q.get(k, [d])[0]                                              # noqa: E731
                 span = (float(one("f0")), float(one("f1"))) if one("f0") and one("f1") else None
+                shot = span
                 src = int(one("src", "-1"))
                 raws = ed.plan.get("shots", [])
                 if span and 0 <= src < len(raws) and isinstance(raws[src].get("defog_span"), (list, tuple)):
@@ -1147,7 +1236,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         span = (float(fog_span[0]), float(fog_span[1])) if float(one("defog", "0") or 0) > 0 else span
                 seam = one("seam", "0")
                 path = ed.still(float(one("t", "0")), int(one("w", "0") or 0) or None, defog=float(one("defog", "0") or 0),
-                                span=span, seam=seam if seam == "static" else float(seam or 0))
+                                span=span, seam=seam if seam == "static" else float(seam or 0), shot=shot,
+                                parallax=one("par", "0") == "1", steady_blend=one("blend", "0") == "1")
                 return self._file(path, "image/jpeg")
             except (LookError, ValueError, OSError) as exc:
                 return self._json({"error": str(exc)}, 500)
@@ -1209,8 +1299,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return self._json({"saved": str(path), "plan_name": path.name, "shots": ed.client_shots()})
             if self.path == "/api/render":
                 ed.start_render(body.get("shots", []), body.get("only"), int(body.get("w", 3840)),
-                                int(body.get("h", 2160)), bool(body.get("join")))
+                                int(body.get("h", 2160)), bool(body.get("join")), int(body.get("bits", 8)))
                 return self._json({"started": True})
+            if self.path == "/api/enhance":
+                return self._json({"grade": ed.enhance(body.get("shots", []), int(body.get("only", 0)))})
             if self.path == "/api/draft":            # the page is leaving for another clip: keep what it had
                 ed.draft = body if isinstance(body.get("shots"), list) else None
                 return self._json({"kept": ed.draft is not None})
@@ -1437,20 +1529,27 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <div class="tab" id="tab-color">
   <h3>Look <span id="lookstate" class="dim" style="text-transform:none;letter-spacing:0"></span></h3>
   <div class="row" id="lookbtns"></div>
+  <div class="row"><button id="enh" title="Looks at a few frames of the selected shot and sets the controls below for it: light, contrast, colour. They are ordinary settings afterwards: move them, or undo.">Auto enhance</button><span id="enhstat" class="dim"></span></div>
   <div id="gr1"></div>
-  <details><summary>More: black point, white point, gamma</summary><div id="gr2"></div></details>
+  <details><summary>More: black and white level, gamma</summary><div id="gr2"></div></details>
   <div class="row"><button id="lookall">Use for all shots</button><button id="before" title="B">Hold: without the look</button></div>
   </div>
   <div class="tab" id="tab-fix">
-  <h3>Corrections and finish <span class="dim" style="text-transform:none;letter-spacing:0">(fog removal and the seam also show in a paused frame; the rest in a render)</span></h3>
+  <h3>Corrections and finish <span class="dim" style="text-transform:none;letter-spacing:0">(fog removal, "Seam", the fine seam and the steady blend also show in a paused frame; all the rest only in a render)</span></h3>
   <div class="row"><label class="ck" title="Takes the grey veil of a fogged or smeared lens off: it is measured per lens over the shot and removed before stitching. Adds about half a minute per shot."><input type="checkbox" id="fxfog"> Fog removal</label>
    <span class="dim">strength</span><input type="number" id="fxfogs" step="0.1" min="0.2" max="4" style="width:56px" title="1.8 is the default; 1 takes off exactly the measured veil"></div>
   <div id="fogstat" class="dim" style="margin:-2px 0 4px 22px"></div>
   <div class="row"><label class="ck" title="Stabilises every sensor row with the camera rotation of its own exposure moment: removes the wobble that shake leaves in the picture."><input type="checkbox" id="fxrs"> Rolling-shutter correction</label></div>
   <div class="row"><label style="min-width:60px" title="How the stitch line between the two lenses behaves. It normally follows the scene several times a second (right when people walk through it); held steady it stops squeezing the scenery next to something close that stays on the seam.">Seam</label>
    <select id="fxseam"><option value="0">follows the scene</option><option value="1">steady over 1 s</option><option value="3">steady over 3 s</option><option value="static">frozen for the shot</option></select></div>
+  <div class="row"><label class="ck" title="Finds for every degree of the seam where and how the two lenses fit together best, so that things near the camera and long edges run on across it. Slower to render. A paused frame shows it a few seconds after the quick one; the playing preview does not."><input type="checkbox" id="fxpar"> Fine seam (parallax)</label></div>
+  <div class="row"><label class="ck" title="Evens the two lenses out at the seam and holds that steady over almost a second: no line and no drifting clouds of colour on snow, sand or plain sky. Off: the older blend, worked out anew in every frame. A paused frame shows it a few seconds after the quick one; the playing preview does not."><input type="checkbox" id="fxblend"> Steady blend</label></div>
+  <div class="row"><label class="ck" title="Brings the two lenses to one brightness and colour where they meet, for instance with the sun on one side."><input type="checkbox" id="fxmatch"> Match the lenses' colours</label></div>
+  <div class="row"><label class="ck" title="Takes the violet out of fringes beside burnt-out sky and water. Violet things stay."><input type="checkbox" id="fxvio"> Remove purple fringes</label>
+   <span class="dim">strength</span><input type="number" id="fxvios" step="0.1" min="0.1" max="1" style="width:56px"></div>
+  <div class="row"><label class="ck" title="Takes out the flicker and the travelling bands of 50 / 60 Hz lamps. Daylight is left as it is."><input type="checkbox" id="fxflick"> Remove lamp flicker</label></div>
   <div class="row"><label style="min-width:60px" title="Removes the camera encoder's ripple and block patterns. It trades fine texture for smoothness and renders about five times slower: meant for narrow (zoomed-in) shots.">Clean-up</label>
-   <select id="fxdn"><option value="0">off</option><option value="1">light</option><option value="2">normal</option><option value="3">strong</option></select>
+   <select id="fxdn"><option value="0">off</option><option value="auto">auto</option><option value="1">light</option><option value="2">normal</option><option value="3">strong</option></select>
    <span class="dim">strength</span><input type="number" id="fxdns" step="0.1" min="0.1" max="4" style="width:56px"></div>
   <div class="row"><label style="min-width:60px">Fade</label><span class="dim">in</span><input type="number" id="fxfi" step="0.1" min="0" max="30" style="width:56px">
    <span class="dim">out</span><input type="number" id="fxfo" step="0.1" min="0" max="30" style="width:56px"><span class="dim">s</span></div>
@@ -1477,7 +1576,8 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   </div>
   <div id="rbot">
   <div class="row"><b style="font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim);min-width:52px" title="The shape of the picture belongs to the plan and the preview shows it; how large it is rendered is chosen here each time.">Output size</b><select id="size" title="Shape and size of the rendered picture. Choosing another shape (portrait, square ...) changes the preview and is saved with the plan."></select>
-   <label title="After rendering all shots, join them into one film (the picture is copied, not encoded again)"><input type="checkbox" id="join" checked> one film</label></div>
+   <label title="After rendering all shots, join them into one film (the picture is copied, not encoded again)"><input type="checkbox" id="join" checked> one film</label>
+   <label title="Render with 10 bits per sample (HEVC Main 10): skies and other smooth areas stay free of steps under a strong look. Some older players cannot play it."><input type="checkbox" id="bits10"> 10-bit</label></div>
   <div class="row"><button id="rshot" class="pri">Render this shot</button><button id="rall">Render all shots</button><button id="rframe" title="The frame on screen as a picture (JPEG), exactly as a render shows it -- this view, the look, the corrections -- at the output size chosen above. Without the shot's fades.">Picture of this frame</button><button id="cancel" style="display:none">Cancel</button></div>
   <div id="pbar"><div id="pfill"></div><span id="ptext"></span></div>
   <div id="jstat" class="dim"></div><div id="outs"></div>
@@ -1503,6 +1603,7 @@ let rec = null;                        // steering while the video plays (see st
 let pq = 'std', pqWant = null, sharpPoll = null, needUpload = 3;
 // paused frames: time and level of the still in the texture (1 = frame of the 3840 copy, 2 = full camera resolution)
 let stillT = -1, stillLvl = 0, stillSig = '', midWant = -1, fullWant = '', stillTimer = null, fullBusy = false, fullBad = 0;
+let stillBase = '', fineBusy = false, fineWant = '';      // the frame with the shot's fine seam and steady blend follows the quick one
 let sharpAvail = false, seamPoll = null, maxTex = 4096;
 // a full-resolution frame arrives as a JPEG holding the camera's BT.709 YCbCr; a browser reads a JPEG as BT.601.
 // This takes the colours back (column-major: inverse(BT.709 RGB->YCbCr) x (BT.601 RGB->YCbCr)).
@@ -1766,7 +1867,7 @@ const VS = 'attribute vec2 p;varying vec2 vUv;void main(){vUv=p;gl_Position=vec4
 // the planned view, then the look as in the finishing kernel (look360.mctf: finish / tone_map)
 const FS = `precision highp float;varying vec2 vUv;uniform sampler2D T;uniform sampler2D LOW;uniform sampler2D TON;
 uniform mat3 M;uniform mat3 CF;uniform vec2 HW;uniform float D;uniform float G;uniform float MODE;uniform vec2 LSZ;
-uniform vec4 GA;uniform vec4 GB;uniform vec4 GC;
+uniform vec4 GA;uniform vec4 GB;uniform vec4 GC;uniform vec2 GD;
 float toneExp(float m){float ws=clamp(1.-m/.55,0.,1.);float wh=clamp((m-.45)/.55,0.,1.);return exp2(-(GC.x*ws*ws+GC.y*wh*wh));}
 float pw(float t,float e){return t>0.?pow(t,e):0.;}
 float tap4(sampler2D s,vec2 uv,vec2 o,int ch){
@@ -1787,6 +1888,8 @@ void main(){
   float sat=GB.x;
   if(GC.z>.5){t=pw(t,toneExp(tap4(TON,su,.5/LSZ,0)));sat*=exp2((texture2D(TON,su).g-.50196078)*4.);}
   t=pw(t,GA.z);t=mix(t,t*t*(3.-2.*t),GA.w);
+  if(GD.y!=0.){float r=1.-t;r=r*r;t=clamp(t-GD.y*r*r*r,0.,1.);}
+  if(GD.x!=0.){vec2 q=vec2(cb,cr);float k=1.-clamp(length(q)/.22,0.,1.);float a=(abs(cb)+abs(cr)>0.?atan(cr,cb):0.);a=abs(a-2.15)/.45;sat*=1.+GD.x*k*k*(1.-.65*exp(-a*a));}
   cb=cb*sat+GB.y;cr=cr*sat+GB.z;
   col=clamp(vec3(t+1.5748*cr,t-.1873*cb-.4681*cr,t+1.8556*cb),0.,1.);
  }
@@ -1847,7 +1950,7 @@ function mkTargets() {
 }
 function initGL() {
   if (!gl) { say('WebGL is not available in this browser: no preview.', 60000); return; }
-  [prog, uni] = mkProg(FS, ['T', 'LOW', 'TON', 'M', 'CF', 'HW', 'D', 'G', 'MODE', 'LSZ', 'GA', 'GB', 'GC']);
+  [prog, uni] = mkProg(FS, ['T', 'LOW', 'TON', 'M', 'CF', 'HW', 'D', 'G', 'MODE', 'LSZ', 'GA', 'GB', 'GC', 'GD']);
   [progDn, uniDn] = mkProg(FS_DN, ['A', 'SSZ']);
   [progTone, uniTone] = mkProg(FS_TONE, ['LOW', 'WIDE', 'WSZ', 'P', 'SH']);
   const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -1917,13 +2020,13 @@ function draw() {
   if (g) {
     gl.uniform4f(uni.GA, g.black, g.white, Math.pow(2, -g.brightness) / Math.max(0.1, g.gamma), g.contrast);
     gl.uniform4f(uni.GB, g.saturation, (-g.warmth + 0.5 * g.tint) / 224, (0.8 * g.warmth + 0.5 * g.tint) / 224, lowOn ? g.clarity : 0);
-    gl.uniform4f(uni.GC, g.shadows, g.highlights, toneOn && lowOn ? 1 : 0, 1);
+    gl.uniform4f(uni.GC, g.shadows, g.highlights, toneOn && lowOn ? 1 : 0, 1); gl.uniform2f(uni.GD, g.vibrance, 0.12 * g.blackpoint);
   } else gl.uniform4f(uni.GC, 0, 0, 0, 0);
   gl.uniform1f(uni.MODE, 0); gl.uniform1f(uni.G, $('grid').checked ? 1 : 0);
   pass(null, cv.width, cv.height);
   const inShot = sh && t >= sh.start - 1e-3 && t <= sh.end + 1e-3;
   $('hud').textContent = `t ${t.toFixed(2)} s   frame ${f}` + (sh ? `   shot ${inShot ? (t - sh.start).toFixed(2) + ' s in' + (cutAt(sh, t) ? ' (cut out)' : '') : 'outside'}` : '') +
-    `\nyaw ${v[0].toFixed(1)}   pitch ${v[1].toFixed(1)}   fov ${v[2].toFixed(1)}` + (d > 0.005 && d < 0.995 ? `   projection ${d.toFixed(2)}` : '') + (sh ? `   look ${showBefore ? 'off (held)' : lookLabel(sh)}` : '') + (video.paused && fullOK() ? (stillOn && stillLvl >= 2 && stillSig === stillWanted(t) ? '   full-resolution frame' + (stillFx(t).fog ? ', fog removed' : '') : (fogProg ? `   (measuring the lens fog of this shot: ${fogProg.total ? Math.round(100 * fogProg.done / fogProg.total) + '%' : '...'})` : '   (full-resolution frame coming)')) : '') +
+    `\nyaw ${v[0].toFixed(1)}   pitch ${v[1].toFixed(1)}   fov ${v[2].toFixed(1)}` + (d > 0.005 && d < 0.995 ? `   projection ${d.toFixed(2)}` : '') + (sh ? `   look ${showBefore ? 'off (held)' : lookLabel(sh)}` : '') + (video.paused && fullOK() ? (stillOn && stillLvl >= 2 && stillBase === stillWanted(t) ? '   full-resolution frame' + (stillFx(t).fog ? ', fog removed' : '') + (!stillFx(t).fine ? '' : stillSig === stillWanted(t) + stillFx(t).fine ? ', seam as rendered' : fineBusy ? '   (seam as rendered coming)' : '') : (fogProg ? `   (measuring the lens fog of this shot: ${fogProg.total ? Math.round(100 * fogProg.done / fogProg.total) + '%' : '...'})` : '   (full-resolution frame coming)')) : '') +
     (haveFrame ? '' : '\nloading the preview video ...');
   if ($('loop').checked && sh && !video.paused && t > sh.end) { video.pause(); seek(sh.end); }
   skipCuts(sh);
@@ -2295,15 +2398,17 @@ const GRADE_UI = [
   ['brightness', 'Brightness', -1, 1, 0.01, 'mid-tone brightness; the colour follows'],
   ['contrast', 'Contrast', -1, 1, 0.01, 'S-curve around mid grey'],
   ['saturation', 'Saturation', 0, 2, 0.01, '0 = black and white, 1 = as shot'],
+  ['vibrance', 'Vibrance', -1, 1, 0.01, 'colour for what has little of it; strong colours and skin are held back'],
   ['warmth', 'Warmth', -30, 30, 0.5, '+ warmer, - cooler'],
   ['tint', 'Tint', -30, 30, 0.5, '+ magenta, - green'],
   ['shadows', 'Shadows', -1, 1, 0.01, '+ opens up dark areas, - deepens them'],
   ['highlights', 'Highlights', -1, 1, 0.01, '- pulls bright sky and cloud down, + lifts them'],
+  ['blackpoint', 'Black point', -1, 1, 0.01, '+ deepens the darkest tones, - lifts them; the rest of the picture stays'],
   ['clarity', 'Clarity', 0, 1, 0.01, 'local contrast'],
   ['sharpen', 'Sharpen', 0, 1.5, 0.01, 'unsharp mask; only visible in a render']];
 const GRADE_MORE = [
-  ['black', 'Black point', 0, 0.3, 0.005, 'input level shown as black'],
-  ['white', 'White point', 0.6, 1, 0.005, 'input level shown as white'],
+  ['black', 'Black level', 0, 0.3, 0.005, 'input level shown as black: everything darker is cut'],
+  ['white', 'White level', 0.6, 1, 0.005, 'input level shown as white: everything brighter is cut'],
   ['gamma', 'Gamma', 0.5, 2, 0.01, 'mid-tone gamma on the brightness alone (colour stays)']];
 const lookBase = sh => S.looks[sh.look || 'original'].values;
 function lookEdited(sh) { const b = lookBase(sh); return Object.keys(b).some(k => Math.abs(sh.grade[k] - b[k]) > 1e-6); }
@@ -2323,6 +2428,7 @@ function buildGradeUI() {
     lab.ondblclick = () => { const sh = shot(); if (!sh) return; pushUndo(); sh.grade[key] = lookBase(sh)[key]; buildLook(); };
     row.append(lab, rng, num); box.append(row); gradeIn[key] = {rng, num, step};
   };
+  initBits();
   GRADE_UI.forEach(u => mk($('gr1'), u)); GRADE_MORE.forEach(u => mk($('gr2'), u));
   Object.keys(S.looks).forEach(name => {
     const b = document.createElement('button'); b.textContent = S.looks[name].title; b.dataset.look = name;
@@ -2340,6 +2446,16 @@ function buildLook() {
   for (const k in gradeIn) { const {rng, num, step} = gradeIn[k]; rng.value = sh.grade[k]; if (document.activeElement !== num) num.value = fmtG(sh.grade[k], step); }
   lookState();
 }
+$('enh').onclick = async () => {
+  const sh = shot(); if (!sh) return; const i = sel; $('enh').disabled = true; $('enhstat').textContent = 'looking at the shot ...';
+  try {
+    const r = await api('/api/enhance', {shots, only: i});
+    if (!shots.includes(sh)) return;
+    pushUndo(); sh.grade = Object.assign({}, lookBase(sh), r.grade); buildLook();
+    $('enhstat').textContent = Object.keys(r.grade).length ? 'set for this shot; Undo takes it back' : 'nothing to change in this shot';
+  } catch (e) { $('enhstat').textContent = 'not possible: ' + e.message; }
+  finally { $('enh').disabled = false; }
+};
 $('lookall').onclick = () => {
   const sh = shot(); if (!sh || shots.length < 2) return; pushUndo();
   shots.forEach(o => { o.look = sh.look; o.grade = Object.assign({}, sh.grade); }); say('All ' + shots.length + ' shots now have this look.');
@@ -5076,7 +5192,10 @@ function buildFx() {
   $('fxfog').checked = f.defog > 0; $('fxfogs').disabled = !(f.defog > 0); $('fxfogs').value = +(f.defog > 0 ? f.defog : S.fog_strength).toFixed(2);
   $('fxrs').checked = f.rolling_shutter !== 0;
   pick('fxseam', f.seam_steady, `steady over ${f.seam_steady} s`); pick('fxdn', f.denoise, `${f.denoise} frames each side`);
-  $('fxdns').disabled = !f.denoise; $('fxdns').value = +f.denoise_strength.toFixed(2);
+  $('fxpar').checked = f.parallax; $('fxblend').checked = f.seam_blend; $('fxmatch').checked = f.color_match; $('fxflick').checked = f.deflicker;
+  $('fxvio').checked = f.defringe > 0; $('fxvios').disabled = !(f.defringe > 0); $('fxvios').value = +(f.defringe || 1).toFixed(2);
+  ['fxpar', 'fxblend', 'fxmatch', 'fxflick', 'fxvio'].forEach(id => { if (S.dive) { $(id).disabled = true; $(id).parentNode.title = 'Not for dive-case footage.'; } });
+  $('fxdns').disabled = !f.denoise || f.denoise === 'auto'; $('fxdns').title = f.denoise === 'auto' ? 'measured from the noise in the shot' : ''; $('fxdns').value = +f.denoise_strength.toFixed(2);
   $('fxfi').value = +f.fade_in.toFixed(2); $('fxfo').value = +f.fade_out.toFixed(2);
 }
 const fxSet = fn => () => { const sh = shot(); if (!sh || !sh.fx) return; pushUndo(); fn(sh.fx); buildFx(); };
@@ -5085,7 +5204,13 @@ $('fxfog').onchange = fxSet(f => { f.defog = $('fxfog').checked ? fxNum('fxfogs'
 $('fxfogs').onchange = fxSet(f => { f.defog = fxNum('fxfogs', S.fog_strength, 0.2, 4); });
 $('fxrs').onchange = fxSet(f => { f.rolling_shutter = $('fxrs').checked ? -1 : 0; });
 $('fxseam').onchange = fxSet(f => { const v = $('fxseam').value; f.seam_steady = v === 'static' ? 'static' : parseFloat(v); });
-$('fxdn').onchange = fxSet(f => { f.denoise = parseInt($('fxdn').value, 10) || 0; });
+$('fxdn').onchange = fxSet(f => { f.denoise = $('fxdn').value === 'auto' ? 'auto' : parseInt($('fxdn').value, 10) || 0; });
+$('fxpar').onchange = fxSet(f => { f.parallax = $('fxpar').checked; });
+$('fxblend').onchange = fxSet(f => { f.seam_blend = $('fxblend').checked; });
+$('fxmatch').onchange = fxSet(f => { f.color_match = $('fxmatch').checked; });
+$('fxflick').onchange = fxSet(f => { f.deflicker = $('fxflick').checked; });
+$('fxvio').onchange = fxSet(f => { f.defringe = $('fxvio').checked ? fxNum('fxvios', 1, 0.1, 1) : 0; });
+$('fxvios').onchange = fxSet(f => { f.defringe = fxNum('fxvios', 1, 0.1, 1); });
 $('fxdns').onchange = fxSet(f => { f.denoise_strength = fxNum('fxdns', 1, 0.1, 4); });
 $('fxfi').onchange = fxSet(f => { f.fade_in = fxNum('fxfi', 0, 0, 30); });
 $('fxfo').onchange = fxSet(f => { f.fade_out = fxNum('fxfo', 0, 0, 30); });
@@ -5204,7 +5329,7 @@ const SRC_STD = '/proxy.mp4', SRC_SHARP = '/proxy_sharp.mp4';
 function setSource(kind) {
   const t = now(), playing = S && !video.paused && haveFrame, src = kind === 'sharp' ? SRC_SHARP : SRC_STD;
   pq = kind; try { localStorage.setItem('look360.pq', kind); } catch (e) { /* private window */ }
-  $('pq').value = kind; stillT = -1; stillLvl = 0; stillSig = ''; midWant = -1; fullWant = ''; needUpload = 3;
+  $('pq').value = kind; stillT = -1; stillLvl = 0; stillSig = stillBase = ''; midWant = -1; fullWant = fineWant = ''; needUpload = 3;
   if (video.getAttribute('src') !== src) {
     haveFrame = false; video.src = src;
     video.addEventListener('loadedmetadata', () => { video.playbackRate = parseFloat($('rate').value); seek(t); if (playing) video.play(); }, {once: true});
@@ -5216,24 +5341,29 @@ function setSource(kind) {
 const midOK = () => pq === 'pause' && sharpAvail;
 const fullOK = () => pq !== 'std' && S.still.available && fullBad < 2;
 // what a paused frame can show of the corrections: the selected shot's fog removal and seam setting,
-// while the playhead is inside that shot
+// while the playhead is inside that shot; `fine` (fine seam, steady blend) takes some seconds and is
+// asked for once the quick frame is there
 function stillFx(t) {
   const sh = shot();
-  if (!sh || !sh.fx || t < sh.start - 1e-3 || t > sh.end + 1e-3) return {q: '', fog: false};
+  if (!sh || !sh.fx || t < sh.start - 1e-3 || t > sh.end + 1e-3) return {q: '', fog: false, fine: ''};
   const f = sh.fx;
-  return {q: `&defog=${f.defog}&seam=${f.seam_steady}&f0=${sh.start}&f1=${sh.end}&src=${Number.isInteger(sh.src) ? sh.src : -1}`, fog: f.defog > 0};
+  return {q: `&defog=${f.defog}&seam=${f.seam_steady}&f0=${sh.start}&f1=${sh.end}&src=${Number.isInteger(sh.src) ? sh.src : -1}`, fog: f.defog > 0,
+    fine: (f.parallax ? '&par=1' : '') + (f.seam_blend ? '&blend=1' : '')};
 }
 const stillWanted = t => t.toFixed(4) + stillFx(t).q;
 function wantStill() {
   if (pq === 'std' || !haveFrame) return;
   const t = video.currentTime;
-  if (!video.paused || video.seeking) { stillT = -1; stillLvl = 0; stillSig = ''; midWant = -1; fullWant = ''; clearTimeout(stillTimer); stillTimer = null; return; }
-  if (stillT >= 0 && Math.abs(t - stillT) > 1e-4) { stillT = -1; stillLvl = 0; stillSig = ''; }
+  if (!video.paused || video.seeking) { stillT = -1; stillLvl = 0; stillSig = stillBase = ''; midWant = -1; fullWant = fineWant = ''; clearTimeout(stillTimer); stillTimer = null; return; }
+  if (stillT >= 0 && Math.abs(t - stillT) > 1e-4) { stillT = -1; stillLvl = 0; stillSig = stillBase = ''; }
   if (stillTimer) return;
-  const want = stillWanted(t);
+  const want = stillWanted(t), fine = stillFx(t).fine;
   const mid = midOK() && stillLvl < 1 && Math.abs(t - midWant) > 1e-4;
-  const full = fullOK() && !(stillLvl >= 2 && stillSig === want) && !fullBusy && fullWant !== want;
-  if (!mid && !full) return;
+  const there = stillLvl >= 2 && stillBase === want;
+  if (there && fullWant === want) fullWant = '';
+  const full = fullOK() && !(there && (fine || stillSig === want)) && !fullBusy && fullWant !== want;
+  const more = fullOK() && there && fine && stillSig !== want + fine && !fineBusy && fineWant !== want + fine;
+  if (!mid && !full && !more) return;
   stillTimer = setTimeout(() => {
     stillTimer = null;
     if (!video.paused || video.seeking || Math.abs(video.currentTime - t) > 1e-4) return;
@@ -5242,13 +5372,14 @@ function wantStill() {
       if (v2.readyState >= 1) v2.currentTime = t; else v2.addEventListener('loadedmetadata', () => { if (midWant >= 0) v2.currentTime = midWant; }, {once: true});
     }
     if (full) { fullWant = want; loadFull(t, want, stillFx(t).q); }
+    if (more && fine === stillFx(t).fine) { fineWant = want + fine; loadFine(t, want, fine); }
   }, 250);
 }
-function putStill(source, t, lvl, sig) {
+function putStill(source, t, lvl, sig, base = sig) {
   if (pq === 'std' || !gl || !video.paused || video.seeking || Math.abs(video.currentTime - t) > 0.02) return;
   if (stillLvl > lvl || (stillLvl === lvl && stillSig === sig)) return;
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
-  try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source); stillT = video.currentTime; stillLvl = lvl; stillSig = sig; } catch (e) { /* frame not ready */ }
+  try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source); stillT = video.currentTime; stillLvl = lvl; stillSig = sig; stillBase = base; } catch (e) { /* frame not ready */ }
 }
 v2.addEventListener('seeked', () => putStill(v2, v2.currentTime, 1, ''));
 // The fog map of a shot is measured once, over the whole shot (half a minute and more): while a paused frame
@@ -5276,6 +5407,18 @@ function loadFull(t, sig, q) {
   img.onload = () => { if (img.decode) img.decode().then(() => done(true), () => done(true)); else done(true); };
   img.onerror = () => done(false);
   img.src = `/api/still?t=${t.toFixed(4)}&w=${Math.min(S.still.w, maxTex)}${q}`;
+}
+function loadFine(t, base, fine) {
+  fineBusy = true; const img = new Image(), sig = base + fine;
+  const done = ok => {
+    fineBusy = false;
+    if (ok && sig === stillWanted(video.currentTime) + stillFx(video.currentTime).fine) putStill(img, t, 2, sig, base);
+    if (ok && fineWant === sig) fineWant = '';
+    if (!ok) say('The seam as a render makes it could not be worked out for this frame; it shows the quick one.', 6000);
+  };
+  img.onload = () => { if (img.decode) img.decode().then(() => done(true), () => done(true)); else done(true); };
+  img.onerror = () => done(false);
+  img.src = `/api/still?t=${t.toFixed(4)}&w=${Math.min(S.still.w, maxTex)}${stillFx(t).q}${fine}`;
 }
 function sharpNote(st) {
   sharpAvail = st.available;
@@ -5374,12 +5517,17 @@ $('size').onchange = () => {
   try { localStorage.setItem('look360.level', o.dataset.level); } catch (e) { /* private window */ }
   if (Math.abs(shapeRatio(o.dataset.shape) - S.aspect) > 1e-3) { setShape(o.dataset.shape); setDirty(true); say('The picture is now ' + o.dataset.shape + ': the preview shows it, and it is saved with the plan.'); }
 };
+function initBits() {
+  let kept = ''; try { kept = localStorage.getItem('look360.bits') || ''; } catch (e) { /* private window */ }
+  $('bits10').checked = !S.dive && (S.bits === 10 || kept === '10'); $('bits10').disabled = S.dive;
+}
 let polling = null;
 async function render(only) {
   const [w, h] = $('size').value.split('x').map(Number);
-  try { await api('/api/render', {shots, only, w, h, join: only === null && $('join').checked}); pollJob(); }
+  try { await api('/api/render', {shots, only, w, h, join: only === null && $('join').checked, bits: $('bits10').checked ? 10 : 8}); pollJob(); }
   catch (e) { say('Render not started: ' + e.message, 6000); }
 }
+$('bits10').onchange = () => { try { localStorage.setItem('look360.bits', $('bits10').checked ? '10' : '8'); } catch (e) { /* private window */ } };
 $('rshot').onclick = () => render(sel); $('rall').onclick = () => render(null);
 $('rframe').onclick = async () => {      // the frame on screen as a picture
   const sh = shot(), t = shownT(), [w, h] = $('size').value.split('x').map(Number);
