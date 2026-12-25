@@ -116,7 +116,7 @@ All on the plan or on a shot.
 
 | key | what it does | when |
 | --- | --- | --- |
-| `"rolling_shutter": true` | stabilises every sensor row with the camera rotation of its own moment | anything shot in motion: it removes the wobble that shake leaves in a stabilised picture |
+| `"rolling_shutter": true` | use the camera readout to correct shake row by row. A number specifies milliseconds | automatic on exposure-timed X4 and X4 Air recordings with a known readout. Set `false` to turn it off |
 | `"seam_steady": "static"` | holds the stitch seam still for the shot (a number is a smoothing time in seconds) | the seam lies inside a wide frame and something close, such as the carrier, sits on it |
 | `"seam_blend": "frame"` | goes back to the older blend, worked out anew in every frame; the default (`"steady"`) evens the two lenses out by their difference at the seam alone, held steady over almost a second | a plan has to render as before 2026-12-24. The older blend leaves a faint line at the seam and drifting clouds on snow, sand or plain sky |
 | `"defog": true` | measures a fogged or smeared patch on each lens over the shot and removes its grey veil (a number is the strength; `true` is 1.8) | haze that stays at the same place of the frame while the scene moves behind it |

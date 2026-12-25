@@ -7,7 +7,7 @@ with the same maths as the renderer: the plan's keyframes (smoothstep or spline 
 per-frame gyro rotation that keeps world coordinates level, the ``curve`` projection, and the look
 (colour filter and hand controls, the finishing kernel's maths in a fragment shader).  Whenever the
 video stands still, the frame is stitched from the camera file at full resolution with the shot's
-fog removal and seam setting; sharpening, rolling-shutter correction, clean-up and fades only
+fog removal and seam setting. Rolling shutter is corrected live. Sharpening, clean-up and fades only
 exist in a render.  Rendering runs ``look360 render`` on the plan as edited.
 
 The server binds to 127.0.0.1 only, checks the Host header and requires a custom request header on
@@ -35,12 +35,13 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-from .calib import (load_seam_flow, parse_insv_calibration, save_seam_flow, seam_flow_slice, seam_row,
+from .calib import (load_seam_flow, parse_insv_calibration, save_seam_flow, seam_flow_slice, seam_row, sensor_rows,
                     solve_clip_seam_flow, steady_seam_flow)
 from . import detect
 from .enhance import enhance_plan
 from .fog import FOG_STRENGTH, estimate_fog_tables
-from .gyro import build_flowstate_rotations, video_frame_index
+from .gyro import (build_flowstate_rotations, parse_insv_imu, readout_ms,
+                   readout_rotations, video_frame_index)
 from .insv import video_frame_count
 from .mctf import (GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, grade_value, grade_values, look_name,
                    look_values)
@@ -90,13 +91,14 @@ _SHOT_KEYS = ("name", "start", "end", "yaw", "pitch", "fov", "keyframes", "ease"
               "speed", "speeds", "cuts")
 
 
-def shot_fx(plan: dict, raw: dict | None) -> dict:
+def shot_fx(plan: dict, raw: dict | None, *, auto_readout: bool = False) -> dict:
     """The corrections and finish in force for a shot (plan-level keys, then the shot's own), in
     the form the page edits: fog removal strength (0 = off), rolling-shutter readout (-1 = the
     camera file's own, 0 = off), seam steadiness (seconds, or "static"), clean-up radius ("auto": two
     passes as strong as the shot's noise asks for) and strength, the lens corrections, fades in seconds."""
     f = Finish.from_plan(plan, raw)
-    return {"defog": round(f.defog, 4), "rolling_shutter": f.rolling_shutter,
+    rs = f.rolling_shutter if f.rolling_shutter is not None else (-1.0 if auto_readout else 0.0)
+    return {"defog": round(f.defog, 4), "rolling_shutter": rs,
             "seam_steady": "static" if math.isinf(f.seam_steady) else f.seam_steady,
             "denoise": "auto" if f.guided else int(f.denoise), "denoise_strength": f.strength,
             "color_match": f.color_match, "parallax": f.parallax, "seam_blend": f.seam_blend, "deflicker": f.deflicker,
@@ -283,6 +285,23 @@ class Editor:
         if rot is None:
             rot = (((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),) * max(1, len(self.pts))
         self.rotations = rot
+        self.camera_ms = None
+        self.auto_readout = False
+        self.readouts: dict[float, bytes] = {}
+        if self.has_gyro and self.calib:
+            track = parse_insv_imu(insv)
+            self.auto_readout = bool(readout_ms(track, None))
+            if track:
+                # Include the camera readout even for a plan that starts with it
+                # switched off. The checkbox and undo can then change it live.
+                settings = {-1.0, Finish.from_plan(plan).rolling_shutter}
+                settings.update(Finish.from_plan(plan, sh).rolling_shutter for sh in plan.get("shots", []))
+                for setting in settings:
+                    ms = readout_ms(track, setting)
+                    if ms and ms not in self.readouts:
+                        rows = readout_rotations(track, self.calib.camera, 0, len(rot), ms)
+                        self.readouts[ms] = array.array("f", (v for row in rows for v in row)).tobytes()
+                self.camera_ms = track.rolling_shutter_ms
         self.rot_bytes = array.array("f", (v for m in rot for row in m for v in row)).tobytes()
         try:
             self.full_size = sphere_size(insv)
@@ -290,6 +309,9 @@ class Editor:
             self.full_size, self.can_still = (0, 0), False
 
     # ---- plan <-> browser
+    def _fx(self, raw: dict | None) -> dict:
+        return shot_fx(self.plan, raw, auto_readout=self.auto_readout)
+
     def client_shots(self) -> list[dict]:
         cf = str(self.plan.get("coord_frame", "camera")).lower()
         ease = str(self.plan.get("ease", "smoothstep")).lower()
@@ -303,7 +325,7 @@ class Editor:
             out.append({"src": i, "name": sh.name or f"shot_{i + 1}", "start": sh.start, "end": sh.end,
                         # stretches of the clip that are left out of the shot
                         "cuts": [[round(a, 3), round(b, 3)] for a, b in sh.cuts or []],
-                        "ease": sh.ease, "curve": sh.curve, "look": look, "grade": grade, "fx": shot_fx(self.plan, raw),
+                        "ease": sh.ease, "curve": sh.curve, "look": look, "grade": grade, "fx": self._fx(raw),
                         # of every keyframe: time, yaw, pitch, field of view, projection (0 flat ... 1 wide),
                         # how the camera gets from it to the next keyframe, and how fast that stretch plays
                         "keyframes": [[round(t, 3), round(y, 3), round(p, 3), round(f, 3), round(c, 3), tr, sp]
@@ -320,6 +342,7 @@ class Editor:
             "aspect_name": str(self.plan.get("aspect") or "16:9"),
             "out_w": w, "out_h": h, "out_dir": str(self.out_dir), "has_gyro": self.has_gyro,
             "shots": self.client_shots(),
+            "readouts": list(self.readouts), "camera_ms": self.camera_ms,
             "objects": clean_objects(self.plan.get("objects")),
             "looks": {name: {"title": LOOK_TITLES.get(name, name), "values": look_values(name)} for name in LOOKS},
             "transitions": list(TRANSITIONS),
@@ -333,7 +356,7 @@ class Editor:
                        "title": detect.FINDER_TITLE, "size": detect.FINDER_SIZE},
             "strip": {"available": self.can_strip(), "w": min(STRIP_W, self.full_size[0] or STRIP_W),
                       "keys": [round(t, 4) for t in self.key_pts] if self.can_strip() else []},
-            "fog_strength": FOG_STRENGTH, "fx_default": shot_fx(self.plan, None),
+            "fog_strength": FOG_STRENGTH, "fx_default": self._fx(None),
             "grade_limits": GRADE_LIMITS, "bits": Finish.from_plan(self.plan).bits,
             "dive": bool(self.plan.get("dive_case")),
             "library": self.library, "draft": self.draft if self.library else None,
@@ -428,7 +451,7 @@ class Editor:
             if isinstance(c.get("fx"), dict):
                 # corrections and finish: only what was changed in the editor is written into the shot
                 known_fx = isinstance(src, int) and 0 <= src < len(raws)
-                _apply_fx(raw, c["fx"], shot_fx(self.plan, raws[src] if known_fx else None))
+                _apply_fx(raw, c["fx"], self._fx(raws[src] if known_fx else None))
             if isinstance(c.get("grade"), dict):
                 # the look as set in the editor; written into the shot only when it differs from what
                 # the plan gives this shot anyway (then in full: a "look" to start from + what was
@@ -721,7 +744,7 @@ class Editor:
         shots = []
         for raw in self.plan.get("shots", []):
             try:
-                fx = shot_fx(self.plan, raw)
+                fx = self._fx(raw)
                 start, end = float(raw.get("start")), float(raw.get("end"))
                 span = raw.get("defog_span") or (start, end)
                 if fx["defog"] > 0.0:
@@ -1180,6 +1203,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(ed.file_info())
             except (LookError, OSError) as exc:
                 return self._json({"error": str(exc)}, 500)
+        if path == "/api/readouts" and ed.readouts:
+            return self._send(200, sensor_rows(ed.calib) + b"".join(ed.readouts.values()), "application/octet-stream")
         if path == "/api/rotations":
             return self._send(200, ed.rot_bytes, "application/octet-stream")
         if path == "/api/job":
@@ -1570,7 +1595,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
    Speed: every stretch has its own (0.5x to 20x; the shot's own field sets all of them). The preview plays each stretch at its speed (a browser plays 16x at most); a render skips or repeats frames and plays the sound at the same speed.
    Trimming: drag the ends of the selected shot's bar on the timeline, or set start and end. To leave out a stretch in the middle, put the playhead where it begins and press "from here" (<kbd>I</kbd>), put it where the picture should come back and press "to here" (<kbd>O</kbd>), then "Cut out" (<kbd>X</kbd>); "Keep only" makes the marked stretch the whole shot. Any number of cuts: each shows as a gap in the shot's bar, its ends can be dragged, and the "x" in the list puts it back. The shot stays one shot and renders as one clip with the pieces joined; playing skips what is cut (start inside a cut to watch it).
    The preview shows framing, motion and the look; a paused frame is shown at the camera's full resolution, with the shot's fog removal and seam setting.
-   Sharpening, rolling-shutter correction, clean-up and fades only appear in a render.
+   Rolling shutter updates live. Sharpening, clean-up and fades only appear in a render.
    Output size, at the bottom of this panel, sets the shape of the picture (landscape, portrait, square: the preview takes it at once and the plan keeps it) and how large it is rendered. Render is always there: this shot or all shots, with a bar that shows how far it is; "Picture of this frame" saves the frame on screen as a JPEG, as a render shows it.</div>
   </div>
   </div>
@@ -1868,6 +1893,17 @@ const VS = 'attribute vec2 p;varying vec2 vUv;void main(){vUv=p;gl_Position=vec4
 const FS = `precision highp float;varying vec2 vUv;uniform sampler2D T;uniform sampler2D LOW;uniform sampler2D TON;
 uniform mat3 M;uniform mat3 CF;uniform vec2 HW;uniform float D;uniform float G;uniform float MODE;uniform vec2 LSZ;
 uniform vec4 GA;uniform vec4 GB;uniform vec4 GC;uniform vec2 GD;
+uniform sampler2D ROW;uniform bool RS;uniform vec3 TURN[5];
+vec2 sphereUV(vec3 q){return vec2(atan(q.x,q.z)/6.28318530718+.5,.5-asin(clamp(q.y,-1.,1.))/3.14159265359);}
+// Same five knots and small-angle rotation as stitch.py rs_ray. WebGL 1
+// needs constant indices for the uniform array on some drivers.
+vec3 readout(vec3 d, float row){
+ float f=row*4.;
+ vec3 q=f<2. ? (f<1. ? mix(TURN[0],TURN[1],f) : mix(TURN[1],TURN[2],f-1.))
+             : (f<3. ? mix(TURN[2],TURN[3],f-2.) : mix(TURN[3],TURN[4],f-3.));
+ vec3 c=cross(q,d);
+ return normalize(d+c+.5*cross(q,c));
+}
 float toneExp(float m){float ws=clamp(1.-m/.55,0.,1.);float wh=clamp((m-.45)/.55,0.,1.);return exp2(-(GC.x*ws*ws+GC.y*wh*wh));}
 float pw(float t,float e){return t>0.?pow(t,e):0.;}
 float tap4(sampler2D s,vec2 uv,vec2 o,int ch){
@@ -1877,7 +1913,8 @@ void main(){
  vec2 v=vUv*HW; vec3 d;
  if(D<=0.){d=vec3(v,1.);}else{float k2=dot(v,v)/((D+1.)*(D+1.));float c=(sqrt(1.+k2*(1.-D*D))-k2*D)/(1.+k2);d=vec3(v*((D+c)/(D+1.)),c);}
  vec3 q=normalize(M*d);
- vec2 uv=vec2(atan(q.x,q.z)/6.28318530718+.5,.5-asin(clamp(q.y,-1.,1.))/3.14159265359);
+ vec2 uv=sphereUV(q);
+ if(RS)uv=sphereUV(readout(q,texture2D(ROW,uv).r));
  vec3 col=clamp(CF*texture2D(T,uv).rgb,0.,1.);
  float y=dot(col,vec3(.2126,.7152,.0722));
  if(MODE>.5){gl_FragColor=vec4(y,y,y,1.);return;}
@@ -1950,7 +1987,7 @@ function mkTargets() {
 }
 function initGL() {
   if (!gl) { say('WebGL is not available in this browser: no preview.', 60000); return; }
-  [prog, uni] = mkProg(FS, ['T', 'LOW', 'TON', 'M', 'CF', 'HW', 'D', 'G', 'MODE', 'LSZ', 'GA', 'GB', 'GC', 'GD']);
+  [prog, uni] = mkProg(FS, ['T', 'LOW', 'TON', 'ROW', 'RS', 'TURN[0]', 'M', 'CF', 'HW', 'D', 'G', 'MODE', 'LSZ', 'GA', 'GB', 'GC', 'GD']);
   [progDn, uniDn] = mkProg(FS_DN, ['A', 'SSZ']);
   [progTone, uniTone] = mkProg(FS_TONE, ['LOW', 'WIDE', 'WSZ', 'P', 'SH']);
   const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -1961,6 +1998,25 @@ function initGL() {
 }
 function pass(target, w, h) { gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.fb : null); gl.viewport(0, 0, target ? target.w : w, target ? target.h : h); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); }
 function bindTex(unit, t) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); }
+const readouts = new Map();
+async function loadReadouts() {
+  if (!gl || !S.readouts.length) return;
+  const buf = await (await fetch('/api/readouts')).arrayBuffer();
+  const w = 256, h = w / 2, floats = rot.length / 9 * 15;
+  // One byte per lookup texel, then five vec3s per frame per configured readout.
+  gl.activeTexture(gl.TEXTURE3); mkTex();
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, w, h, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, new Uint8Array(buf, 0, w*h));
+  gl.activeTexture(gl.TEXTURE0);
+  gl.useProgram(prog); gl.uniform1i(uni.ROW, 3);
+  S.readouts.forEach((ms, i) => readouts.set(ms, new Float32Array(buf, w*h + 4*i*floats, floats)));
+}
+function setReadout(f, sh) {
+  const ms = (sh && sh.fx || S.fx_default).rolling_shutter;
+  const table = readouts.get(ms < 0 ? S.camera_ms : ms);
+  gl.uniform1i(uni.RS, table ? 1 : 0);
+  if (table) gl.uniform3fv(uni['TURN[0]'], table.subarray(f * 15, f * 15 + 15));
+}
 function fitCanvas() {
   const st = $('stage'), aw = st.clientWidth, ah = st.clientHeight, a = S ? S.aspect : 16 / 9;
   let w = aw, h = aw / a; if (h > ah) { h = ah; w = ah * a; }
@@ -1998,7 +2054,7 @@ function draw() {
   // the look: black, white, 1 / gamma, contrast | saturation, chroma offsets, clarity | shadows, highlights, tone, on
   const g = sh && sh.grade && !showBefore ? sh.grade : null;
   const toneOn = !!g && (g.brightness !== 0 || g.shadows !== 0 || g.highlights !== 0), lowOn = !!g && tg && (toneOn || g.clarity > 0);
-  gl.useProgram(prog); bindTex(0, tex);
+  gl.useProgram(prog); bindTex(0, tex); setReadout(f, sh);
   gl.uniformMatrix3fv(uni.M, false, new Float32Array([M[0], M[3], M[6], M[1], M[4], M[7], M[2], M[5], M[8]]));
   gl.uniform2f(uni.HW, hw, hw / S.aspect); gl.uniform1f(uni.D, d); gl.uniform1i(uni.T, 0); gl.uniform1i(uni.LOW, 1); gl.uniform1i(uni.TON, 2);
   gl.uniformMatrix3fv(uni.CF, false, stillOn && stillLvl >= 2 ? CF_STILL : CF_NONE);
@@ -2330,7 +2386,7 @@ function buildKeyTable() {
 // shader with that keyframe's view (no look) into a small target and kept as a JPEG data URL.
 let thTex = null, thTarget = null, thQueue = [], thBusy = null, thHold = false;
 const thCache = new Map();
-const thSig = (sh, k) => [k[0].toFixed(3), k[1].toFixed(1), k[2].toFixed(1), k[3].toFixed(1), k[4].toFixed(2)].join('|');
+const thSig = (sh, k) => [k[0].toFixed(3), k[1].toFixed(1), k[2].toFixed(1), k[3].toFixed(1), k[4].toFixed(2), (sh.fx || S.fx_default).rolling_shutter].join('|');
 function queueThumbs() {
   const sh = shot(); if (!sh || !gl || !prog || !rot) return;
   const keys = [], objs = [], rows = $('kt').querySelectorAll('.kf');
@@ -2362,7 +2418,7 @@ function renderThumb(job) {
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, thTex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v3);
   const f = frameOf(k[0]), R = rot.subarray(f * 9, f * 9 + 9), M = mul3(R, v360(k[1], k[2])), hw = halfWidth(k[3], k[4]);
-  gl.useProgram(prog);
+  gl.useProgram(prog); setReadout(f, shot());
   gl.uniformMatrix3fv(uni.M, false, new Float32Array([M[0], M[3], M[6], M[1], M[4], M[7], M[2], M[5], M[8]]));
   gl.uniform2f(uni.HW, hw, hw / S.aspect); gl.uniform1f(uni.D, k[4]); gl.uniform1i(uni.T, 0); gl.uniform1i(uni.LOW, 1); gl.uniform1i(uni.TON, 2);
   gl.uniformMatrix3fv(uni.CF, false, CF_NONE);
@@ -3495,7 +3551,7 @@ function drawTile(target, srcMode, t, yaw, pitch, fov) {    // a flat view of th
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, srcMode === 'detTex' ? detTex : srcMode === 'ahead' ? aheadTex : tex);
   const R = rotAt(t), M = mul3(R, v360(yaw, pitch)), hw = Math.tan(fov * D2R * 0.5);
-  gl.useProgram(prog);
+  gl.useProgram(prog); setReadout(frameOf(t), shot());
   gl.uniformMatrix3fv(uni.M, false, new Float32Array([M[0], M[3], M[6], M[1], M[4], M[7], M[2], M[5], M[8]]));
   gl.uniform2f(uni.HW, hw, hw); gl.uniform1f(uni.D, 0); gl.uniform1i(uni.T, 0); gl.uniform1i(uni.LOW, 1); gl.uniform1i(uni.TON, 2);
   gl.uniformMatrix3fv(uni.CF, false, (srcMode === 'screen' ? stillShown() && stillLvl >= 2 : srcMode === 'ahead' ? false : detTexStill) ? CF_STILL : CF_NONE);
@@ -5202,7 +5258,7 @@ const fxSet = fn => () => { const sh = shot(); if (!sh || !sh.fx) return; pushUn
 const fxNum = (id, dflt, lo, hi) => { const v = parseFloat($(id).value); return clamp(isFinite(v) ? v : dflt, lo, hi); };
 $('fxfog').onchange = fxSet(f => { f.defog = $('fxfog').checked ? fxNum('fxfogs', S.fog_strength, 0.2, 4) : 0; });
 $('fxfogs').onchange = fxSet(f => { f.defog = fxNum('fxfogs', S.fog_strength, 0.2, 4); });
-$('fxrs').onchange = fxSet(f => { f.rolling_shutter = $('fxrs').checked ? -1 : 0; });
+$('fxrs').onchange = fxSet(f => { f.rolling_shutter = $('fxrs').checked ? -1 : 0; queueThumbs(); });
 $('fxseam').onchange = fxSet(f => { const v = $('fxseam').value; f.seam_steady = v === 'static' ? 'static' : parseFloat(v); });
 $('fxdn').onchange = fxSet(f => { f.denoise = $('fxdn').value === 'auto' ? 'auto' : parseInt($('fxdn').value, 10) || 0; });
 $('fxpar').onchange = fxSet(f => { f.parallax = $('fxpar').checked; });
@@ -5579,6 +5635,7 @@ async function start() {
   showTab(tab);
   try { if (localStorage.getItem('look360.stick') === '0') setLook(true); } catch (e) { /* private window */ }
   const buf = await (await fetch('/api/rotations')).arrayBuffer(); rot = new Float32Array(buf);
+  await loadReadouts();
   if (!S.has_gyro) say('This clip has no gyro track: the preview is in camera coordinates.', 6000);
   let want = null; try { want = localStorage.getItem('look360.pq'); } catch (e) { /* private window */ }
   sharpNote(S.sharp); if (gl) maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);

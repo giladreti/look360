@@ -40,11 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .gyro import (
-    RS_AXIS,
-    RS_OFFSET_BY_CAMERA, RS_OFFSET_MS,
-    RS_REAR_FLIP,
     RS_SAMPLES,
-    RS_SIGN,
     Mat3,
     build_flowstate_rotations,
     cam_to_world,
@@ -53,12 +49,14 @@ from .gyro import (
     matmul,
     nearest_frame as _nearest_frame,
     parse_insv_imu,
-    rolling_shutter_vectors,
+    readout_geometry,
+    readout_ms,
+    readout_rotations,
     v360_matrix,
     video_frame_index,
     world_to_v360,
 )
-from .calib import _dive_case_on, parse_insv_calibration, seam_base
+from .calib import _dive_case_on, parse_insv_calibration, seam_base, sensor_rows
 from .media import MediaInfo, inspect
 from .fog import estimate_fog_tables
 from .lensfix import LensFix, denoise_strength, measure_flicker, measure_noise
@@ -657,8 +655,41 @@ def _sendcmd_flowstate(
     return path, init_ypr
 
 
+def _rolling_shutter(insv: Path, camera: str, setting: float | None, start: int, end: int,
+                     show: bool) -> RollingShutter | None:
+    if setting == 0:
+        return None
+    track = parse_insv_imu(insv)
+    ms = readout_ms(track, setting)
+    if track and ms:
+        rows = readout_rotations(track, camera, start, end, ms)
+        if show:
+            print(f"  rolling shutter: {ms:.2f} ms readout corrected")
+        axis, flip = readout_geometry()
+        return RollingShutter(rows, RS_SAMPLES, axis=axis, rear_flip=flip)
+    if show and setting is not None:
+        print("  rolling shutter: no readout time in the file, not corrected")
+    return None
+
+
+# A stitched master has the same lens ambiguity as the WebGL preview. Sample its
+# calibrated row map with horizontal wrap and vertical clamp, then turn the ray.
+_SPHERE_ROWS_CL = """
+__constant uchar ROWS[256 * 128] = {{ {rows} }};
+inline float sensor_row(float u, float v) {{
+    float x = u * 256.f - 0.5f;
+    float y = clamp(v * 128.f - 0.5f, 0.f, 127.f);
+    int i = (int)floor(x) & 255, j = (i + 1) & 255;
+    int a = (int)y * 256, b = min(a + 256, 127 * 256);
+    return mix(mix((float)ROWS[a+i], (float)ROWS[a+j], x-floor(x)),
+               mix((float)ROWS[b+i], (float)ROWS[b+j], x-floor(x)), y-floor(y)) / 255.f;
+}}
+"""
+
+
 _OPENCL_FLOWSTATE_TEMPLATE = """\
 #define N_FRAMES {n_frames}
+{readout}
 __constant float MATS[N_FRAMES * 10] = {{
 {mat_rows}
 }};
@@ -702,6 +733,11 @@ __kernel void eq2flat_linear(__write_only image2d_t dst,
 
     float u = atan2(dx, dz) * 0.15915494309189535f + 0.5f;
     float v = 0.5f - asin(clamp(dy, -1.0f, 1.0f)) * 0.3183098861837907f;
+#ifdef RS_N
+    float3 r = rs_ray((float3)(dx, dy, dz), index, sensor_row(u, v));
+    u = atan2(r.x, r.z) * 0.15915494309189535f + 0.5f;
+    v = 0.5f - asin(clamp(r.y, -1.0f, 1.0f)) * 0.3183098861837907f;
+#endif
     int2 ssz = get_image_dim(src);
     float half_py = 0.5f / (float)ssz.y;
     v = clamp(v, half_py, 1.0f - half_py);
@@ -737,6 +773,11 @@ __kernel void eq2flat_cubic(__write_only image2d_t dst,
     int2 ssz = get_image_dim(src);
     float u = atan2(dx, dz) * 0.15915494309189535f + 0.5f;
     float v = 0.5f - asin(clamp(dy, -1.0f, 1.0f)) * 0.3183098861837907f;
+#ifdef RS_N
+    float3 r = rs_ray((float3)(dx, dy, dz), index, sensor_row(u, v));
+    u = atan2(r.x, r.z) * 0.15915494309189535f + 0.5f;
+    v = 0.5f - asin(clamp(r.y, -1.0f, 1.0f)) * 0.3183098861837907f;
+#endif
     float fx = u * (float)ssz.x - 0.5f;
     float fy = v * (float)ssz.y - 0.5f;
     int ix = (int)floor(fx);
@@ -991,25 +1032,8 @@ def _reframe_direct(
             print(f"  noise: {noise:.1f} levels of 255 -> clean-up at strength {fin.strength:.2f}")
     # with a clean-up pass the shot is stitched at the lens' native scale and enlarged afterwards
     ww, wh = fin.work_size(w, h) if fin else (w, h)
-    rolling = None
-    if finish is not None and finish.rolling_shutter != 0.0 and dive is None:
-        # rolling shutter: every lens row is asked for the camera rotation of its own exposure moment
-        track = parse_insv_imu(insv)
-        ms = finish.rolling_shutter if finish.rolling_shutter > 0.0 else (track.rolling_shutter_ms if track else None)
-        if ms:
-            sign = float(os.environ.get("LOOK360_RS_SIGN", RS_SIGN))
-            rs_rows = rolling_shutter_vectors(
-                insv, f_start, f_end, readout_s=sign * ms / 1000.0,
-                offset_s=float(os.environ.get("LOOK360_RS_OFFSET_MS",
-                                              RS_OFFSET_BY_CAMERA.get(getattr(calib, "camera", ""), RS_OFFSET_MS))) / 1000.0, n=RS_SAMPLES,
-                track=track)                            # read above: not parsed a second time
-            if rs_rows:
-                rolling = RollingShutter(
-                    rs_rows, RS_SAMPLES, axis=int(os.environ.get("LOOK360_RS_AXIS", RS_AXIS)),
-                    rear_flip=bool(int(os.environ.get("LOOK360_RS_REAR_FLIP", int(RS_REAR_FLIP)))))
-        if show_progress:
-            print(f"  rolling shutter: {ms:.2f} ms readout corrected" if rolling else
-                  "  rolling shutter: no readout time in the file, not corrected")
+    setting = finish.rolling_shutter if finish is not None else None
+    rolling = None if dive else _rolling_shutter(insv, calib.camera, setting, f_start, f_end, show_progress)
     fog = None
     if finish is not None and finish.defog > 0.0 and dive is None and info.kind == "dual2":
         # lens fog: a per-lens map of the veil, measured over the shot (see look360.fog)
@@ -1199,6 +1223,7 @@ def _reframe_flowstate_opencl(
     interp: str,
     audio: bool,
     ease: str = "smoothstep",
+    readout: str = "",
     show_progress: bool = True,
 ) -> Path:
     """Zero-copy VAAPI -> OpenCL 3D SO(3) FlowState GPU shader -> VAAPI encode."""
@@ -1214,7 +1239,7 @@ def _reframe_flowstate_opencl(
     with tempfile.TemporaryDirectory() as td:
         cl_path = Path(td) / "flowstate.cl"
         cl_path.write_text(_OPENCL_FLOWSTATE_TEMPLATE.format(
-            n_frames=n_out,
+            n_frames=n_out, readout=readout,
             mat_rows=",\n".join(mat_rows),
         ))
 
@@ -1272,6 +1297,8 @@ def _reframe_flowstate(
     out: Path,
     rotations: tuple[Mat3, ...],
     *,
+    insv: Path,
+    rolling_shutter: float | None,
     w: int,
     h: int,
     crf: int,
@@ -1299,10 +1326,17 @@ def _reframe_flowstate(
     if (info.kind == "equirect"
             and chosen_enc in ("vaapi", "h264_vaapi")
             and has_opencl()):
+        readout = ""
+        calib = parse_insv_calibration(insv) if rolling_shutter != 0 else None
+        if calib:
+            rolling = _rolling_shutter(insv, calib.camera, rolling_shutter, f_start, f_end, show_progress)
+            if rolling:
+                readout = (f"#define N_VIEW N_FRAMES\n#define RS_N {rolling.n}\n" + rolling.cl_source()
+                           + _SPHERE_ROWS_CL.format(rows=",".join(map(str, sensor_rows(calib)))))
         return _reframe_flowstate_opencl(
             info, world_kfs, pts, kf_pts, rotations, f_start, f_end, out,
             w=w, h=h, crf=crf, chosen_enc=chosen_enc, interp=interp,
-            audio=audio, ease=shot.easing, show_progress=show_progress,
+            audio=audio, ease=shot.easing, readout=readout, show_progress=show_progress,
         )
 
     seek_t, skip = _keyframe_seek_plan(pts, kf_pts, f_start)
@@ -1369,6 +1403,7 @@ def reframe(info: MediaInfo, shot: Shot, out: Path, *, out_w: int = 3840,
             out_h: int = 2160, crf: int = 18, preset: str = "medium",
             enc: str = "auto", interp: str = "cube", audio: bool = True,
             stabilize: bool | None = None,
+            rolling_shutter: float | None = None,
             overscan: float = 1.18,
             insv: Path | str | None = None,
             workdir: Path | None = None,
@@ -1395,7 +1430,7 @@ def reframe(info: MediaInfo, shot: Shot, out: Path, *, out_w: int = 3840,
                 rotations = build_flowstate_rotations(insv_path, horizon_lock=shot.horizon_lock)
         if rotations is not None:
             return _reframe_flowstate(
-                info, shot, out, rotations,
+                info, shot, out, rotations, insv=insv_path, rolling_shutter=rolling_shutter,
                 w=w, h=h, crf=crf, preset=preset,
                 chosen_enc=chosen_enc, interp=interp,
                 audio=audio, workdir=workdir,
@@ -1702,6 +1737,9 @@ def reframe_direct(insv: Path, shot: Shot, out: Path, dive: DiveSpec | None = No
         if rotations is None:
             raise LookError(f"{insv.name}: no IMU track for 3D stabilization (render with --no-stabilize)")
     else:
+        # A camera-locked shot does not implicitly ask for gyro corrections.
+        if finish is None or finish.rolling_shutter is None:
+            finish = dataclasses.replace(finish or Finish(), rolling_shutter=0.0)
         # camera-locked view: yaw / pitch are plain camera-sphere angles on every frame
         ident: Mat3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         rotations = (ident,) * len(video_frame_index(insv)[0])
@@ -2044,7 +2082,9 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
             if sh.cuts:
                 raise LookError(f"shot '{sh.name}': \"cuts\" need a direct render (a plan with 'insv', "
                                 "without --from-master)")
+            rs = Finish.from_plan(plan, plan["shots"][i - 1]).rolling_shutter
             reframe(info, sh, out, out_w=w, out_h=h, crf=crf,
+                    rolling_shutter=0.0 if plan.get("dive_case") else rs,
                     preset=preset, interp=interp, audio=audio,
                     stabilize=stabilize, insv=insv_src,
                     show_progress=show_progress)

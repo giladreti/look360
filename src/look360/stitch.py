@@ -570,6 +570,30 @@ def view_half_width(fov_deg: float, curve: float = 0.0) -> float:
     return (curve + 1.0) * math.sin(half) / (curve + math.cos(half))
 
 
+_RS_RAY_CL = """\
+// Rolling shutter.  Per output frame RS_N rotation vectors (camera-sphere frame, rad): vector k takes
+// the ray of a still world point at the frame's own time to its ray at the moment the sensor reads
+// the lens image at k / (RS_N - 1) of its height (width).
+__constant float RSQ[N_VIEW * RS_N * 3] = {{
+{rs_rows}
+}};
+
+// Where the world point seen along ``d`` at the frame's own time is when image position ``pos``
+// (0..1 along the readout) is exposed
+inline float3 rs_ray(float3 d, unsigned int index, float pos) {{
+    int base = min((int)index, N_VIEW - 1) * RS_N * 3;
+    float f = clamp(pos, 0.0f, 1.0f) * (float)(RS_N - 1);
+    int i0 = min((int)f, RS_N - 2);
+    float t = f - (float)i0;
+    int b = base + i0 * 3;
+    float3 q = (float3)(RSQ[b] * (1.0f - t) + RSQ[b + 3] * t,
+                        RSQ[b + 1] * (1.0f - t) + RSQ[b + 4] * t,
+                        RSQ[b + 2] * (1.0f - t) + RSQ[b + 5] * t);
+    float3 c1 = cross(q, d);
+    return normalize(d + c1 + 0.5f * cross(q, c1));
+}}"""
+
+
 _OPENCL_STITCH_TEMPLATE = """\
 #define OUT_W {out_w}
 #define BELT_W 720
@@ -709,27 +733,7 @@ inline float3 project_lens(__constant float *cal, float vx, float vy, float vz, 
 }}
 
 #if RS_N > 0
-// Rolling shutter.  Per output frame RS_N rotation vectors (camera-sphere frame, rad): vector k takes
-// the ray of a still world point at the frame's own time to its ray at the moment the sensor reads
-// the lens image at k / (RS_N - 1) of its height (width).
-__constant float RSQ[N_VIEW * RS_N * 3] = {{
-{rs_rows}
-}};
-
-// Where the world point seen along ``d`` at the frame's own time is when image position ``pos``
-// (0..1 along the readout) is exposed
-inline float3 rs_ray(float3 d, unsigned int index, float pos) {{
-    int base = min((int)index, N_VIEW - 1) * RS_N * 3;
-    float f = clamp(pos, 0.0f, 1.0f) * (float)(RS_N - 1);
-    int i0 = min((int)f, RS_N - 2);
-    float t = f - (float)i0;
-    int b = base + i0 * 3;
-    float3 q = (float3)(RSQ[b] * (1.0f - t) + RSQ[b + 3] * t,
-                        RSQ[b + 1] * (1.0f - t) + RSQ[b + 4] * t,
-                        RSQ[b + 2] * (1.0f - t) + RSQ[b + 5] * t);
-    float3 c1 = cross(q, d);
-    return normalize(d + c1 + 0.5f * cross(q, c1));
-}}
+{rs_code}
 #endif
 
 // A camera-sphere ray in the front / rear lens image.  With the rolling-shutter table the lens is
@@ -1889,6 +1893,11 @@ class RollingShutter:
     axis: int = 0
     rear_flip: bool = False
 
+    def cl_source(self) -> str:
+        """Shared by the direct lens projection and the equirectangular GPU reframe."""
+        data = ",\n".join("  " + ", ".join(f"{v:.7f}f" for v in row) for row in self.rows)
+        return _RS_RAY_CL.format(rs_rows=data)
+
 
 def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ratio: float, *,
                     key_base: float = 0.0, view_mats: list[tuple[float, ...]] | None = None,
@@ -1928,8 +1937,7 @@ def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ra
         rs_n=rolling.n if rolling and view_mats else 0,
         rs_axis=rolling.axis if rolling else 0,
         rs_rear_flip=1 if rolling and rolling.rear_flip else 0,
-        rs_rows=",\n".join("  " + ", ".join(f"{v:.7f}f" for v in row)
-                           for row in (rolling.rows if rolling and view_mats else [])),
+        rs_code=rolling.cl_source() if rolling and view_mats else "",
         view_curved=1 if view_curve > 0.0 else 0,
         view_curve=max(0.0, view_curve),
         view_dir=VIEW_DIR_CL,

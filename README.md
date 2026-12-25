@@ -13,8 +13,9 @@ Python; ffmpeg does the pixel work, on the GPU.
 - **Stitches from the camera file.** Each lens is projected with the factory
   calibration stored in the `.insv`; the seam shifts with the scene to hide parallax
   and is blended in several frequency bands.
-- **Stabilises in 3D** with the camera's gyro, keeps the horizon level, and can
-  correct rolling shutter row by row.
+- **Stabilises in 3D** with the camera's gyro and keeps the horizon level. On
+  X4 and X4 Air footage with exposure timing, the preview and GPU render use
+  the middle of each exposure and correct rolling shutter row by row.
 - **Reframes with keyframes.** A shot is a path of `[time, yaw, pitch, field of view]`
   keyframes. Between them the camera can glide, ease, move linearly or hold; each
   stretch can play at 0.5x to 20x; the view can go from flat to wide to a small world
@@ -213,7 +214,7 @@ written by hand or by a program:
 | `curve` | plan, shot | 0 = flat (rectilinear), 1 = wide (stereographic); fov 285 looking down is a small world |
 | `look`, `grade` | plan, shot | `hdr`, `bw`, `original`, and single controls on top (`look360 looks` lists them) |
 | `defog` | plan, shot | measure and remove the grey veil of a fogged or smeared lens |
-| `rolling_shutter` | plan, shot | stabilise every sensor row with the rotation of its own moment |
+| `rolling_shutter` | plan, shot | on by default for exposure-timed X4 and X4 Air footage with a readout time. Use `false` to disable, `true` for the camera value or a number of milliseconds to override it |
 | `seam_steady` | plan, shot | `"static"` holds the seam still when something close sits on it |
 | `seam_blend` | plan, shot | `"steady"` (default): no line and no faint clouds of colour at the seam on snow, sand or plain sky; `"frame"`: the older blend |
 | `parallax` | plan, shot | on unless `false`: solves the seam and the parallax together, so that things close to the camera run on across the join; `false` renders faster, with the older seam |
@@ -268,15 +269,18 @@ executes it.
 
 ## Limits
 
-- Tested on one camera model, one recording mode and one GPU (see Requirements).
+- Development and GPU tests use Intel Iris Xe. The stabilization timing was checked
+  on X4 and X4 Air recordings at 29.97 fps.
 - `metadata set` is the only command that writes into camera files. It changes the
   date inside them in place, at the same length, and never renames.
 - Photos: the 5888x2944 `.insp` of the X4. Their pictures are drawn by the editor page
   (what you see is what is saved); they get the look, not sharpening or the video
   corrections, and `look360 render` does not take a photo's plan.
-- The preview shows framing, motion and the look. The fine seam and the steady blend
-  show in a paused frame, not while the video plays. Sharpening, rolling-shutter
-  correction, lens colours, fringes, flicker, clean-up and fades only appear in a render.
+- The preview and GPU reframes of a stitched master estimate the sensor row from
+  the calibrated sphere. Direct renders correct each lens separately at the seam.
+  Dive-case stitches and the CPU reframe fallback skip row correction. A paused
+  preview also shows the fine seam and steady blend. Sharpening, lens colours,
+  fringes, flicker, clean-up and fades only appear in a render.
 - The camera records 8 bits; a 10-bit render keeps what blending and grading make of
   them, it does not add what was not recorded. Flicker removal was only tested with
   flicker put into clips: none of the test footage was shot under such lamps.
