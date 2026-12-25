@@ -1,10 +1,11 @@
 """Run with PYTHONPATH=src python -m unittest discover -s tests."""
 import math
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from look360 import editor, lensguard as guard
+from look360 import editor, lensguard as guard, stitch
 from look360.calib import seam_base
 from look360.mctf import Finish
 from look360.shots import Shot, plan_shots
@@ -79,6 +80,28 @@ class Guards(unittest.TestCase):
         self.assertIsNone(resolve(offset=v6(999)))
         with self.assertRaises(LookError):
             resolve("premium", offset=v6(999))
+
+    def test_air_profile_and_guard_off(self):
+        row = [2.31494, 7099.72, 7103.36, 3712, 3712, 0, 0, 90, 0, 0, 0,
+               .92996031, -1.45535576, .69847417, 7.18838882, 0, -.00415759, .00042129,
+               0, 0, 0, 0, 0, 0, 14848, 7424, 131]
+        front = row.copy()
+        front[3] = 11136
+        data = "_".join(map(str, [2, *row, *front, 394240])).encode()
+        args = Path("air.insv"), b"", 29 / 30, "Insta360 X4 Air", None
+        with patch.object(guard, "_fields", return_value=[(111, data), (68, 4), (104, 3)]):
+            self.assertEqual(guard.resolve(*args, "auto").lens_guard, "bare")
+            c = guard.resolve(*args, "premium")
+            self.assertEqual(c.lens_guard, "standard")
+            self.assertAlmostEqual(c.front.model[1], 7224.647, delta=.003)
+            self.assertFalse(stitch._local_parallax(c))
+
+    def test_local_parallax_follows_resolved_optics(self):
+        self.assertTrue(stitch._local_parallax(resolve(deg=.1)))
+        self.assertTrue(stitch._local_parallax(resolve("premium")))
+        self.assertTrue(stitch._local_parallax(resolve("mixed")))
+        self.assertFalse(stitch._local_parallax(resolve(deg=-1.5)))
+        self.assertFalse(stitch._local_parallax(replace(resolve("standard"), lens_guard="legacy")))
 
     def test_no_old_seam_prior(self):
         with patch("look360.calib.seam_evidence", return_value=(None, 0, 0)):

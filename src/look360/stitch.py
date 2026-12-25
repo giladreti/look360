@@ -842,6 +842,20 @@ inline float gauss_cdf(float x, float sigma) {{
     return 0.5f + 0.5f * tanh(t);
 }}
 
+// Geometry and the multi-band difference image must sample the very same rays.
+inline float seam_shift(float distance_rad, float shift) {{
+#if {local_parallax}
+    // Corrected X4 optics already locate rays outside the overlap. Keep full
+    // parallax through the blend, then taper it over 6 degrees. For close
+    // objects widen the taper so its peak slope stays <= 1.5/4.
+    float width = fmax(radians(6.0f), 4.0f * fabs(shift));
+    float tw = clamp(1.0f - (distance_rad - 0.5f * FEATHER_RAD) / width, 0.0f, 1.0f);
+#else
+    float tw = clamp(1.0f - distance_rad * 1.79049311f, 0.0f, 1.0f);
+#endif
+    return shift * (tw * tw * (3.0f - 2.0f * tw));
+}}
+
 inline float mask_m0(float d_ang, float feather) {{
     float w_lin = clamp((d_ang + feather * 0.5f) / feather, 0.0f, 1.0f);
     return w_lin * w_lin * (3.0f - 2.0f * w_lin);
@@ -883,9 +897,7 @@ __kernel void mb_belt(__write_only image2d_t dst,
     float az  = (((float)loc.x + 0.5f) / (float)dsz.x) * 6.283185307179586f;
     float ang = BELT_ANG_MIN + (((float)loc.y + 0.5f) / (float)dsz.y) * BELT_ANG_SPAN;
     float2 sp = SEAM_PARAMS(az);
-    float dist_s = fabs(ang - sp.y);
-    float tw = clamp(1.0f - dist_s * 1.79049311f, 0.0f, 1.0f);
-    float s_eff = sp.x * (tw * tw * (3.0f - 2.0f * tw));
+    float s_eff = seam_shift(fabs(ang - sp.y), sp.x);
 
     float st = sin(ang), ct = cos(ang);
     float ca = cos(az), sa = sin(az);
@@ -1018,9 +1030,7 @@ inline float4 stitch_base(int2 loc, int2 dsz, unsigned int index,
     float s_az = sp.x;
     float ang_seam = sp.y;
 
-    float dist_s = fabs(ang - ang_seam);
-    float tw = clamp(1.0f - dist_s * 1.79049311f, 0.0f, 1.0f);
-    float s_eff = s_az * (tw * tw * (3.0f - 2.0f * tw));
+    float s_eff = seam_shift(fabs(ang - ang_seam), s_az);
 
     float rad_scale = RAD_SCALES[k0] * (1.0f - kt) + RAD_SCALES[k1] * kt;
     float wp = WATER_PROBS[k0] * (1.0f - kt) + WATER_PROBS[k1] * kt;
@@ -1890,10 +1900,16 @@ class RollingShutter:
     rear_flip: bool = False
 
 
+def _local_parallax(calib: DualCalib) -> bool:
+    """Use the shorter taper on guarded X4 optics, measured on the standard guard."""
+    return calib.camera == "Insta360 X4" and calib.lens_guard in ("standard", "premium", "mixed")
+
+
 def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ratio: float, *,
                     key_base: float = 0.0, view_mats: list[tuple[float, ...]] | None = None,
                     view_curve: float = 0.0, limited_out: bool = False,
-                    rolling: "RollingShutter | None" = None, flow_img: bool = False) -> str:
+                    rolling: "RollingShutter | None" = None, flow_img: bool = False,
+                    local_parallax: bool = False) -> str:
     """Instantiate ``_OPENCL_STITCH_TEMPLATE`` (seam flow + multi-band belt kernels) for one clip.
 
     ``key_base`` is the number of frames between the first seam keyframe and output frame 0 (a
@@ -1924,6 +1940,7 @@ def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ra
         key_step=flow.key_step_frames,
         key_base=key_base,
         flow_img=1 if flow_img else 0,
+        local_parallax=int(local_parallax),
         view_flat=1 if view_mats else 0,
         rs_n=rolling.n if rolling and view_mats else 0,
         rs_axis=rolling.axis if rolling else 0,
@@ -1990,7 +2007,8 @@ def _stitch_opencl_flow(
 
     front_cal = calib.rear if swap else calib.front
     rear_cal = calib.front if swap else calib.rear
-    cl_src = _format_flow_cl(flow, w, front_cal, rear_cal, calib.crop_ratio)
+    cl_src = _format_flow_cl(flow, w, front_cal, rear_cal, calib.crop_ratio,
+                             local_parallax=_local_parallax(calib))
 
     tail, codec = encoder(enc, crf, gop)
     ow, oh = out_size
@@ -2681,7 +2699,8 @@ def flow_filter_graph(
     text = _format_flow_cl(
         flow, w, front_cal, rear_cal, calib.crop_ratio,
         key_base=float(frame_base - f_k0), view_mats=view_mats, view_curve=view_curve,
-        limited_out=limited_out and full, rolling=rolling, flow_img=rows_in is not None)
+        limited_out=limited_out and full, rolling=rolling, flow_img=rows_in is not None,
+        local_parallax=_local_parallax(calib))
     if deep:
         text = _p010_first(text, "stitch_flow")
     if steady_blend:                     # every layer is read at the seam, not at the pixel's own angle
