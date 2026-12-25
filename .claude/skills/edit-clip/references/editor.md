@@ -60,8 +60,8 @@ the address; you cannot see the page.
   rendered; "Picture of this frame" puts the frame on screen there as a JPEG.
 
 A paused frame is shown at the camera's full resolution with the shot's fog removal
-and seam setting. Sharpening, rolling-shutter correction, clean-up and fades only
-appear in a render, so "it looks different in the editor" can be true for those.
+and seam setting. Rolling-shutter correction updates live, including during playback.
+Sharpening, clean-up and fades only appear in a render.
 
 ## Working alongside it
 

@@ -15,7 +15,7 @@ import numpy as np
 
 from look360.cli import main
 from look360.editor import editor_proxy
-from look360.gyro import IMU_SAMPLE, parse_insv_imu, rolling_shutter_vectors
+from look360.gyro import IMU_SAMPLE, _frame_clock, parse_insv_imu, rolling_shutter_vectors
 from look360.insv import directory, record, timing
 from look360.media import paired_proxy
 from look360.metadata import _enc_varint
@@ -28,7 +28,7 @@ COUNT = 20
 
 
 def trailer(path, *, available=70, offset=32, short=False, origin=ORIGIN,
-            points=None, exposure_offsets=None, exposure_id=0x3D):
+            points=None, exposure_offsets=None, exposure_id=0x3D, camera=None):
     """Like the Air sample: two pre-roll frames, then frame zero, then a trim within that take."""
     ts = origin + STEP * np.arange(-2, available)
     samples = np.zeros((len(ts) - 1) * 40 + 60, dtype=IMU_SAMPLE)
@@ -39,6 +39,11 @@ def trailer(path, *, available=70, offset=32, short=False, origin=ORIGIN,
     rec = {0x101: _enc_varint(24 << 3) + _enc_varint(origin),
            3: (samples[:300] if short else samples).tobytes(), 4: frames, 12: frames,
            2: b"old picture", 0x16: b"old preview"}
+    if camera:
+        rec[0x101] += (b"\x12" + _enc_varint(len(camera)) + camera
+                       + _enc_varint(25 << 3 | 1) + struct.pack("<d", 16.0)
+                       + _enc_varint(28 << 3 | 1) + struct.pack("<d", 1.6))
+        rec[4] = b"".join(struct.pack("<Qd", t, i * 0.0002 + 0.0001) for i, t in enumerate(ts))
     if offset is not None:
         t = np.arange(COUNT) * 40.0
         pairs = np.column_stack([t, t + offset * 40.0])
@@ -80,6 +85,35 @@ class ClockTests(unittest.TestCase):
                 self.assertEqual(track.frame_ts, tuple(ORIGIN + i * STEP for i in range(32, 52)))
                 self.assertLess(track.samples["ts"][0], track.first_frame_ts)
                 self.assertGreater(track.samples["ts"][-1], track.frame_ts[-1])
+
+    def test_exposure_centers_use_source_rows_after_preroll(self):
+        for model in (b"Insta360 X4", b"Insta360 X4 Air"):
+            for offset in (None, 32):
+                with self.subTest(model=model, offset=offset):
+                    track = parse_insv_imu(self.fixture(camera=model, offset=offset))
+                    clock, lag, _ = _frame_clock(track, None, None)
+                    start = offset or 0
+                    self.assertEqual(lag, 0)
+                    for i, t in enumerate(clock):
+                        row = i + start + 2
+                        self.assertEqual(t, ORIGIN + (i + start) * STEP + 1600 - (row * 100 + 50))
+                    self.assertEqual(_frame_clock(track, 123, None)[:2], (track.frame_ts, 123))
+                    if offset:
+                        self.assertEqual(track.frame_ts, track.source.frame_ts[34:54])
+                        self.assertEqual(track.center_ts, track.source.center_ts[34:54])
+                        self.assertGreater(len(track.source.samples), len(track.samples))
+
+    def test_sparse_map_interpolates_exposure_duration(self):
+        track = parse_insv_imu(self.fixture(camera=b"Insta360 X4 Air",
+                                           points=[(0, 1280), (400, 1880), (760, 2240)]))
+        # Frame 1 is halfway between exposure rows 35 and 36.
+        self.assertEqual(track.center_ts[1], track.frame_ts[1] + 1600 - 3600)
+
+    def test_other_cameras_and_missing_metadata_keep_hardware_clock(self):
+        for model in (None, b"Insta360 X6"):
+            track = parse_insv_imu(self.fixture(camera=model))
+            self.assertFalse(track.center_ts)
+            self.assertEqual(_frame_clock(track, None, None)[:2], (track.frame_ts, 0))
 
     def test_map_uses_hardware_timestamps_with_sensor_drift(self):
         path = self.fixture()

@@ -216,7 +216,7 @@ class Finish:
     defog: float = 0.0               # lens-fog removal strength (0 = off; see look360.fog)
     defog_span: tuple[float, float] | None = None    # seconds the fog map is measured over (default: the shot)
     seam_steady: float = 0.0         # seconds the seam geometry may follow the scene over (inf = frozen, 0 = as solved)
-    rolling_shutter: float = 0.0     # sensor readout in ms to correct for (-1 = the camera file's own value, 0 = off)
+    rolling_shutter: float | None = None    # default by camera, -1 = metadata, 0 = off, positive = ms
     vibrance: float = 0.0            # colour for what has little of it (-1..1)
     blackpoint: float = 0.0          # + deepens the darkest tones, - lifts them (-1..1)
     guided: bool = False             # the clean-up in two passes ("denoise": "auto"): the second is guided by the first

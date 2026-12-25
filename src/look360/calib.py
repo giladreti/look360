@@ -36,7 +36,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .gyro import INSV_MAGIC, Mat3, matmul, matvec
+from .gyro import INSV_MAGIC, Mat3, matmul, matvec, readout_geometry
 from .media import MediaInfo, inspect, paired_proxy
 from .util import LookError, check_decoded, hwaccel_input_args, software_decode
 
@@ -375,6 +375,29 @@ def project_lens_norm(
     v = 0.5 + (lens.cy_off / crop_h) + rad_norm * (ry / n)
     rad_2880 = rad_norm * 2880.0
     return u, v, rad_2880
+
+
+def sensor_rows(calib: DualCalib, width: int = 256) -> bytes:
+    """Sensor position at each point of a small equirectangular lookup texture.
+
+    A stitched sphere has already blended the lenses. Use the nearer lens on
+    each hemisphere. A direct render can project both separately through the seam.
+    """
+    axis, flip = readout_geometry()
+    rows = bytearray()
+    for y in range(width // 2):
+        lat = math.pi * (0.5 - (y + 0.5) / (width // 2))
+        h = math.cos(lat)
+        for x in range(width):
+            lon = 2 * math.pi * ((x + 0.5) / width - 0.5)
+            dx, dz = h * math.sin(lon), h * math.cos(lon)
+            lens, sign = (calib.front, 1) if dz >= 0 else (calib.rear, -1)
+            uv = project_lens_norm(lens, sign * dx, -math.sin(lat), sign * dz, crop_ratio=calib.crop_ratio)
+            pos = uv[0 if axis else 1]
+            if sign < 0 and flip:
+                pos = 1 - pos
+            rows.append(round(255 * min(1, max(0, pos))))
+    return bytes(rows)
 
 
 @dataclass

@@ -179,6 +179,10 @@ class ImuTrack:
     gyro_scale: float | None = None
     # Sensor readout time of one frame in milliseconds (Record 0x0101 field 25, rolling_shutter_time)
     rolling_shutter_ms: float | None = None
+    # Exposure centres in gyro time, aligned with frame_ts. Never rewrite the hardware
+    # clock: the 0x80 edit map and lossless cuts refer to those exact timestamps.
+    center_ts: tuple[int, ...] = ()
+    source: ImuTrack | None = field(default=None, compare=False, repr=False)
 
     @property
     def imu(self) -> tuple[tuple[int, int, int, int, int, int, int], ...]:
@@ -202,12 +206,14 @@ def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
     return val, pos
 
 
-def _parse_r101_imu_meta(r101: bytes) -> tuple[int | None, float | None, float | None]:
-    """Decode ``first_frame_timestamp`` (field 24), ``rolling_shutter_time`` (field 25, ms) and
-    ``gyro_range`` (field 65.2) from Record 0x0101."""
+def _parse_r101_imu_meta(r101: bytes) -> tuple[int | None, float | None, float | None, float | None]:
+    """Decode ``first_frame_timestamp`` (field 24), ``rolling_shutter_time`` (field 25, ms),
+    ``gyro_range`` (field 65.2) and X4 gyro delay (field 28, ms) from Record 0x0101."""
     first_frame_ts: int | None = None
     gyro_scale: float | None = None
     rolling_ms: float | None = None
+    delay_ms = None
+    camera = b""
     i = 0
     n = len(r101)
     while i < n:
@@ -218,13 +224,17 @@ def _parse_r101_imu_meta(r101: bytes) -> tuple[int | None, float | None, float |
             if fn == 24 and val > 0:
                 first_frame_ts = val
         elif wt == 1:
-            if fn == 25 and i + 8 <= n:
+            if fn in (25, 28) and i + 8 <= n:
                 val_d = struct.unpack_from("<d", r101, i)[0]
-                if 0.5 <= val_d <= 40.0:
+                if fn == 28 and -20.0 <= val_d <= 20.0:
+                    delay_ms = val_d
+                if fn == 25 and 0.5 <= val_d <= 40.0:
                     rolling_ms = val_d
             i += 8
         elif wt == 2:
             ln, i = _read_varint(r101, i)
+            if fn == 2:
+                camera = r101[i:i + ln]
             if fn == 65 and i + ln <= n:
                 sub = r101[i:i + ln]
                 si = 0
@@ -249,7 +259,19 @@ def _parse_r101_imu_meta(r101: bytes) -> tuple[int | None, float | None, float |
             i += 4
         else:
             break
-    return first_frame_ts, gyro_scale, rolling_ms
+    if camera not in (b"Insta360 X4", b"Insta360 X4 Air"):
+        delay_ms = None
+    return first_frame_ts, gyro_scale, rolling_ms, delay_ms
+
+
+def _exposure_centers(stamps: np.ndarray, seconds: np.ndarray, delay_ms: float | None) -> tuple[int, ...]:
+    """Record 4 timestamps mark exposure end. Field 28 shifts that clock onto the IMU."""
+    if delay_ms is None or not np.all((seconds > 0) & (seconds <= 1)):
+        return ()
+    centers = stamps.astype(np.int64) + np.rint(delay_ms * 1000 - seconds * 500_000).astype(np.int64)
+    if np.any(centers[1:] <= centers[:-1]):
+        return ()
+    return tuple(centers.tolist())
 
 
 def imu_window(samples: np.ndarray, first: int, last: int) -> np.ndarray:
@@ -269,7 +291,7 @@ def parse_insv_imu(insv_path: Path) -> ImuTrack | None:
             if 3 not in records or 4 not in records:
                 return None
             r3 = record(f, records, 3)
-            r4 = record(f, records, 4) if 0x80 not in records else b""
+            r4 = record(f, records, 4)
             r101 = record(f, records, 0x0101)
     except (OSError, struct.error):
         return None
@@ -279,35 +301,34 @@ def parse_insv_imu(insv_path: Path) -> ImuTrack | None:
         return None
 
     samples = np.frombuffer(r3, dtype=IMU_SAMPLE, count=n_imu)
-    first_frame_ts, gyro_scale, rolling_ms = _parse_r101_imu_meta(r101) if r101 else (None, None, None)
-    if 0x80 in records:
-        # Both the orientation solver and rolling shutter use this picture clock.
-        # Never fall back to the beginning of the take on an unreadable edit map.
-        frame_ts = timing(path).mapped_ts
-        if not frame_ts:
-            return None
-        first_frame_ts = frame_ts[0]
-        samples = imu_window(samples, frame_ts[0], frame_ts[-1])
-        if len(samples) < 10:
-            return None
-    else:
-        if len(r4) < 32:
-            return None
-        frame_ts = tuple(np.frombuffer(r4, "<u8", count=len(r4) // 16 * 2)[::2].tolist())
-    return ImuTrack(
-        insv_path=path,
-        samples=samples,
-        frame_ts=frame_ts,
-        first_frame_ts=first_frame_ts,
-        gyro_scale=gyro_scale,
-        rolling_shutter_ms=rolling_ms,
-    )
+    if len(r4) < 32:
+        return None
+    first, scale, readout, delay = _parse_r101_imu_meta(r101)
+    stamps = np.frombuffer(r4, "<u8", count=len(r4) // 16 * 2)[::2]
+    seconds = np.frombuffer(r4, "<f8", count=len(r4) // 16 * 2)[1::2]
+    centers = _exposure_centers(stamps, seconds, delay) if first is not None and first in stamps else ()
+    source = ImuTrack(path, samples, tuple(stamps.tolist()), first, scale, readout, centers)
+    if 0x80 not in records:
+        return source
+
+    # Never fall back to the beginning of the take on an unreadable edit map.
+    clock = timing(path)
+    frame_ts = clock.mapped_ts
+    if not frame_ts:
+        return None
+    samples = imu_window(samples, frame_ts[0], frame_ts[-1])
+    if len(samples) < 10:
+        return None
+    if centers:
+        if clock.trim_start is not None:
+            centers = centers[clock.trim_start:clock.trim_start + len(frame_ts)]
+        else:
+            # Sparse edits can request a time between two exposure records.
+            centers = _exposure_centers(np.asarray(frame_ts), np.interp(frame_ts, stamps, seconds), delay)
+    return ImuTrack(path, samples, frame_ts, frame_ts[0], scale, readout, centers, source)
 
 
-# Clips at least this long get their gyro bias estimated and removed before leveling.  A consumer
-# MEMS gyro is off by a few tenths of a degree per second: invisible over a one-minute clip
-# (which is why shorter clips keep the plain integration, bit for bit), but tens of degrees of
-# horizon tilt over several minutes.
+# Estimate gyro bias only with enough history. A short edit may retain the whole take.
 DRIFT_MIN_SECONDS = 90.0
 
 
@@ -344,7 +365,7 @@ def _solve3(a: list[list[float]], b: list[float]) -> tuple[float, float, float]:
     return (out[0], out[1], out[2])
 
 
-def _accel_frames(frm_ts: list[int], ts: list[int], acc: tuple[list[int], list[int], list[int]],
+def _accel_frames(frm_ts: tuple[int, ...], ts: list[int], acc: tuple[list[int], list[int], list[int]],
                   lag_us: int) -> tuple[list, list[float], list[float]]:
     """Per video frame: accelerometer up (camera sphere, unit) or ``None``, its magnitude, and the
     relative spread of the magnitude within the frame interval (vibration: ~0 standing, >0.1 riding).
@@ -385,7 +406,7 @@ def _accel_frames(frm_ts: list[int], ts: list[int], acc: tuple[list[int], list[i
 SHAKEN_MAG = 1.5 * 1024.0        # median accelerometer reading (1 g = 1024) from which a camera counts as shaken hard
 
 
-def _mean_up(r_all: list[Mat3], frm_ts: list[int], ts: list[int], acc: np.ndarray, lag: int) -> Vec3 | None:
+def _mean_up(r_all: list[Mat3], frm_ts: tuple[int, ...], ts: list[int], acc: np.ndarray, lag: int) -> Vec3 | None:
     """The up direction in the t=0 frame from the mean of *all* readings, each turned back by its frame's
     rotation.  For a camera on a motorbike: single readings are several g of vibration there, and keeping those of
     about the median length keeps vibration only (38 degrees off on such a clip); it averages out over all."""
@@ -397,7 +418,7 @@ def _mean_up(r_all: list[Mat3], frm_ts: list[int], ts: list[int], acc: np.ndarra
     return (float(w[0]) / n, float(w[1]) / n, float(w[2]) / n) if n > 1.0 else None
 
 
-def _slow_up_reference(r_c: list[Mat3], frm_ts: list[int], accel: tuple) -> list[Vec3] | None:
+def _slow_up_reference(r_c: list[Mat3], frm_ts: tuple[int, ...], accel: tuple) -> list[Vec3] | None:
     """World up per frame (t=0 frame), following what is left of the gyro drift after the bias fit.
 
     Only moments when the camera is carried quietly count (accelerometer magnitude at 1 g and
@@ -449,12 +470,12 @@ def _slow_up_reference(r_c: list[Mat3], frm_ts: list[int], accel: tuple) -> list
     return out
 
 
-def _remove_gyro_bias(
+def _estimate_gyro_bias(
     r_all: list[Mat3],
-    frm_ts: list[int],
+    frm_ts: tuple[int, ...],
     accel: tuple,
-) -> list[Mat3]:
-    """Re-integrate ``r_all`` with the constant gyro bias removed.
+) -> Vec3 | None:
+    """Estimate the camera-frame correction rate from a long take.
 
     Gravity is the reference: with a bias-free gyro, the accelerometer's up direction rotated
     back into the t=0 frame is the same vector all through the clip; a constant bias makes it
@@ -468,7 +489,7 @@ def _remove_gyro_bias(
     ups, mags, _ = accel
     good = sorted(m for m in mags if m > 0.0)
     if len(good) < 100:
-        return r_all
+        return None
     med = good[len(good) // 2]
     dts = [0.0] + [max(0.0, (frm_ts[f] - frm_ts[f - 1]) / 1e6) for f in range(1, n)]
     deltas = [IDENTITY_3] + [matmul(r_all[f], mat_t(r_all[f - 1])) for f in range(1, n)]
@@ -493,7 +514,7 @@ def _remove_gyro_bias(
             if f % step == 0 and u is not None and 0.9 * med <= mags[f] <= 1.1 * med:
                 samples.append((matvec(mat_t(cur), u), [row[:] for row in p_cum]))
         if len(samples) < 50:
-            return r_all
+            return None
         g = norm((sum(s[0][0] for s in samples), sum(s[0][1] for s in samples), sum(s[0][2] for s in samples)))
         # one Gauss-Newton step:  u_w(f) + [u_w(f)]x P_f dc = g
         # (Cauchy weights at twice the median residual, never tighter than ~3 deg: wide open while
@@ -517,10 +538,18 @@ def _remove_gyro_bias(
         c = (c[0] + dc[0], c[1] + dc[1], c[2] + dc[2])
         if math.sqrt(dc[0] ** 2 + dc[1] ** 2 + dc[2] ** 2) < math.radians(0.002):
             break
-    # final pass with the converged bias
+    return c
+
+
+def _remove_gyro_bias(r_all: list[Mat3], frm_ts: tuple[int, ...], c: Vec3 | None) -> list[Mat3]:
+    """Apply the estimated rate in the local frame, preserving frame zero of an edit."""
+    if c is None:
+        return r_all
     out = [r_all[0]]
-    for f in range(1, n):
-        cur = matmul(_rot_exp((c[0] * dts[f], c[1] * dts[f], c[2] * dts[f])), matmul(deltas[f], out[-1]))
+    for f in range(1, len(r_all)):
+        dt = max(0.0, (frm_ts[f] - frm_ts[f - 1]) / 1e6)
+        delta = matmul(r_all[f], mat_t(r_all[f - 1]))
+        cur = matmul(_rot_exp((c[0] * dt, c[1] * dt, c[2] * dt)), matmul(delta, out[-1]))
         out.append(orthonormalize(cur))
     return out
 
@@ -536,7 +565,7 @@ def _frame_clock(track: ImuTrack, lag_us: int | None, scale_g: float | None) -> 
             # Align video frame 0 directly to Record 0x0101 field 24 (first_frame_timestamp)
             f0_idx = min(range(len(frm_ts)), key=lambda i: abs(frm_ts[i] - track.first_frame_ts))
             if abs(frm_ts[f0_idx] - track.first_frame_ts) < 100_000 and len(frm_ts) - f0_idx >= 2:
-                frm_ts = frm_ts[f0_idx:]
+                frm_ts = (track.center_ts or frm_ts)[f0_idx:]
                 eff_lag = 0
             else:
                 eff_lag = DEFAULT_LAG_US
@@ -547,7 +576,7 @@ def _frame_clock(track: ImuTrack, lag_us: int | None, scale_g: float | None) -> 
     return frm_ts, eff_lag, eff_scale
 
 
-# Rolling shutter of the X4 sensors (calibrated on a zipline clip, see AGENTS.md section 3 item 13):
+# Rolling shutter of the X4 sensors (calibrated on a zipline clip, see AGENTS.md section 2 item 13):
 # how many rotation samples describe one readout, the order the lens image is read in (+1: its first
 # row first), how much later than the frame's own timestamp the middle row is exposed (ms; this is
 # also where a constant gyro / video offset ends up), and whether the rear lens image runs the other
@@ -566,6 +595,31 @@ def _rot_log(m: Mat3) -> Vec3:
     th = math.acos(c)
     k = 0.5 if th < 1.0e-6 else th / (2.0 * math.sin(th))
     return (k * (m[2][1] - m[1][2]), k * (m[0][2] - m[2][0]), k * (m[1][0] - m[0][1]))
+
+
+def readout_geometry() -> tuple[int, bool]:
+    """Sensor axis and rear-lens order, including the calibration overrides."""
+    return (int(os.environ.get("LOOK360_RS_AXIS", RS_AXIS)),
+            bool(int(os.environ.get("LOOK360_RS_REAR_FLIP", int(RS_REAR_FLIP)))))
+
+
+def readout_ms(track: ImuTrack | None, setting: float | None) -> float | None:
+    """Default on for exposure-timed X4s. Explicit auto (-1), off (0) and ms still win."""
+    if track is None or setting == 0 or (setting is None and not track.center_ts):
+        return None
+    return setting if setting is not None and setting > 0 else track.rolling_shutter_ms
+
+
+def readout_rotations(track: ImuTrack, camera: str, start: int, end: int, ms: float) -> list[tuple[float, ...]]:
+    """The same per-frame rotation samples for the live shader and the OpenCL stitch."""
+    # The old calibration folded the timestamp error into a fixed offset. An
+    # exposure-centred frame already represents the middle row of the sensor.
+    offset = 0.0 if track.center_ts else RS_OFFSET_BY_CAMERA.get(camera, RS_OFFSET_MS)
+    return rolling_shutter_vectors(
+        track.insv_path, start, end, track=track, n=RS_SAMPLES,
+        readout_s=float(os.environ.get("LOOK360_RS_SIGN", RS_SIGN)) * ms / 1000.0,
+        offset_s=float(os.environ.get("LOOK360_RS_OFFSET_MS", offset)) / 1000.0,
+    ) or []
 
 
 def rolling_shutter_vectors(
@@ -596,7 +650,7 @@ def rolling_shutter_vectors(
     ts = track.samples["ts"].tolist()
     n_imu = len(ts)
     raw = track.samples["raw"]
-    rates: dict[int, tuple[int, int, int]] = {}         # gx, gy, gz of the few samples a shot's readouts touch
+    rates: dict[int, tuple[int, int, int]] = {}         # shared between the knots of one frame
 
     def gyro(k: int) -> tuple[int, int, int]:
         got = rates.get(k)
@@ -613,7 +667,7 @@ def rolling_shutter_vectors(
             lo, hi = max(a, ts[k - 1]), min(b, ts[k])
             if hi > lo and ts[k] - ts[k - 1] < 50_000:
                 dt = (hi - lo) / 1e6
-                gx, gy, gz = gyro(k)
+                gx, gy, gz = gyro(k - 1 if track.center_ts and lag_us is None else k)
                 r = matmul(v360_matrix(-gx * eff_scale * dt, -gz * eff_scale * dt, -gy * eff_scale * dt), r)
             if ts[k] >= b:
                 break
@@ -623,6 +677,7 @@ def rolling_shutter_vectors(
     rows: list[tuple[float, ...]] = []
     for f in range(f_start, f_end):
         t_f = frm_ts[max(0, min(len(frm_ts) - 1, f))] + eff_lag
+        rates.clear()
         row: list[float] = []
         for k in range(n):
             tau_us = (offset_s + readout_s * (k / (n - 1) - 0.5)) * 1e6
@@ -634,9 +689,9 @@ def rolling_shutter_vectors(
 _STEP_CHUNK_BITS = 16      # the step matrices of this many samples (2^16) are held as Python lists at a time
 
 
-def _gyro_steps(samples: np.ndarray, scale: float):
+def _gyro_steps(samples: np.ndarray, scale: float, *, left: bool = False):
     """``turn(k)``: the rotation of the camera sphere over IMU sample ``k`` -- ``v360_matrix`` of
-    minus its three gyro rates times the time since the sample before it -- or ``None`` where that
+    minus the rates at k-1 (legacy: k) times the time since the sample before it -- or ``None`` where that
     time is not between 0 and 50 ms (a gap in the track, time running backwards).
 
     The matrices of all samples are worked out together, and they are the ones a sample at a time
@@ -665,6 +720,9 @@ def _gyro_steps(samples: np.ndarray, scale: float):
     counts = ahead & (gap / 1e6 < 0.05)
     step_us = np.where(counts, gap, 1).astype(np.int64)          # 1 .. 49 999 where it counts
     rate = samples["raw"][:, [3, 5, 4]].astype(np.int64)         # gx, gz, gy turn it in yaw, pitch, roll
+    if left:
+        rate[1:] = rate[:-1]
+        counts[0] = False
     pairs, which = np.unique((rate * 50_000 + step_us[:, None]).ravel(), return_inverse=True)
     cos_p, sin_p = [], []
     for pair in pairs.tolist():
@@ -708,7 +766,7 @@ def _gyro_steps(samples: np.ndarray, scale: float):
 # Read back they take 15 ms and are the same numbers bit for bit (float64).  A file that changes
 # (its size or time: `look360 metadata set date`) is solved again; the old entry is left behind.
 # Bump TRACK_VERSION whenever a change here alters a single bit of the result.
-TRACK_VERSION = 4
+TRACK_VERSION = 6
 
 
 def _track_file(resolved_path: str, size: int, mtime_ns: int, lag_us: int | None, scale_g: float | None,
@@ -769,19 +827,18 @@ def _build_flowstate_cached(
     return rotations
 
 
-def _solve_flowstate(
-    resolved_path: str,
-    lag_us: int | None,
-    scale_g: float | None,
-    horizon_lock: bool,
-) -> tuple[Mat3, ...] | None:
-    track = parse_insv_imu(Path(resolved_path))
-    if track is None:
-        return None
+def _integrate(track: ImuTrack, frm_ts: tuple[int, ...], ts: list[int], eff_lag: int,
+               eff_scale: float, centered: bool) -> list[Mat3]:
+    turn = _gyro_steps(track.samples, eff_scale, left=centered)
 
-    frm_ts, eff_lag, eff_scale = _frame_clock(track, lag_us, scale_g)
-    ts = track.samples["ts"].tolist()
-    turn = _gyro_steps(track.samples, eff_scale)
+    def partial(f: int, k: int) -> Mat3:
+        # Complete samples stay in the running product. Evaluate the leftover
+        # fraction only on the output so it is never counted twice.
+        if not 0 < k < len(ts) or not 0 < ts[k] - ts[k - 1] < 50_000:
+            return IDENTITY_3
+        dt = (frm_ts[f] - ts[k - 1]) / 1e6
+        gx, gy, gz = (v - 32768 for v in track.samples["raw"][k - 1, 3:].tolist())
+        return v360_matrix(-gx * eff_scale * dt, -gz * eff_scale * dt, -gy * eff_scale * dt)
 
     n_imu = len(ts)
     n_frm = len(frm_ts)
@@ -790,6 +847,7 @@ def _solve_flowstate(
     r_cur: Mat3 = IDENTITY_3
     r_all: list[Mat3] = [r_cur]
     j = 0
+    initial = mat_t(partial(0, bisect.bisect_right(ts, frm_ts[0]))) if centered else IDENTITY_3
     for f in range(1, n_frm):
         t_a = frm_ts[f - 1] + eff_lag
         t_b = frm_ts[f] + eff_lag
@@ -802,30 +860,25 @@ def _solve_flowstate(
                 r_cur = matmul(m, r_cur)
             k += 1
         r_cur = orthonormalize(r_cur)
-        r_all.append(r_cur)
+        r_all.append(matmul(partial(f, k), matmul(r_cur, initial)) if centered else r_cur)
+    return r_all
 
-    if not horizon_lock:
-        return tuple(r_all)
 
-    acc = track.samples["raw"][:, :3].astype(np.int64) - 32768           # ax, ay, az per sample
-    if n_frm >= 2 and (frm_ts[-1] - frm_ts[0]) / 1e6 >= DRIFT_MIN_SECONDS:
-        # Long clip: remove the gyro bias, then level every frame against a slowly varying up
-        # reference that mops up what drift is left (see _remove_gyro_bias / _slow_up_reference).
-        accel = _accel_frames(frm_ts, ts, tuple(acc.T.tolist()), eff_lag)
-        r_all = _remove_gyro_bias(r_all, frm_ts, accel)
-        ups_ref = _slow_up_reference(r_all, frm_ts, accel)
-        if ups_ref is not None:
-            mean_up = norm((sum(u[0] for u in ups_ref), sum(u[1] for u in ups_ref), sum(u[2] for u in ups_ref)))
-            ref_l: Vec3 = (0.0, 0.0, 1.0) if abs(dot(mean_up, (0.0, 0.0, 1.0))) < 0.95 else (1.0, 0.0, 0.0)
-            leveled: list[Mat3] = []
-            for r, u in zip(r_all, ups_ref):
-                xr = norm(cross(u, ref_l))
-                zf = norm(cross(xr, u))
-                leveled.append(matmul(r, ((xr[0], u[0], zf[0]), (xr[1], u[1], zf[1]), (xr[2], u[2], zf[2]))))
-            return tuple(leveled)
+def _source_bias(src: ImuTrack, scale_g: float | None) -> Vec3 | None:
+    """Use the complete retained take to estimate bias for a short edit."""
+    times, lag, scale = _frame_clock(src, None, scale_g)
+    if (times[-1] - times[0]) / 1e6 < DRIFT_MIN_SECONDS:
+        return None
+    stamps = src.samples["ts"].tolist()
+    history = _integrate(src, times, stamps, lag, scale, True)
+    acc = src.samples["raw"][:, :3].astype(np.int64) - 32768
+    gravity = _accel_frames(times, stamps, tuple(acc.T.tolist()), lag)
+    return _estimate_gyro_bias(history, times, gravity)
 
-    # 2. Estimate the single constant world gravity-UP vector from accelerometer samples
-    #    rotated back into the t=0 world frame (rejecting footstep shock outliers).
+
+def _clip_up(r_all: list[Mat3], frm_ts: tuple[int, ...], ts: list[int], acc: np.ndarray, eff_lag: int) -> Vec3 | None:
+    """Estimate world up in the first camera frame, rejecting footstep shocks."""
+    n_frm, n_imu = len(frm_ts), len(ts)
     step = max(1, n_frm // 200)
     samples: list[tuple[float, Vec3]] = []
     jj = 0
@@ -845,7 +898,7 @@ def _solve_flowstate(
         samples.append((mag, u_w))
 
     if not samples:
-        return tuple(r_all)
+        return None
 
     mags = sorted(s[0] for s in samples)
     med_mag = mags[len(mags) // 2]
@@ -861,18 +914,78 @@ def _solve_flowstate(
     if med_mag > SHAKEN_MAG:
         u_up = _mean_up(r_all, frm_ts, ts, acc, eff_lag) or u_up
     if u_up == (0.0, 0.0, 0.0):
-        return tuple(r_all)
+        return None
+    return u_up
 
-    # Build orthonormal gravity-leveled world basis aligned with t=0 forward (0, 0, 1)
-    ref: Vec3 = (0.0, 0.0, 1.0) if abs(dot(u_up, (0.0, 0.0, 1.0))) < 0.95 else (1.0, 0.0, 0.0)
-    x_right = norm(cross(u_up, ref))
+
+def _level_basis(heading_up: Vec3, u_up: Vec3) -> Mat3:
+    """Choose the heading once, then project that right axis onto the level plane."""
+    ref: Vec3 = (0.0, 0.0, 1.0) if abs(heading_up[2]) < 0.95 else (1.0, 0.0, 0.0)
+    x_right = norm(cross(heading_up, ref))
     z_fwd = norm(cross(x_right, u_up))
-    r_level2t0: Mat3 = (
+    if u_up != heading_up:
+        x_right = norm(cross(u_up, z_fwd))
+    return (
         (x_right[0], u_up[0], z_fwd[0]),
         (x_right[1], u_up[1], z_fwd[1]),
         (x_right[2], u_up[2], z_fwd[2]),
     )
-    return tuple(matmul(r, r_level2t0) for r in r_all)
+
+
+def _solve_flowstate(
+    resolved_path: str,
+    lag_us: int | None,
+    scale_g: float | None,
+    horizon_lock: bool,
+) -> tuple[Mat3, ...] | None:
+    track = parse_insv_imu(Path(resolved_path))
+    if track is None:
+        return None
+
+    frm_ts, eff_lag, eff_scale = _frame_clock(track, lag_us, scale_g)
+    ts = track.samples["ts"].tolist()
+    centered = bool(track.center_ts) and lag_us is None
+    r_all = _integrate(track, frm_ts, ts, eff_lag, eff_scale, centered)
+    n_frm = len(frm_ts)
+    if not horizon_lock:
+        return tuple(r_all)
+
+    acc = track.samples["raw"][:, :3].astype(np.int64) - 32768           # ax, ay, az per sample
+    long_clip = n_frm >= 2 and (frm_ts[-1] - frm_ts[0]) / 1e6 >= DRIFT_MIN_SECONDS
+    if long_clip:
+        # Long clip: remove the gyro bias, then level every frame against a slowly varying up
+        # reference that mops up what drift is left (see _remove_gyro_bias / _slow_up_reference).
+        accel = _accel_frames(frm_ts, ts, tuple(acc.T.tolist()), eff_lag)
+        r_all = _remove_gyro_bias(r_all, frm_ts, _estimate_gyro_bias(r_all, frm_ts, accel))
+        ups_ref = _slow_up_reference(r_all, frm_ts, accel)
+        if ups_ref is not None:
+            mean_up = norm((sum(u[0] for u in ups_ref), sum(u[1] for u in ups_ref), sum(u[2] for u in ups_ref)))
+            ref_l: Vec3 = (0.0, 0.0, 1.0) if abs(dot(mean_up, (0.0, 0.0, 1.0))) < 0.95 else (1.0, 0.0, 0.0)
+            leveled: list[Mat3] = []
+            for r, u in zip(r_all, ups_ref):
+                xr = norm(cross(u, ref_l))
+                zf = norm(cross(xr, u))
+                leveled.append(matmul(r, ((xr[0], u[0], zf[0]), (xr[1], u[1], zf[1]), (xr[2], u[2], zf[2]))))
+            return tuple(leveled)
+
+    # Keep the original heading of a saved shot. Sampling gravity at a different
+    # instant, or applying the fitted bias before choosing the heading, can push
+    # a nearly vertical lens past the 0.95 reference-axis switch and pan by 60°.
+    raw_times = track.frame_ts[-n_frm:]
+    heading_up = _clip_up(r_all, raw_times, ts, acc, eff_lag)
+    if heading_up is None:
+        return tuple(r_all)
+    up = heading_up
+    if centered and not long_clip and track.source is not None:
+        bias = _source_bias(track.source, scale_g)
+        if bias is not None:
+            r_all = _remove_gyro_bias(r_all, frm_ts, bias)
+            # A single average over all local readings avoids tracking each turn
+            # as a change in gravity. The long-take fit supplies only the rate.
+            up = _mean_up(r_all, frm_ts, ts, acc, eff_lag) or heading_up
+    basis = _level_basis(heading_up, up)
+    return tuple(matmul(r, basis) for r in r_all)
+
 
 
 def build_flowstate_rotations(

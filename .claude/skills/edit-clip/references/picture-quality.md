@@ -55,8 +55,8 @@ moves less than half a pixel per frame. What does, in order of size:
    people walking through the seam, which needs the fast response.
 3. **Rolling shutter.** Each sensor row is read a little later than the one before,
    so a shake shears the picture around its centre. `"rolling_shutter": true`
-   corrects it. It is calibrated on one camera and one recording mode, so look at
-   the result.
+   uses the camera readout time. It is on by default on exposure-timed X4 and
+   X4 Air footage. Compare with `false` in the preview before changing it.
 
 ## The carrier in a wide frame
 
