@@ -335,6 +335,12 @@ If you modify `src/look360/`, preserve these critical invariants discovered and 
 
 ---
 
+29. **Lens guard calibration** (`lensguard.py`, 2026-12-25).
+   - The X4 samples have field 68 = 4 (Protect_A) even on 065 and 066. Field 104 uses a separate enum, e.g. 3 = off on the X4 Air. The current and original V6 records are fields 111 and 112. A protected record must never receive the profile twice. The guard changes focal length and radial distortion before alignment and seam solving. Using the old +1.55 degree X4 fallback on that corrected model would count a guard twice.
+   - SDK 3.2.0 measured by varying each lens parameter on scratch copies. The geometric mean of fx and fy multiplies a linear combination of 1 and the four radial terms for a given xi. The fitted X4 profiles cover lens 71, SDK accessory 11, 12 and 13 (lens 107, 106 and 108). On the Air, bare 131 becomes 140 for both 11 and 12. Keep each lens's own centre, pose and tangential terms. The SDK profile strings and our model agreed to 0.001 sensor pixel on a grid through 96 degrees using the terms look360 models. This checks projection parameters only.
+   - Trusting the guard flag alone failed on 065 and 066. A guarded fit needed −1.6 and −1.5 degrees per lens with 181 and 127 agreeing patches. Bare gave 0 and +0.125 degrees on a separate proxy check. Auto rejects a protected fit below −0.8 degrees only with 20 matches across at least three samples, or 16 directions for a photo. A positive residual can mean something close. Keep alignment and far-shift caches separate per calibration.
+   - In 49 X4 clips with at least 20 common reliable matches over six proxy frames the median absolute per-clip shift before seam solving fell from 0.375 to 0.125 degrees. Seven clips were worse. On 080, frames 30–89 at 1024×512 without stabilisation, mean absolute luma difference from SDK optical flow fell from 13.27 to 11.01 overall but rose from 9.52 to 10.35 in two 48-pixel bands around the joins. Guard geometry alone cannot ensure the same dynamic seam. New camera plans use Auto. A saved plan with no key stays on the old route, including its master.
+
 ## 3. The Web Editor (`editor.py`, `look360 edit`)
 
 ```bash

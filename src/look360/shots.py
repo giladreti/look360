@@ -58,10 +58,12 @@ from .gyro import (
     video_frame_index,
     world_to_v360,
 )
+from .lensguard import guard_mode
 from .calib import _dive_case_on, parse_insv_calibration, seam_base
 from .media import MediaInfo, inspect
 from .fog import estimate_fog_tables
-from .lensfix import LensFix, denoise_strength, measure_flicker, measure_noise
+from .lensfix import LensFix, denoise_strength, measure_flicker, measure_noise, measure_texture
+from .seamlens import aligned
 from .mctf import Finish, denoise_value, mctf_graph
 from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC, DEFAULT_DIVE_WATER_FOV,
                      DiveSpec, RollingShutter, _color_range, dive_fill_taps, dive_filter_graph, encoder,
@@ -174,6 +176,7 @@ class Shot:
     curves: list[float] | None = None    # the projection per keyframe, when it changes within the shot
     speed: float = 1.0                   # playback speed of the whole shot (direct renders only)
     speeds: list[float] | None = None    # per keyframe: the speed from it to the next, where it changes
+    lens_guard: str | None = None
     cuts: list[tuple[float, float]] | None = None    # stretches of the clip left out of the shot (direct renders only)
 
     @property
@@ -240,6 +243,8 @@ class Shot:
             d["speeds"] = [round(v, 1) for v in self.speeds]
         elif abs(self.speed - 1.0) > 1e-6:
             d["speed"] = round(self.speed, 1)
+        if self.lens_guard is not None:
+            d["lens_guard"] = self.lens_guard
         if self.cuts:
             d["cuts"] = [[round(a, 3), round(b, 3)] for a, b in self.cuts]
         if self.note:
@@ -315,7 +320,8 @@ class Shot:
                    coord_frame=coord,
                    horizon_lock=bool(d.get("horizon_lock", True)),
                    ease=ease, transitions=transitions, curve=curve, curves=curves,
-                   speed=speed, speeds=speeds, cuts=cuts)
+                   speed=speed, speeds=speeds, cuts=cuts,
+                   lens_guard=guard_mode(d["lens_guard"]) if "lens_guard" in d else None)
 
     @property
     def safe_name(self) -> str:
@@ -380,7 +386,8 @@ def save_plan(path: Path, plan: dict) -> Path:
 def plan_shots(plan: dict) -> list[Shot]:
     default_cf = str(plan.get("coord_frame", "camera")).lower()
     default_ease = str(plan.get("ease", "smoothstep")).lower()
-    return [Shot.from_dict(d, default_coord_frame=default_cf, default_ease=default_ease,
+    defaults = {"lens_guard": plan["lens_guard"]} if "lens_guard" in plan else {}
+    return [Shot.from_dict({**defaults, **d}, default_coord_frame=default_cf, default_ease=default_ease,
                            default_curve=float(plan.get("curve", 0.0) or 0.0),
                            default_speed=speed_value(plan.get("speed", 1.0) or 1.0))
             for d in plan["shots"]]
@@ -962,7 +969,12 @@ def _reframe_direct(
     no intermediate equirect master (one resampling instead of two, no intermediate encode, and
     only the shot's own frames are ever decoded and stitched)."""
     info = inspect(insv)
-    calib = parse_insv_calibration(insv)
+    guard = finish.lens_guard if finish is not None else shot.lens_guard or "legacy"
+    if dive and guard not in ("auto", "legacy"):
+        raise LookError("a dive case has its own calibration, remove the manual lens guard setting")
+    calib = parse_insv_calibration(insv, "legacy" if dive else guard)
+    if show_progress and calib and not dive and guard != "legacy":
+        print(f"lens guard {calib.lens_guard} ({calib.guard_reason or 'no supported guard profile'})")
     if calib is None:
         raise LookError(f"{insv.name}: no factory lens calibration (Record 0x0101) for a direct render")
     with stage_progress(f"indexing frames ({insv.name})", show=show_progress):
@@ -989,6 +1001,15 @@ def _reframe_direct(
         fin = dataclasses.replace(fin, strength=fin.strength * denoise_strength(noise))
         if show_progress:
             print(f"  noise: {noise:.1f} levels of 255 -> clean-up at strength {fin.strength:.2f}")
+    if dive is None and finish is not None and finish.parallax:
+        with stage_progress(f"aligning the lenses ({insv.name})", show=show_progress):
+            calib = aligned(insv, calib, info.duration)
+    even = None
+    if dive is None and finish is not None and finish.seam_blend and calib is not None:
+        even = measure_texture(insv, calib, shot.start, shot.end - shot.start)
+        if fin is not None and fin.denoise > 0:
+            even = even * 2.0        # the clean-up keeps what is above its threshold: 1.2 becomes 1.6 (item 29)
+        even = [float(v) for v in even.clip(-0.47, 0.47)]
     # with a clean-up pass the shot is stitched at the lens' native scale and enlarged afterwards
     ww, wh = fin.work_size(w, h) if fin else (w, h)
     rolling = None
@@ -1058,7 +1079,7 @@ def _reframe_direct(
                     seam_steady=finish.seam_steady if finish is not None else 0.0,
                     rolling=rolling,
                     limited_out=True, zero_copy=zero_copy, quiet=not show_progress, lens_fix=lens_fix,
-                    steady_blend=finish is not None and finish.seam_blend,
+                    steady_blend=finish is not None and finish.seam_blend, even_texture=even,
                 )
             if fin:
                 node = ";".join([f"{node}[st]"] + mctf_graph(
@@ -1637,16 +1658,22 @@ def plan_dive_spec(plan: dict) -> DiveSpec | None:
     )
 
 
+def plan_uses_guard(plan: dict) -> bool:
+    """Choosing the optics requires the source lenses, even if an older master exists."""
+    return any(guard_mode(s.get("lens_guard", plan.get("lens_guard", "legacy"))) != "legacy"
+               for s in plan.get("shots", []))
+
+
 def plan_direct_insv(plan: dict) -> Path | None:
     """The ``.insv`` a plan can be rendered from directly (lenses -> flat view in one GPU pass, no
     equirect master), or ``None`` when the plan needs the master / proxy route.
 
-    A dive-case plan always goes direct; a bare-lens plan does when its master has not been
-    stitched (so an existing master keeps being used as before)."""
+    Dive cases and lens guard profiles require the original lenses. Other plans
+    continue to use a master if one has already been stitched."""
     insv = plan.get("insv")
     if not insv:
         return None
-    if plan_dive_spec(plan) is None and plan.get("master") and Path(plan["master"]).exists():
+    if not plan_uses_guard(plan) and plan_dive_spec(plan) is None and plan.get("master") and Path(plan["master"]).exists():
         return None
     insv_p = Path(insv)
     if not insv_p.is_file() or parse_insv_calibration(insv_p) is None or not has_opencl():
@@ -2001,6 +2028,8 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
     dive = plan_dive_spec(plan) if direct else None
     if direct and not insv_src:
         raise LookError("direct render needs a plan with an 'insv' source")
+    if not direct and plan_uses_guard(plan):
+        raise LookError("lens guard correction needs a direct render from the original insv (without --from-master)")
     if not direct and info is None:
         raise LookError("render needs a stitched master / proxy (or a plan with 'insv')")
     results = []

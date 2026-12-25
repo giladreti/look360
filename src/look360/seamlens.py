@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from .calib import DualCalib, LensCalib, SeamFlowSolution, _seam_frames, project_lens_norm
+from .media import inspect
 from .util import LookError, hwaccel_input_args
 
 N_AZ = 360                       # azimuth bins of the dense solution (1 degree)
@@ -289,13 +290,13 @@ def far_shift(src: Path, calib: DualCalib, duration: float, *, swap: bool = Fals
     """The shift (degrees, per degree of azimuth) at which the two lenses show *distant* things at one place.
 
     It should be 0, and nearly is (one X4: -0.1 degrees on the right, 0.4 on the left, in every clip, which changes
-    nothing that can be seen) -- but in one clip it was -1.4 ... -0.8 all round, probably glass in front of
-    the lenses, and everything far away stood there twice.  Measured once per file on a few moments along it; a
+    nothing that can be seen) -- but in one clip it was -1.4 ... -0.8 all round with the old polynomial
+    (the bare V6 model fits that clip), and everything far away stood there twice.  Measured once per file on a few moments along it; a
     tilt and a scale make a constant and one wave around the ring, so that is fitted.  **Only a negative one is used**:
     a near thing always lies at a positive shift, so a positive fit may be a rail or a rock beside the camera
     (believing it made such a clip worse), a negative one cannot be.  0 otherwise."""
     st = Path(src).stat()
-    key = (str(Path(src).resolve()), st.st_size, st.st_mtime_ns, swap)
+    key = (str(Path(src).resolve()), st.st_size, st.st_mtime_ns, swap, calib.front, calib.rear, calib.crop_ratio)
     if key in _FAR:
         return _FAR[key]
     az, sh = [], []
@@ -330,6 +331,97 @@ def far_shift(src: Path, calib: DualCalib, duration: float, *, swap: bool = Fals
             out = fit[0] + fit[1] * np.cos(t) + fit[2] * np.sin(t)
     _FAR[key] = out
     return out
+
+
+_ALIGNED: dict = {}
+ALIGN_STEP = 0.05                # degrees between the samples the lenses are matched on
+ALIGN_LIKE = 0.75                # likeness (NCC) from which a match counts
+
+
+def lens_offsets(src: Path, calib: DualCalib, duration: float, *, swap: bool = False, moments: int = 6) -> np.ndarray:
+    """``[n, 3]``: azimuth (rad), and how far apart (degrees) the rear lens shows what the front one shows there, across
+    the join (away from the front lens' axis) and along it.  Patches of 10 x 6 degrees every 10 degrees of azimuth, at
+    the file's own resolution, on key frames along the clip."""
+    import cv2
+    n = int(inspect(src).height or 0)
+    fc, rc = (calib.rear, calib.front) if swap else (calib.front, calib.rear)
+    a, b = ("1", "0") if swap else ("0", "1")
+    per = round(1.0 / ALIGN_STEP)
+    th = np.radians(90.0 + (np.arange(12 * per + 1) - 6 * per) * ALIGN_STEP)
+    az = np.radians(np.arange(360 * per) * ALIGN_STEP)
+    t, p = np.meshgrid(th, az, indexing="ij")
+    ray = np.stack([np.sin(t) * np.cos(p), -np.sin(t) * np.sin(p), np.cos(t)], -1)
+    at = []
+    for cal, turn in ((fc, (1.0, 1.0, 1.0)), (rc, (-1.0, 1.0, -1.0))):       # the rear lens looks along -z
+        u, v, _ = lens_uv(cal, calib.crop_ratio, (ray * np.array(turn)) @ np.array(cal.rot).T)
+        at.append(((u * n - 0.5).astype(np.float32), (v * n - 0.5).astype(np.float32)))
+    out = []
+    for k in range(moments):
+        cmd = ["ffmpeg", "-v", "error", "-skip_frame", "nokey", "-noaccurate_seek", "-ss", f"{duration * (k + 0.5) / moments:.3f}",
+               "-i", str(src), "-filter_complex", f"[0:v:{a}]format=gray[a];[0:v:{b}]format=gray[b];[a][b]vstack[o]",
+               "-map", "[o]", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+        for raw in _seam_frames(cmd, 2 * n * n):
+            two = []
+            for img, (x, y) in zip(np.frombuffer(raw, np.uint8).reshape(2, n, n), at):
+                g = cv2.remap(img, x, y, cv2.INTER_CUBIC).astype(np.float32)
+                g = cv2.GaussianBlur(g, (0, 0), 2) - cv2.GaussianBlur(g, (0, 0), 16)
+                two.append(np.concatenate([g[:, -8 * per:], g, g[:, :8 * per]], 1))
+            for deg in range(0, 360, 10):
+                c = (deg + 8) * per
+                patch = two[0][3 * per:-3 * per, c - 5 * per:c + 5 * per]
+                if patch.std() < 1.2:
+                    continue
+                m = cv2.matchTemplate(two[1][:, c - 8 * per:c + 8 * per], patch, cv2.TM_CCOEFF_NORMED)
+                _, like, _, (x, y) = cv2.minMaxLoc(m)
+                if like > ALIGN_LIKE and 0 < x < m.shape[1] - 1 and 0 < y < m.shape[0] - 1:
+                    out.append((math.radians(deg), y * ALIGN_STEP - 3.0, x * ALIGN_STEP - 3.0))
+    return np.array(out, float).reshape(-1, 3)
+
+
+def align_turn(off: np.ndarray) -> tuple[float, float, float]:
+    """The small turn (rad, about x, y, z) of the rear lens that takes away what :func:`lens_offsets` found; the even
+    part across the join stays for the seam solver.
+
+    Along the join a near thing shows no parallax, so a common offset there is the lenses' own.  Across it ground that
+    is always near looks like a tilt; but it moves things one way only (towards the front lens' axis, below the camera).
+    A tilt is believed only when the lower side goes the other way and one wave round the ring explains all of it."""
+    if len(off) < 16 or len(np.unique(off[:, 0])) < 9:
+        return 0.0, 0.0, 0.0
+    az, across, along = off.T
+    d = float(np.median(along))
+    if np.median(np.abs(along - d)) > 0.08 or abs(d) > 0.6:
+        return 0.0, 0.0, 0.0
+    A = np.stack([np.cos(az), np.sin(az), np.ones_like(az)], 1)
+    keep = np.abs(across - np.median(across)) < 0.8
+    for _ in range(4):
+        q = np.linalg.lstsq(A[keep], across[keep], rcond=None)[0]
+        e = np.abs(across - A @ q)
+        keep = e < max(0.08, 2.5 * np.median(e))
+    tilt = keep.mean() > 0.75 and np.sqrt(np.mean(e[keep] ** 2)) < 0.06 and q[1] < 0.0 and np.hypot(q[0], q[1]) < 0.6
+    x, y = (float(q[1]), float(q[0])) if tilt else (0.0, 0.0)
+    if max(abs(d), math.hypot(x, y)) < 0.04:                     # as good as the matching: left as the file has it
+        return 0.0, 0.0, 0.0
+    return math.radians(x), math.radians(y), -math.radians(d)
+
+
+def aligned(src: Path, calib: DualCalib, duration: float, *, swap: bool = False) -> DualCalib:
+    """The calibration with the rear lens turned to where the footage shows it (once per file and process)."""
+    st = Path(src).stat()
+    key = (str(Path(src).resolve()), st.st_size, st.st_mtime_ns, swap, calib.front, calib.rear, calib.crop_ratio)
+    if key not in _ALIGNED:
+        _ALIGNED[key] = align_turn(lens_offsets(src, calib, duration, swap=swap))
+    w = np.array(_ALIGNED[key])
+    a = float(np.linalg.norm(w))
+    if a == 0.0:
+        return calib
+    x, y, z = w / a
+    K = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+    R = np.eye(3) + math.sin(a) * K + (1.0 - math.cos(a)) * K @ K
+    F = np.diag([-1.0, 1.0, -1.0])
+    lens = calib.front if swap else calib.rear
+    rot = tuple(tuple(float(v) for v in row) for row in np.array(lens.rot) @ F @ R @ F)
+    lens = dataclasses.replace(lens, rot=rot)
+    return dataclasses.replace(calib, **{"front" if swap else "rear": lens})
 
 
 def _from_far(strip, far: np.ndarray):

@@ -2543,6 +2543,60 @@ def _seam_level_below(flow: SeamFlowSolution) -> SeamFlowSolution:
     return replace(flow, seam_delta_rad=out)
 
 
+TEX_REACH = 16.0                 # degrees either side of the seam over which the texture correction fades out
+
+# One lens records finer texture than the other: beside each other they show as an edge along the seam also
+# where brightness and colour agree.  ``lg``: logarithm of the gain on what a small ring of samples takes out.
+_TEXTURE_CL = """
+__constant float TEX_LN[72] = {@TABLE@};
+inline float tex_ln(float az) {
+    float u = az * 11.4591559f - 0.5f;
+    float f = floor(u);
+    int i = (((int)f) % 72 + 72) % 72;
+    return mix(TEX_LN[i], TEX_LN[(i + 1) % 72], u - f);
+}
+inline float4 tex_px(__read_only image2d_t im, float2 uv, float lg) {
+    float4 c = sample_cubic(im, uv);
+    if (lg == 0.0f) return c;
+    const sampler_t sm = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
+    float2 q = (float2)(1.0f / get_image_width(im), 1.0f / get_image_height(im));
+    float m = 0.0f;
+    for (int i = 0; i < 8; i++) {
+        float a = 0.78539816f * (float)i;
+        float2 e = (float2)(cos(a), sin(a));
+        m += read_imagef(im, sm, uv + q * e * 2.5f).x + read_imagef(im, sm, uv + q * e * 6.0f).x;
+    }
+    float d = c.x - m / 16.0f;
+    c.x = clamp(c.x + (exp(lg) - 1.0f) * d / (1.0f + d * d * 400.0f), 0.0f, 1.0f);   // edges are left alone
+    return c;
+}
+"""
+
+
+def _even_texture(text: str, table: list[float]) -> str:
+    """The stitch kernel with both lenses' texture at one strength near the seam."""
+    at = text.index("inline float4 stitch_base(")
+    head, body = text[:at], text[at:]
+    for old, new, n in (
+            ("    float w_rear = mask_m0(ang - ang_seam, feather);\n",
+             "    float w_rear = mask_m0(ang - ang_seam, feather);\n"
+             f"    float txw = clamp(1.0f - fabs(ang - ang_seam) / {math.radians(TEX_REACH):.5f}f, 0.0f, 1.0f);\n"
+             "    float txg = is_uv ? 0.0f : 0.5f * tex_ln(az) * txw * txw * (3.0f - 2.0f * txw);\n", 1),
+            # where the lenses are mixed, grain that differs between them averages out: made up for
+            ("    float2 uv0 = clamp(p0.xy, 0.002f, 0.998f);\n    float2 uv1",
+             "    float txm = is_uv ? 0.0f : -0.5f * log(1.0f - alpha * (1.0f - alpha));\n"
+             "    float2 uv0 = clamp(p0.xy, 0.002f, 0.998f);\n    float2 uv1", 1),
+            ("float4 c0 = is_uv ? read_imagef(src0, smp_lin, uv0) : sample_cubic(src0, uv0);",
+             "float4 c0 = is_uv ? read_imagef(src0, smp_lin, uv0) : tex_px(src0, uv0, txm - txg);", 1),
+            ("float4 c1 = is_uv ? read_imagef(src1, smp_lin, uv1) : sample_cubic(src1, uv1);",
+             "float4 c1 = is_uv ? read_imagef(src1, smp_lin, uv1) : tex_px(src1, uv1, txm + txg);", 1),
+            (": sample_cubic(src0, uv0);", ": tex_px(src0, uv0, -txg);", 1),
+            (": sample_cubic(src1, uv1);", ": tex_px(src1, uv1, txg);", 1)):
+        assert body.count(old) == n, old
+        body = body.replace(old, new)
+    return head + _TEXTURE_CL.replace("@TABLE@", ", ".join(f"{v:.5f}f" for v in table)) + body
+
+
 def flow_filter_graph(
     td: Path,
     src: Path,
@@ -2569,6 +2623,7 @@ def flow_filter_graph(
     seam_rows: list[tuple[list[float], list[float]]] | None = None,
     lens_fix: "LensFix | None" = None,
     steady_blend: bool = False,
+    even_texture: list[float] | None = None,
 ) -> tuple[str, list[str]]:
     """Bare-lens counterpart of :func:`dive_filter_graph`: the factory-calibrated seam-flow stitch
     (1D epipolar parallax, optimal seam, multi-band seam belt) for exactly ``n_frames`` frames
@@ -2593,7 +2648,9 @@ def flow_filter_graph(
 
     ``steady_blend`` (plan ``"seam_blend": "steady"``) averages the wide layers of the seam blend over
     ``BLEND_REACH`` frames on either side, leaves out of them what only one lens sees, and carries the
-    blend in 10 bits (AGENTS.md, item 28).
+    blend in 10 bits (AGENTS.md, item 28).  ``even_texture`` (72 numbers round the ring, logarithm of front
+    / rear: :func:`look360.lensfix.measure_texture`) brings the fine texture of both lenses to one strength
+    near the seam (only with ``steady_blend``).
     """
     if info.kind != "dual2":
         zero_copy = False            # the two lenses have to be cropped out of one frame first
@@ -2680,6 +2737,8 @@ def flow_filter_graph(
                          ("if (sin_az < -0.84f && p0.z > nadir_lo)", "if (0)")):
             assert text.count(old) == 1, old
             text = text.replace(old, new)
+        if even_texture is not None:
+            text = _even_texture(text, even_texture)
     cl_path.write_text(head + text)
     down_path = td / "mb_down.cl"
     down_path.write_text(head + _OPENCL_MB_DOWN_SRC)
@@ -2874,7 +2933,7 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                size: tuple[int, int] | None = None, force: bool = False,
                projection: str = "equirect", proj_fov: float | None = None,
                proj_pitch: float | None = None,
-               color_match: bool = True, optical_flow: bool = True,
+               color_match: bool = True, optical_flow: bool = True, lens_guard: str = "legacy",
                dive_case: str | bool = "off",
                water_segments: list[tuple[float, float]] | None = None,
                air_fov: float = DEFAULT_DIVE_AIR_FOV,
@@ -2916,8 +2975,12 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
     out.parent.mkdir(parents=True, exist_ok=True)
 
     # Prefer factory-calibrated OpenCL optical-flow stitcher whenever .insv calibration + OpenCL exist
+    if _dive_case_on(dive_case):
+        if lens_guard not in ("auto", "legacy"):
+            raise LookError("a dive case has its own calibration, remove the manual lens guard setting")
+        lens_guard = "legacy"
     if optical_flow and has_opencl():
-        calib = parse_insv_calibration(src)
+        calib = parse_insv_calibration(src, lens_guard)
         if calib is None and src.suffix.lower() == ".lrv":
             # Look for sibling .insv carrying Record 0x0101 calibration
             from .media import _NAME_RE
@@ -2927,7 +2990,7 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                 for sib in src.parent.glob("*.insv"):
                     sm = _NAME_RE.match(sib.stem)
                     if sm and (sm.group(1), sm.group(2)) == key:
-                        calib = parse_insv_calibration(sib)
+                        calib = parse_insv_calibration(sib, lens_guard)
                         break
         if calib is not None and _dive_case_on(dive_case):
             return _stitch_opencl_dive(
@@ -2941,6 +3004,8 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                 quiet=quiet, _window=_window, gop=gop,
             )
         if calib is not None:
+            if not quiet and lens_guard != "legacy":
+                print(f"lens guard {calib.lens_guard} ({calib.guard_reason or 'no supported guard profile'})")
             return _stitch_opencl_flow(
                 src, out, info, calib,
                 w=w, h=h, out_size=out_size, proj=proj,
@@ -2952,6 +3017,8 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                 quiet=quiet, gop=gop,
             )
 
+    if lens_guard not in ("legacy", "auto"):
+        raise LookError("manual lens guard correction requires calibration and the OpenCL optical-flow stitch")
     if color_match:
         with stage_progress(f"calibrating color ({src.name})", show=not quiet):
             cmd = stitch_cmd(src, out, w=w, h=h, fov=fov, swap=swap, interp=interp,

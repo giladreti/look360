@@ -17,6 +17,7 @@ import numpy as np
 
 from .calib import DualCalib, LensCalib, _seam_frames
 from .seamlens import N_AZ, SeamLook, _bilinear, lens_rays, lens_uv
+from .media import inspect
 from .util import hwaccel_input_args
 
 MAP = 64                         # tone map: 64 x 64 cells over the lens square, 10 bit
@@ -425,6 +426,57 @@ def measure_noise(src: Path, times, *, size: int = 1440) -> float:
             if s.size > 40:
                 got.append(float(np.percentile(s, 20)))
     return float(np.median(got)) if got else 0.0
+
+
+def measure_texture(src: Path, calib: DualCalib, t0: float, dur: float, *, swap: bool = False, moments: int = 8) -> np.ndarray:
+    """How much more fine texture the front lens records than the rear one at the same places of the join:
+    the logarithm of the ratio for 72 cells of the ring (5 degrees each, from azimuth 0), measured on up to
+    ``moments`` key frames of the stretch ``t0`` ... ``t0 + dur``.
+
+    Texture is the mean square of what a 4 px low-pass (on the X4's 2880 px frame) takes out, 88-92 degrees
+    off the front lens, where both lenses see the same brightness.  Per cell the median over the moments,
+    smoothed along the ring; not one number for the ring, because on the ski clip it is 1.2 on the snow and
+    1.0 over all of it.  Cells with nothing to compare take their neighbours' value, faded to 0."""
+    import cv2
+    a, b = ("1", "0") if swap else ("0", "1")
+    fc, rc = (calib.rear, calib.front) if swap else (calib.front, calib.rear)
+    az = (np.arange(1440) + 0.5) * (2.0 * math.pi / 1440)
+    th = np.radians(np.arange(88.0, 92.01, 0.25))
+    ca, sa = np.cos(az)[:, None], np.sin(az)[:, None]
+    grid, got = None, [[] for _ in range(72)]
+    n = int(inspect(src).height or 0)
+    every = max(1, math.ceil(dur / 0.6 / moments))              # the cameras write a key frame every 0.5-0.7 s
+    pick = f"select=not(mod(n\\,{every})),format=gray"
+    cmd = ["ffmpeg", "-v", "error", "-skip_frame", "nokey", "-noaccurate_seek", "-ss", f"{max(0.0, t0):.3f}",
+           "-t", f"{max(0.1, dur):.3f}", "-i", str(src), "-filter_complex",
+           f"[0:v:{a}]{pick}[a];[0:v:{b}]{pick}[b];[a][b]vstack[o]", "-map", "[o]", "-fps_mode", "passthrough",
+           "-frames:v", str(moments), "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    for raw in _seam_frames(cmd, 2 * n * n):
+        k = n / 2880.0
+        if grid is None:
+            grid = []
+            for cal, sgn, ang in ((fc, 1.0, th), (rc, -1.0, math.pi - th)):
+                st, ct = np.sin(ang)[None, :], np.cos(ang)[None, :]
+                u, v, _ = lens_uv(cal, calib.crop_ratio, np.stack(np.broadcast_arrays(sgn * st * ca, -st * sa, ct), -1) @ np.array(cal.rot).T)
+                ok = (u > 0.004) & (u < 0.996) & (v > 0.004) & (v < 0.996)
+                grid.append(((u * n - 0.5).astype(np.float32), (v * n - 0.5).astype(np.float32), ok))
+        e, y = [], []
+        for img, (gx, gy, _) in zip(np.frombuffer(raw, np.uint8).reshape(2, n, n).astype(np.float32), grid):
+            d = img - cv2.GaussianBlur(img, (0, 0), 4.0 * k)
+            e.append(cv2.remap(cv2.GaussianBlur(np.minimum(d * d, 100.0), (0, 0), 4.0 * k), gx, gy, cv2.INTER_LINEAR))
+            y.append(cv2.remap(cv2.GaussianBlur(img, (0, 0), 4.0 * k), gx, gy, cv2.INTER_LINEAR))
+        good = grid[0][2] & grid[1][2] & (np.abs(y[0] - y[1]) < 12.0) & (np.minimum(*y) > 40.0) & (np.maximum(*y) < 225.0)
+        for i in range(0, 1440, 20):
+            g = good[i:i + 20]
+            if g.mean() > 0.6:
+                p, q = float(np.median(e[0][i:i + 20][g])), float(np.median(e[1][i:i + 20][g]))
+                if min(p, q) > 0.05:
+                    got[i // 20].append(0.5 * math.log(p / q))
+    v = np.array([np.median(g) if g else 0.0 for g in got])
+    n = np.array([float(len(g) > 0) for g in got])
+    gap = np.abs((np.arange(72)[:, None] - np.arange(72)[None, :] + 36) % 72 - 36)
+    w = np.exp(-0.5 * (gap / 2.0) ** 2)                         # sigma 10 degrees
+    return (w @ (v * n)) / (w @ n + 0.3)
 
 
 def denoise_strength(noise: float) -> float:
