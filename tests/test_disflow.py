@@ -161,7 +161,8 @@ class Integration(unittest.TestCase):
         parser = build_parser()
         for arg, value in [([], None), (["--parallax"], True), (["--no-parallax"], False), (["--dis"], "dis")]:
             self.assertEqual(parser.parse_args(["render", "a.json", *arg]).parallax, value)
-        self.assertIs(Finish.from_plan({}).parallax, True)
+        self.assertEqual(Finish.from_plan({}).parallax, "auto")
+        self.assertIs(Finish.from_plan({"parallax": True}).parallax, True)
         self.assertIs(Finish.from_plan({"parallax": "dis"}, {"parallax": False}).parallax, False)
         with self.assertRaises(LookError):
             Finish.from_plan({"parallax": "DISX"})
@@ -172,6 +173,41 @@ class Integration(unittest.TestCase):
         raw = {}
         editor._apply_fx(raw, dict(had, parallax="dis"), had)
         self.assertEqual(editor.shot_fx({}, raw)["parallax"], "dis")
+
+    def test_default(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src, master = Path(folder)/"a.insv", Path(folder)/"m.mp4"
+            src.touch(), master.touch()
+            plan = {"insv": str(src), "master": str(master), "shots": [{"start": 0, "end": 1}]}
+            info = MediaInfo(src, kind="dual2")
+            for cal, kind, want in ((calibration(), "dual2", "dis"), (None, "dual2", True), (calibration(), "dfisheye", True)):
+                info.kind = kind
+                with patch.object(d, "inspect", return_value=info), patch.object(d, "parse_insv_calibration", return_value=cal), \
+                        patch.object(shots, "parse_insv_calibration", return_value=cal), patch.object(shots, "has_opencl", return_value=True):
+                    self.assertEqual(shots.resolve_parallax("auto", src), want)
+                    self.assertIs(shots.resolve_parallax("auto", src, dive=True), True)
+                    self.assertEqual(editor.shot_fx(plan, plan["shots"][0])["parallax"], want)
+                    # an older master is not used for a clip that is DIS by default, but is where a seam was asked for
+                    self.assertEqual(shots.plan_direct_insv(plan), src if want == "dis" else None)
+                    self.assertIsNone(shots.plan_direct_insv({**plan, "parallax": True}))
+                    self.assertFalse(shots.plan_uses_dis(plan))
+            had = {**editor.shot_fx({}, {}), "parallax": "dis"}
+            raw = {}
+            editor._apply_fx(raw, dict(had), had)
+            self.assertEqual(raw, {})                       # the default is not written into a plan
+            editor._apply_fx(raw, dict(had, parallax=True), had)
+            self.assertEqual(raw, {"parallax": True})
+
+    def test_state_goes_on(self):
+        rng = np.random.default_rng(1)
+        c, pairs = calibration(), rng.integers(0, 255, (4, 2, 64, 64), np.uint8)
+        whole, half, rest = d.Stitcher(c, 64), d.Stitcher(c, 64), d.Stitcher(c, 64)
+        want = [whole.frame(p) for p in pairs][-1]
+        for p in pairs[:2]:
+            half.frame(p)
+        rest.resume(half.state())
+        for x, y in zip(want, [rest.frame(p) for p in pairs[2:]][-1]):
+            np.testing.assert_array_equal(x, y)
 
     def test_proxy_has_to_match_every_timestamp(self):
         with tempfile.TemporaryDirectory() as folder:

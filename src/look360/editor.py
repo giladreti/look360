@@ -35,6 +35,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
+from . import disflow
 from .calib import (load_seam_flow, parse_insv_calibration, save_seam_flow, seam_flow_slice, seam_row,
                     solve_clip_seam_flow, steady_seam_flow)
 from . import detect
@@ -46,7 +47,7 @@ from .mctf import (GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, grade_v
                    look_values)
 from .media import inspect, paired_proxy
 from .shots import (SPEED_MAX, SPEED_MIN, TRANSITIONS, Shot, _nearest_frame, _to_world_keyframes, clean_cuts, join_clips,
-                    load_plan, sphere_strip,
+                    load_plan, resolve_parallax, sphere_strip,
                     speed_value, sphere_size, sphere_still, transition_name)
 from .stitch import _color_range, stitch_one
 from .util import VAAPI_DEV, LookError, has_vaapi, hwaccel_input_args, parse_aspect, resolve_aspect_size, run
@@ -95,10 +96,11 @@ def shot_fx(plan: dict, raw: dict | None) -> dict:
     camera file's own, 0 = off), seam steadiness (seconds, or "static"), clean-up radius ("auto": two
     passes as strong as the shot's noise asks for) and strength, the lens corrections, fades in seconds."""
     f = Finish.from_plan(plan, raw)
+    stitch = resolve_parallax(f.parallax, plan.get("insv"), f.lens_guard, bool(plan.get("dive_case")))
     return {"lens_guard": f.lens_guard, "defog": round(f.defog, 4), "rolling_shutter": f.rolling_shutter,
             "seam_steady": "static" if math.isinf(f.seam_steady) else f.seam_steady,
             "denoise": "auto" if f.guided else int(f.denoise), "denoise_strength": f.strength,
-            "color_match": f.color_match, "parallax": f.parallax, "seam_blend": f.seam_blend, "deflicker": f.deflicker,
+            "color_match": f.color_match, "parallax": stitch, "seam_blend": f.seam_blend, "deflicker": f.deflicker,
             "defringe": round(f.defringe, 3), "fade_in": f.fade_in, "fade_out": f.fade_out}
 
 
@@ -234,7 +236,9 @@ class Editor:
         self.seam_path = proxy.parent / "sharp" / f"{insv.stem}.seam.json"  # the clip's seam, solved once
         self.seam_flow = None
         self.seam_state = {"state": "idle", "started": 0.0, "error": ""}
-        self.sharp_job: dict | None = None
+        self.copies: dict[tuple[str, str], dict] = {}      # spheres to play from that are being made: (kind, guard)
+        self.track: disflow.Track | None = None            # DIS maps of the shot being looked at
+        self.track_lock = threading.Lock()
         self.still_lock = threading.Lock()
         self.fog_lock = threading.Lock()
         self.fog_state = {"state": "idle", "done": 0, "total": 0}      # a lens-fog measurement that is running, for the page
@@ -317,6 +321,7 @@ class Editor:
             "fog_strength": FOG_STRENGTH, "fx_default": shot_fx(self.plan, None),
             "grade_limits": GRADE_LIMITS, "bits": Finish.from_plan(self.plan).bits,
             "dive": bool(self.plan.get("dive_case")),
+            "dis": bool(self.can_still and not self.plan.get("dive_case") and disflow.usable(self.insv)),
             "library": self.library, "draft": self.draft if self.library else None,
         }
 
@@ -705,6 +710,8 @@ class Editor:
                 fx = shot_fx(self.plan, raw)
                 start, end = float(raw.get("start")), float(raw.get("end"))
                 span = raw.get("defog_span") or (start, end)
+                if fx["parallax"] == "dis":                             # shown first: it does not wait for the seam
+                    self.start_copy("play", fx["lens_guard"])
                 if fx["defog"] > 0.0:
                     self._fog(fx["defog"], float(span[0]), float(span[1]))
                 shots.append((fx, start, end, (float(span[0]), float(span[1])) if fx["defog"] > 0.0 else (start, end)))
@@ -722,9 +729,11 @@ class Editor:
                     self.seam_state.update(state="failed", error=str(exc))
             # one frame per shot now, so that the kernels (the stitch, each shot's fog map) are compiled
             # and cached by the time somebody pauses
-            for fx, start, end, span in shots or [({"defog": 0.0, "seam_steady": 0.0}, 0.0, 0.0, None)]:
+            for fx, start, end, span in shots or [({"defog": 0.0, "seam_steady": 0.0, "parallax": True}, 0.0, 0.0, None)]:
                 try:
-                    self.still(0.5 * (start + end), None, defog=fx["defog"], span=span, seam=fx["seam_steady"])
+                    dis = fx["parallax"] == "dis"
+                    self.still(start if dis else 0.5 * (start + end), None, defog=fx["defog"], span=span,
+                               seam=fx["seam_steady"], dis=fx["lens_guard"] if dis else "", first=start)
                 except Exception:                                       # noqa: BLE001
                     pass
 
@@ -765,13 +774,17 @@ class Editor:
         return seam_row(flow, kpos)
 
     def still(self, t: float, width: int | None = None, *, defog: float = 0.0,
-              span: tuple[float, float] | None = None, seam=0.0) -> Path:
+              span: tuple[float, float] | None = None, seam=0.0, dis: str = "", first: float = 0.0,
+              last: float | None = None) -> Path:
         """The sphere at the frame nearest ``t`` as a JPEG at the camera's full resolution, stitched
         from the camera file for that one frame (:func:`look360.shots.sphere_still` with the seam
         parameters fed in as data: about two seconds once the kernels are compiled).  ``defog`` and
         ``seam`` are the shot's corrections (fog removal strength, seam steadiness) over the shot's
         ``span``, so the frame shows them as a render would.  The JPEG holds the camera's BT.709
-        YCbCr; the page undoes the BT.601 matrix a JPEG is read with."""
+        YCbCr; the page undoes the BT.601 matrix a JPEG is read with.
+
+        ``dis`` (a lens guard setting) stitches it with DIS, whose filters start at ``first``, where a render
+        of the shot (or of its piece between two cuts) starts; ``last`` is where that ends."""
         if not self.can_still:
             raise LookError("full-resolution frames are not available for this clip")
         f = min(len(self.pts) - 1, max(0, _nearest_frame(self.pts, t)))
@@ -780,12 +793,26 @@ class Editor:
         if span is None or not (span[0] <= self.pts[f] + 0.5 and self.pts[f] - 0.5 <= span[1]):
             span, defog, seam = None, 0.0, 0.0                          # outside the shot: as shot
         key = (f, w, round(defog, 3), span, str(seam), self.seam_flow is not None)
+        track = None
+        if dis:
+            track = self._track(dis, min(f, _nearest_frame(self.pts, first)),
+                                f if last is None else _nearest_frame(self.pts, last))
+            key = (f, w, round(defog, 3), span, track.calib.lens_guard, track.first, track.exact(f))
         with self.still_lock:
             for k, path in self.stills:
                 if k == key and path.is_file():
                     return path
             out = Path(self.still_dir.name) / f"{f}_{w}_{len(self.stills)}_{int(time.time() * 1000) % 100000}.jpg"
             fog = self._fog(defog, span[0], span[1]) if defog > 0.0 and span else None
+            if track is not None:
+                maps = out.with_suffix(".maps")
+                try:
+                    maps.write_bytes(track.map(f)[0])
+                    sphere_still(self.insv, self.pts[f], out, width=w, matrix="bt709", gpu_jpeg=True, fog=fog,
+                                 kernel_dir=self.kernel_dir, calib=track.calib, dis_map=maps)
+                finally:
+                    maps.unlink(missing_ok=True)
+                return self._keep_still(key, out)
             try:
                 sphere_still(self.insv, self.pts[f], out, width=w, matrix="bt709", gpu_jpeg=True,
                              seam_row=self._seam_row(f, span, seam), fog=fog, kernel_dir=self.kernel_dir)
@@ -793,11 +820,38 @@ class Editor:
                 if not self.full.is_file():
                     raise
                 self._cut_full(f, w, out)                               # an older prepared sphere, as a fallback
-            self.stills.append((key, out))
-            while len(self.stills) > 12:
-                _, old = self.stills.pop(0)
-                old.unlink(missing_ok=True)
-            return out
+            return self._keep_still(key, out)
+
+    def _keep_still(self, key: tuple, out: Path) -> Path:
+        self.stills.append((key, out))
+        while len(self.stills) > 12:
+            _, old = self.stills.pop(0)
+            old.unlink(missing_ok=True)
+        return out
+
+    # ---- DIS in the preview
+    def _dis_calib(self, guard: str):
+        """The calibration DIS uses for a lens guard setting; raises where it cannot be used."""
+        calib = None if self.plan.get("dive_case") else disflow.calibration(self.insv, guard_mode(guard))
+        if not self.can_still or not disflow.supported(calib):
+            raise LookError("DIS needs an X4 or X4 Air clip in air and a lens guard it knows")
+        return calib
+
+    def _track(self, guard: str, first: int, last: int) -> disflow.Track:
+        """The DIS maps of the stretch that starts at frame ``first``; in the background its states are worked
+        out up to ``last``, so that every paused frame of a long shot soon is the render's."""
+        calib = self._dis_calib(guard)
+        with self.track_lock:
+            t = self.track
+            if t is None or t.first != first or t.calib != calib:
+                if t is not None:
+                    t.stop = True
+                t = disflow.Track(self.insv, calib, first, Path(self.still_dir.name) / f"dis_{time.time_ns()}")
+                self.track, t.last = t, -1
+            if last > t.last:
+                t.last = last
+                threading.Thread(target=t.fill, args=(last,), daemon=True).start()
+        return t
 
     def can_strip(self) -> bool:
         """Can the camera file's key frames be stitched in one pass (:meth:`strip`)?"""
@@ -853,21 +907,47 @@ class Editor:
                          "-q:v", "3", "-threads", "4", "-f", "image2", str(out)])
 
     # ---- sharp playback
-    def start_sharp(self) -> None:
-        """Make the 3840x1920 H.264 copy of the sphere a browser can play (once per clip, in the
-        background): stitched from the camera file, about as long as a 4K render of the whole clip."""
+    def copy_path(self, kind: str, guard: str = "") -> Path:
+        """A sphere the page can play: ``"play"`` (the preview size) or ``"sharp"``; with a lens guard setting
+        the one stitched with DIS, named by the guard that was found."""
+        if not guard:
+            return self.sharp if kind == "sharp" else self.proxy
+        name = f"{self.insv.stem}.dis-{self._dis_calib(guard).lens_guard}.mp4"
+        return self.proxy.parent / ("sharp" if kind == "sharp" else "dis") / name
+
+    def start_copy(self, kind: str, guard: str = "") -> None:
+        """Make a sphere to play from, once, in the background.  ``"sharp"``, 3840x1920 H.264, the largest a
+        browser plays, is stitched from the camera file and takes about as long as a 4K render of the whole
+        clip; ``"play"`` (only with DIS) comes from the camera's small copy, at about twice the clip's speed."""
+        path = self.copy_path(kind, guard)
+        key = (kind, path.name)
         with self.lock:
-            if self.sharp.is_file() or (self.sharp_job and self.sharp_job.get("state") == "running"):
+            if path.is_file() or self.copies.get(key, {}).get("state") == "running":
                 return
             job = {"state": "running", "log": [], "progress": "", "started": time.time(), "proc": None, "error": "",
-                   "stage": ""}
-            self.sharp_job = job
-        threading.Thread(target=self._run_sharp, args=(job,), daemon=True).start()
+                   "stage": "waiting" if kind == "play" else ""}
+            self.copies[key] = job
+        threading.Thread(target=self._run_copy, args=(job, kind, guard, path), daemon=True).start()
 
-    def _run_sharp(self, job: dict) -> None:
-        part = self.sharp.parent / ".part"
+    def _run_copy(self, job: dict, kind: str, guard: str, path: Path) -> None:
+        if kind == "play":                                  # as heavy as solving the seam: in turn with it
+            with _HEAVY:
+                if job["state"] == "running":
+                    self._make_copy(job, kind, guard, path)
+        else:
+            self._make_copy(job, kind, guard, path)
+
+    def _make_copy(self, job: dict, kind: str, guard: str, path: Path) -> None:
+        part = path.parent / (f".part-{path.stem}" if guard else ".part")
         part.mkdir(parents=True, exist_ok=True)
-        if self.full.is_file():
+        if guard:
+            job["stage"] = "stitching"
+            done = part / f"{self.insv.stem}.mp4"
+            cmd = [sys.executable, "-m", "look360.cli", "stitch", str(self.insv), "--quality", "proxy", "--dis",
+                   "--lens-guard", self._dis_calib(guard).lens_guard, "--force", "-o", str(part)]
+            if kind == "sharp":
+                cmd += ["--no-lrv", "--size", f"{SHARP_SIZE[0]}x{SHARP_SIZE[1]}", "--crf", "29", "--gop", "30"]
+        elif self.full.is_file():
             # a full-resolution sphere exists already: scale that down instead of stitching again
             job["stage"] = "copying"
             done = part / f"{self.insv.stem}.play.mp4"
@@ -890,18 +970,51 @@ class Editor:
                 for a, b in self.plan.get("water", []):
                     cmd += ["--water", f"{float(a):g}-{float(b):g}"]
         code = self._pump(job, cmd)
-        if code != 0 or not done.is_file():
-            job.update(state="failed", error=job.get("error") or f"making the sharp playback copy failed (exit code {code})")
+        if job["state"] != "running":                       # stopped with the editor
             return
-        done.replace(self.sharp)
+        if code != 0 or not done.is_file():
+            why = next((ln for ln in reversed(job["log"]) if ln.startswith("error")), "")
+            job.update(state="failed", error=job.get("error") or why or f"making the playback copy failed (exit code {code})")
+            return
+        done.replace(path)
+        try:
+            part.rmdir()
+        except OSError:
+            pass
         job.update(state="done", progress="", stage="")
 
-    def sharp_status(self) -> dict:
+    def close(self) -> None:
+        """The editor is ending: nothing it started goes on."""
+        self.cancel()
+        if self.track is not None:
+            self.track.stop = True
         with self.lock:
-            job = self.sharp_job
-        out = {"available": self.sharp.is_file(), "state": "idle", "stage": "", "progress": "", "error": "",
-               "seconds": 0, "size": list(SHARP_SIZE), "minutes": max(1, round(len(self.pts) / 10.0 / 60.0)),
-               "seam": self.seam_state["state"]}
+            jobs = [j for j in self.copies.values() if j["state"] == "running"]
+        for job in jobs:
+            job["state"] = "cancelled"
+            if job.get("proc") is not None:
+                try:
+                    os.killpg(job["proc"].pid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+    def sharp_status(self, guard: str = "", t: float | None = None) -> dict:
+        """The sharp copy as the page shows it; with a lens guard setting that of the DIS stitch, and under
+        ``"play"`` the preview-size sphere stitched with DIS."""
+        out = self._copy_status("sharp", guard)
+        out.update(size=list(SHARP_SIZE), minutes=max(1, round(len(self.pts) / 10.0 / 60.0)), seam=self.seam_state["state"])
+        if guard:
+            out["play"] = self._copy_status("play", guard)
+            out["name"] = self._dis_calib(guard).lens_guard
+            track = self.track              # whether the frame at t now comes out as in a render: then it is asked for again
+            out["exact"] = bool(track and t is not None and track.exact(_nearest_frame(self.pts, t)))
+        return out
+
+    def _copy_status(self, kind: str, guard: str) -> dict:
+        path = self.copy_path(kind, guard)
+        with self.lock:
+            job = self.copies.get((kind, path.name))
+        out = {"available": path.is_file(), "state": "idle", "stage": "", "progress": "", "error": "", "seconds": 0}
         if job:
             out.update(state=job["state"], stage=job.get("stage", ""), progress=job["progress"], error=job["error"],
                        seconds=round(time.time() - job["started"]))
@@ -1124,7 +1237,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/job":
             return self._json(ed.job_status())
         if path == "/api/sharp":
-            return self._json(ed.sharp_status())
+            q = urllib.parse.parse_qs(self.path.partition("?")[2])
+            try:
+                return self._json(ed.sharp_status(q.get("dis", [""])[0], float(q["t"][0]) if "t" in q else None))
+            except (LookError, ValueError) as exc:
+                return self._json({"error": str(exc)}, 400)
         if path == "/api/fog":                      # how far a lens-fog measurement is (for a paused frame, or ahead of one)
             return self._json(ed.fog_state)
         if path == "/api/detector":
@@ -1174,7 +1291,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         span = (float(fog_span[0]), float(fog_span[1])) if float(one("defog", "0") or 0) > 0 else span
                 seam = one("seam", "0")
                 path = ed.still(float(one("t", "0")), int(one("w", "0") or 0) or None, defog=float(one("defog", "0") or 0),
-                                span=span, seam=seam if seam == "static" else float(seam or 0))
+                                span=span, seam=seam if seam == "static" else float(seam or 0), dis=one("dis"),
+                                first=float(one("d0", "0") or 0), last=float(one("d1")) if one("d1") else None)
                 return self._file(path, "image/jpeg")
             except (LookError, ValueError, OSError) as exc:
                 return self._json({"error": str(exc)}, 500)
@@ -1182,6 +1300,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._file(ed.proxy, "video/mp4")
         if path == "/proxy_sharp.mp4":
             return self._file(ed.sharp, "video/mp4")
+        if path in ("/dis_play.mp4", "/dis_sharp.mp4"):     # ?dis=GUARD
+            q = urllib.parse.parse_qs(self.path.partition("?")[2])
+            try:
+                return self._file(ed.copy_path(path[5:-4], q.get("dis", ["auto"])[0]), "video/mp4")
+            except LookError as exc:
+                return self._json({"error": str(exc)}, 400)
         if path.startswith("/models/"):
             try:
                 asset, ctype = ed.model_asset(path[8:])
@@ -1251,8 +1375,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 ed.cancel()
                 return self._json({"cancelled": True})
             if self.path == "/api/sharp":
-                ed.start_sharp()
-                return self._json(ed.sharp_status())
+                guard = str(body.get("dis") or "")
+                ed.start_copy("play" if guard and body.get("kind") == "play" else "sharp", guard)
+                return self._json(ed.sharp_status(guard))
         except (LookError, ValueError, KeyError, TypeError) as exc:
             return self._json({"error": str(exc)}, 400)
         self._json({"error": "not found"}, 404)
@@ -1288,7 +1413,8 @@ def serve_editor(target: Path, *, port: int = 8124, out_dir: Path | None = None,
     ed = Editor(plan_path, plan, insv, proxy, out_dir)
     ed.prepare_stills()
     if sharp:
-        ed.start_sharp()
+        dis = [fx for fx in (shot_fx(plan, raw) for raw in plan.get("shots", [])) if fx["parallax"] == "dis"]
+        ed.start_copy("sharp", dis[0]["lens_guard"] if dis else "")
     handler = type("Handler", (_Handler,), {"ed": ed})
     http.server.ThreadingHTTPServer.allow_reuse_address = True
     with http.server.ThreadingHTTPServer(("127.0.0.1", port), handler) as httpd:
@@ -1304,7 +1430,7 @@ def serve_editor(target: Path, *, port: int = 8124, out_dir: Path | None = None,
         except KeyboardInterrupt:
             print()
         finally:
-            ed.cancel()                  # a render that is still running does not outlive the editor
+            ed.close()                   # a render that is still running does not outlive the editor
 
 
 EDITOR_HTML = r"""<!doctype html>
@@ -1472,20 +1598,22 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <div class="row"><button id="lookall">Use for all shots</button><button id="before" title="B">Hold: without the look</button></div>
   </div>
   <div class="tab" id="tab-fix">
-  <h3>Corrections and finish <span class="dim" style="text-transform:none;letter-spacing:0">(fog removal and "Seam" also show in a paused frame; all the rest, the fine seam and the steady blend too, only in a render)</span></h3>
-  <div class="row"><label for="fxguard" title="X4 and X4 Air. Applies to rendered video and frame exports.">Lens guard</label>
+  <h3>Corrections and finish <span class="dim" style="text-transform:none;letter-spacing:0">(DIS shows in the preview; fog removal and "Seam" in a paused frame; the rest only in a render)</span></h3>
+  <div class="row"><label class="ck" title="Joins the two lenses by optical flow, worked out in both directions for every frame, so that near things and long edges run on across the join. The default for X4 and X4 Air clips in air. Off: a seam, with the settings below. Switches the preview as well: paused frames at once, playback as soon as its video is stitched (once per clip)."><input type="checkbox" id="fxdis"> DIS stitching</label>
+   <span id="fxdisnote" class="dim"></span></div>
+  <div class="row"><label for="fxguard" title="X4 and X4 Air. Applies to rendered video and frame exports, and with DIS to the preview.">Lens guard</label>
    <select id="fxguard"><option value="auto">Auto</option><option value="bare">Bare lenses</option>
     <option value="standard">Standard (plastic)</option><option value="premium">Premium (glass)</option>
     <option value="mixed">Guard of unknown type</option><option value="legacy">Legacy calibration</option></select>
-   <span class="dim">exports only</span></div>
+   <span id="fxguardnote" class="dim">exports only</span></div>
   <div class="row"><label class="ck" title="Takes the grey veil of a fogged or smeared lens off: it is measured per lens over the shot and removed before stitching. Adds about half a minute per shot."><input type="checkbox" id="fxfog"> Fog removal</label>
    <span class="dim">strength</span><input type="number" id="fxfogs" step="0.1" min="0.2" max="4" style="width:56px" title="1.8 is the default; 1 takes off exactly the measured veil"></div>
   <div id="fogstat" class="dim" style="margin:-2px 0 4px 22px"></div>
   <div class="row"><label class="ck" title="Stabilises every sensor row with the camera rotation of its own exposure moment: removes the wobble that shake leaves in the picture."><input type="checkbox" id="fxrs"> Rolling-shutter correction</label></div>
   <div class="row"><label style="min-width:60px" title="How the stitch line between the two lenses behaves. It normally follows the scene several times a second (right when people walk through it); held steady it stops squeezing the scenery next to something close that stays on the seam.">Seam</label>
    <select id="fxseam"><option value="0">follows the scene</option><option value="1">steady over 1 s</option><option value="3">steady over 3 s</option><option value="static">frozen for the shot</option></select></div>
-  <div class="row"><label for="fxpar" title="Render only. DIS uses both lenses on every frame with its own blend and temporal filter.">Parallax</label>
-   <select id="fxpar"><option value="true">Fine seam</option><option value="dis">DIS · X4 / X4 Air</option><option value="false">Basic seam</option></select></div>
+  <div class="row"><label for="fxpar" title="Without DIS. The fine seam finds for every degree where and how the two lenses fit together best; the basic seam is quicker. Shows in a render only.">Parallax</label>
+   <select id="fxpar"><option value="true">Fine seam</option><option value="false">Basic seam</option></select></div>
   <div class="row"><label class="ck" title="Evens the two lenses out at the seam and holds that steady over almost a second: no line and no drifting clouds of colour on snow, sand or plain sky. Off: the older blend, worked out anew in every frame. Shows in a render only: paused frames keep the older blend."><input type="checkbox" id="fxblend"> Steady blend</label></div>
   <div class="row"><label class="ck" title="Brings the two lenses to one brightness and colour where they meet, for instance with the sun on one side."><input type="checkbox" id="fxmatch"> Match the lenses' colours</label></div>
   <div class="row"><label class="ck" title="Takes the violet out of fringes beside burnt-out sky and water. Violet things stay."><input type="checkbox" id="fxvio"> Remove purple fringes</label>
@@ -5135,8 +5263,11 @@ function buildFx() {
   $('fxrs').checked = f.rolling_shutter !== 0;
   pick('fxseam', f.seam_steady, `steady over ${f.seam_steady} s`); pick('fxdn', f.denoise, `${f.denoise} frames each side`);
   $('fxguard').value = f.lens_guard || 'legacy'; $('fxguard').disabled = !!S.dive;
-  $('fxpar').value = String(f.parallax);
-  $('fxseam').disabled = $('fxblend').disabled = f.parallax === 'dis' || !!S.dive;
+  const dis = f.parallax === 'dis';
+  $('fxdis').checked = dis; $('fxdis').disabled = !S.dis && !dis; $('fxdisnote').textContent = S.dis ? '' : 'not for this clip';
+  if (!dis) $('fxpar').value = String(f.parallax);
+  $('fxpar').disabled = $('fxseam').disabled = $('fxblend').disabled = dis;
+  $('fxguardnote').textContent = dis ? '' : 'exports only';
   $('fxblend').checked = f.seam_blend; $('fxmatch').checked = f.color_match; $('fxflick').checked = f.deflicker;
   $('fxvio').checked = f.defringe > 0; $('fxvios').disabled = !(f.defringe > 0); $('fxvios').value = +(f.defringe || 1).toFixed(2);
   ['fxpar', 'fxblend', 'fxmatch', 'fxflick', 'fxvio'].forEach(id => { if (S.dive) { $(id).disabled = true; $(id).parentNode.title = 'Not for dive-case footage.'; } });
@@ -5151,7 +5282,8 @@ $('fxrs').onchange = fxSet(f => { f.rolling_shutter = $('fxrs').checked ? -1 : 0
 $('fxseam').onchange = fxSet(f => { const v = $('fxseam').value; f.seam_steady = v === 'static' ? 'static' : parseFloat(v); });
 $('fxdn').onchange = fxSet(f => { f.denoise = $('fxdn').value === 'auto' ? 'auto' : parseInt($('fxdn').value, 10) || 0; });
 $('fxguard').onchange = fxSet(f => { f.lens_guard = $('fxguard').value; });
-$('fxpar').onchange = fxSet(f => { const v = $('fxpar').value; f.parallax = v === 'dis' ? v : v === 'true'; });
+$('fxdis').onchange = fxSet(f => { f.parallax = $('fxdis').checked ? 'dis' : $('fxpar').value === 'true'; });
+$('fxpar').onchange = fxSet(f => { f.parallax = $('fxpar').value === 'true'; });
 $('fxblend').onchange = fxSet(f => { f.seam_blend = $('fxblend').checked; });
 $('fxmatch').onchange = fxSet(f => { f.color_match = $('fxmatch').checked; });
 $('fxflick').onchange = fxSet(f => { f.deflicker = $('fxflick').checked; });
@@ -5272,9 +5404,37 @@ $('save').onclick = () => save();
 $('saveas').onclick = () => { const n = prompt('Save the plan under which file name (in the same folder)?', S.plan_name.replace(/\.json$/, '') + '_edit.json'); if (n) save(n.endsWith('.json') ? n : n + '.json'); };
 // ---------------------------------------------------------------- preview picture: standard or sharp
 const SRC_STD = '/proxy.mp4', SRC_SHARP = '/proxy_sharp.mp4';
-function setSource(kind) {
-  const t = now(), playing = S && !video.paused && haveFrame, src = kind === 'sharp' ? SRC_SHARP : SRC_STD;
-  pq = kind; try { localStorage.setItem('look360.pq', kind); } catch (e) { /* private window */ }
+// With DIS the preview has videos and paused frames of its own.  disKey is the lens guard setting the selected shot
+// is stitched with by DIS ('' = by a seam) and disSt what the server has for it; the play loop calls syncDis, so every
+// way of changing that -- the check box, another shot, undo -- comes through one place.
+let disKey = null, disSt = null, disPoll = null, disExact = '', pqPref = 'std';
+const disOf = sh => sh && sh.fx && sh.fx.parallax === 'dis' ? sh.fx.lens_guard || 'auto' : '';
+const pieceStart = (sh, t) => (sh.cuts || []).reduce((a, c) => c[1] <= t + 1e-3 ? Math.max(a, c[1]) : a, sh.start);     // a render starts DIS anew behind a cut
+const sharpSrc = () => disKey ? '/dis_sharp.mp4?dis=' + disKey : SRC_SHARP;
+const srcOf = kind => kind === 'sharp' ? sharpSrc() : disKey && disSt && disSt.play.available ? '/dis_play.mp4?dis=' + disKey : SRC_STD;
+function syncDis() {
+  if (!S || rec || batchJob || trk) return;                 // not under a pass that is reading the picture
+  const key = disOf(shot()); if (key === disKey) return;
+  disKey = key; disSt = null; disExact = ''; fullBad = 0; sharpAvail = false;
+  clearInterval(disPoll); disPoll = setInterval(tickDis, 1500); tickDis(true);
+}
+async function tickDis(first) {
+  const key = disKey, t = video.currentTime;
+  try {
+    let st = await api('/api/sharp?dis=' + key + (key ? '&t=' + t.toFixed(4) : ''));
+    if (key && first === true && !st.play.available && st.play.state !== 'running') st = await api('/api/sharp', {dis: key, kind: 'play'});
+    if (key !== disKey) return;
+    if (st.play) disSt = st;
+    if (st.exact && video.paused) disExact = t.toFixed(4);
+    sharpNote(st);
+    const kind = pqPref === 'sharp' && !st.available ? (S.still.available ? 'pause' : 'std') : pqPref;
+    if (!rec && !batchJob && !trk && (kind !== pq || video.getAttribute('src') !== srcOf(kind))) setSource(kind, true);
+    if (!key) clearInterval(disPoll);
+  } catch (e) { if (key === disKey) { clearInterval(disPoll); if (key) $('pqstat').textContent = 'DIS preview: ' + e.message; } }
+}
+function setSource(kind, keep) {             // keep: the picture's variant changed, not the person's choice of preview
+  const t = now(), playing = S && !video.paused && haveFrame, src = srcOf(kind);
+  pq = kind; if (!keep) { pqPref = kind; try { localStorage.setItem('look360.pq', kind); } catch (e) { /* private window */ } }
   $('pq').value = kind; stillT = -1; stillLvl = 0; stillSig = ''; midWant = -1; fullWant = ''; needUpload = 3;
   if (video.getAttribute('src') !== src) {
     haveFrame = false; video.src = src;
@@ -5289,13 +5449,16 @@ const fullOK = () => pq !== 'std' && S.still.available && fullBad < 2;
 // what a paused frame can show of the corrections: the selected shot's fog removal and seam setting,
 // while the playhead is inside that shot
 function stillFx(t) {
-  const sh = shot();
-  if (!sh || !sh.fx || t < sh.start - 1e-3 || t > sh.end + 1e-3) return {q: '', fog: false};
+  const sh = shot(), inside = sh && sh.fx && t >= sh.start - 1e-3 && t <= sh.end + 1e-3, key = disOf(sh);
+  // DIS filters over time: from where a render of this frame starts, or outside the shot from a second before it
+  const dis = key ? `&dis=${key}&d0=${inside ? pieceStart(sh, t) : Math.max(0, t - 1).toFixed(4)}${inside ? '&d1=' + sh.end : ''}${disExact === t.toFixed(4) ? '&x=1' : ''}` : '';
+  if (!inside) return {q: dis, fog: false};
   const f = sh.fx;
-  return {q: `&defog=${f.defog}&seam=${f.seam_steady}&f0=${sh.start}&f1=${sh.end}&src=${Number.isInteger(sh.src) ? sh.src : -1}`, fog: f.defog > 0};
+  return {q: `&defog=${f.defog}&seam=${key ? 0 : f.seam_steady}&f0=${sh.start}&f1=${sh.end}&src=${Number.isInteger(sh.src) ? sh.src : -1}` + dis, fog: f.defog > 0};
 }
 const stillWanted = t => t.toFixed(4) + stillFx(t).q;
 function wantStill() {
+  syncDis();
   if (pq === 'std' || !haveFrame) return;
   const t = video.currentTime;
   if (!video.paused || video.seeking) { stillT = -1; stillLvl = 0; stillSig = ''; midWant = -1; fullWant = ''; clearTimeout(stillTimer); stillTimer = null; return; }
@@ -5309,7 +5472,7 @@ function wantStill() {
     stillTimer = null;
     if (!video.paused || video.seeking || Math.abs(video.currentTime - t) > 1e-4) return;
     if (mid) {
-      midWant = t; if (v2.getAttribute('src') !== SRC_SHARP) v2.src = SRC_SHARP;
+      midWant = t; if (v2.getAttribute('src') !== sharpSrc()) v2.src = sharpSrc();
       if (v2.readyState >= 1) v2.currentTime = t; else v2.addEventListener('loadedmetadata', () => { if (midWant >= 0) v2.currentTime = midWant; }, {once: true});
     }
     if (full) { fullWant = want; loadFull(t, want, stillFx(t).q); }
@@ -5342,7 +5505,9 @@ function loadFull(t, sig, q) {
     fullBusy = false; fogWatch(false);
     if (!ok) { if (++fullBad >= 2) say('Full-resolution frames could not be made for this clip; the preview stays as it is.', 8000); return; }
     fullBad = 0;
-    if (sig === stillWanted(video.currentTime)) putStill(img, t, 2, sig);       // still the frame and the settings on screen
+    // still the frame and the settings on screen (one that DIS can by now do better is shown until that comes)
+    const plain = s => s.replace('&x=1', '');
+    if (plain(sig) === plain(stillWanted(video.currentTime))) putStill(img, t, 2, sig);
   };
   img.onload = () => { if (img.decode) img.decode().then(() => done(true), () => done(true)); else done(true); };
   img.onerror = () => done(false);
@@ -5351,7 +5516,10 @@ function loadFull(t, sig, q) {
 function sharpNote(st) {
   sharpAvail = st.available;
   $('pq').options[2].textContent = 'preview: sharp playback as well' + (st.available ? '' : ' (stitch a copy first)');
-  $('pqstat').textContent = st.state === 'running' ? `stitching the sharp playback copy` + (st.progress ? ' ' + st.progress.replace(/^.*?(\d+%).*$/, '$1') : '') + ` (${Math.round(st.seconds / 60)} of about ${st.minutes} min)`
+  const pl = st.play, pct = pl && (pl.progress.match(/(\d+)%/) || [])[1];
+  $('pqstat').textContent = pl && pl.state === 'running' ? (pl.stage === 'waiting' ? 'DIS playback waits for another preparation' : `stitching the DIS playback${pct ? ' ' + pct + '%' : ''}`) + ' (paused frames show DIS already)'
+    : pl && pl.state === 'failed' ? 'DIS playback failed: ' + pl.error
+    : st.state === 'running' ? `stitching the sharp playback copy` + (st.progress ? ' ' + st.progress.replace(/^.*?(\d+%).*$/, '$1') : '') + ` (${Math.round(st.seconds / 60)} of about ${st.minutes} min)`
     : (st.state === 'failed' ? 'sharp playback copy failed: ' + st.error
        : (st.seam === 'running' ? 'solving the clip\'s seam once: paused frames come quicker when it is done' : ''));
 }
@@ -5359,14 +5527,17 @@ function sharpNote(st) {
 function pollSeam() {
   clearInterval(seamPoll);
   seamPoll = setInterval(async () => {
+    if (disKey) return;                    // tickDis asks then
     try { const st = await api('/api/sharp'); if (st.state !== 'running') sharpNote(st); if (st.seam !== 'running' && st.seam !== 'idle') clearInterval(seamPoll); } catch (e) { /* server gone */ }
   }, 5000);
 }
 function pollSharp() {
   clearInterval(sharpPoll);
+  const key = disKey || '';
   const tick = async () => {
+    if (key !== (disKey || '')) { clearInterval(sharpPoll); return; }
     try {
-      const st = await api('/api/sharp'); sharpNote(st);
+      const st = await api('/api/sharp?dis=' + key); sharpNote(st);
       if (st.available) { clearInterval(sharpPoll); if (pqWant) { setSource(pqWant); pqWant = null; say('The sharp playback copy is ready.'); } }
       else if (st.state !== 'running') clearInterval(sharpPoll);
     } catch (e) { /* server gone */ }
@@ -5378,12 +5549,12 @@ $('pq').onchange = async () => {
   if (kind === 'pause' && !S.still.available) { $('pq').value = pq; say('Full-resolution frames are not available for this clip (dive-case footage).', 6000); return; }
   if (kind !== 'sharp') { pqWant = null; setSource(kind); return; }
   try {
-    const st = await api('/api/sharp');
+    const st = await api('/api/sharp?dis=' + (disKey || ''));
     if (st.available) { setSource(kind); return; }
     $('pq').value = pq;
     if (st.state !== 'running') {
       if (!confirm(`Stitch a ${st.size[0]}x${st.size[1]} copy of this clip for sharp playback?\n\nIt takes about ${st.minutes} minutes, once, and you can keep editing meanwhile. Paused frames are shown at full resolution either way.`)) return;
-      await api('/api/sharp', {});
+      await api('/api/sharp', {dis: disKey || ''});
     }
     pqWant = kind; pollSharp();
   } catch (e) { $('pq').value = pq; say('Sharp preview: ' + e.message, 6000); }
@@ -5513,7 +5684,7 @@ async function start() {
   pq = ['std', 'pause', 'sharp'].includes(want) ? want : 'pause';
   if (pq === 'sharp' && !S.sharp.available) pq = 'pause';
   if (pq === 'pause' && !S.still.available) pq = 'std';
-  $('pq').value = pq;
+  $('pq').value = pq; pqPref = ['std', 'pause', 'sharp'].includes(want) ? want : pq;
   if (S.sharp.state === 'running') pollSharp(); else if (S.still.available && S.sharp.seam !== 'ready') pollSeam();
   video.src = pq === 'sharp' ? SRC_SHARP : SRC_STD;
   video.addEventListener('loadedmetadata', () => { const sh = shot(); seek(left && isFinite(left.t) ? left.t : sh ? sh.start : 0); }, {once: true});

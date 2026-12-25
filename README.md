@@ -58,9 +58,10 @@ the editor needs it once, to prepare the model that finds people. Without it
 (`pip install -e .`: only numpy, onnxruntime and OpenCV) everything else works the same and
 the editor finds people with a smaller detector in the browser.
 
-For two-stream X4 and X4 Air video in air, `look360 render plan.json --dis`
-uses bidirectional optical flow, per-frame lens warps and visibility masks.
-Choose **DIS** under **Parallax** in Corrections and finish to save it in the plan.
+Two-stream X4 and X4 Air video in air is stitched with DIS by default:
+bidirectional optical flow, per-frame lens warps and visibility masks.
+**DIS stitching** in the editor's Corrections switches it off or on, in the plan and in
+the preview; `--parallax` does without it for one render. Other footage gets the fine seam.
 A C compiler and Python headers enable the optional fast path during installation.
 An existing source checkout can build it with `.venv/bin/python setup.py build_ext --inplace`.
 Without it the same calculations run in NumPy. See the [settings and measurements](docs/dis-stitch.md).
@@ -186,7 +187,7 @@ written by hand or by a program:
 | `seam_steady` | plan, shot | `"static"` holds the seam still when something close sits on it |
 | `lens_guard` | plan, shot | `"auto"`, `"bare"`, `"standard"` (plastic), `"premium"` (glass), `"mixed"` (material unknown) or `"legacy"` (pre-guard calibration). New camera edits default to Auto. Existing plans with no key keep Legacy. |
 | `seam_blend` | plan, shot | `"steady"` (default): no line and no faint clouds of colour at the seam on snow, sand or plain sky; `"frame"`: the older blend |
-| `parallax` | plan, shot | `true` (default) solves the fine seam, `false` uses the basic seam, `"dis"` uses a two-dimensional warp and its own blend on direct X4 and X4 Air video. DIS ignores `seam_blend` and `seam_steady` and resolves Legacy optics as Auto. |
+| `parallax` | plan, shot | left out: `"dis"` where the clip allows it (direct X4 and X4 Air video in air), else `true`. `"dis"` uses a two-dimensional warp and its own blend, `true` solves the fine seam, `false` uses the basic seam. DIS ignores `seam_blend` and `seam_steady` and resolves Legacy optics as Auto. |
 | `color_match` | plan, shot | bring the two lenses to one brightness and colour |
 | `defringe` | plan, shot | take the violet out of fringes beside burnt-out areas (`true`, or a strength from 0 to 1) |
 | `deflicker` | plan, shot | take out the flicker of lamps on 50 / 60 Hz mains |
@@ -271,7 +272,8 @@ executes it.
 - Photos: the 5888x2944 `.insp` of the X4. Their pictures are drawn by the editor page
   (what you see is what is saved); they get the look, not sharpening or the video
   corrections, and `look360 render` does not take a photo's plan.
-- The preview shows framing, motion and the look. Sharpening, rolling-shutter
+- The preview shows framing, motion, the look and the DIS stitch (playback once its video
+  is stitched, in the background the first time a clip is opened). Sharpening, rolling-shutter
   correction, the fine seam, the steady blend, lens colours, fringes, flicker, clean-up and fades only
   appear in a render.
 - The camera records 8 bits; a 10-bit render keeps what blending and grading make of

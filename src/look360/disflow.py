@@ -7,15 +7,17 @@ be added to fisheye UVs or interpreted as per-lens angular offsets.
 from __future__ import annotations
 
 import math
+import pickle
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from .calib import DualCalib, _model_radius, raw_frames
-from .gyro import video_frame_index
+from .calib import DualCalib, _model_radius, parse_insv_calibration, raw_frames
+from .gyro import keyframe_seek_plan, video_frame_index
 from .media import inspect, paired_proxy
 from .util import LookError, stage_progress
 
@@ -53,6 +55,24 @@ _CONTOURS = (
      (91.3, 91.3, 93.25, 94.5, 95.5, 96.5, 96.5, 96.5, 97.5, 98.5, 99.5)),
     ((0, 10, 15, 18, 23, 30, 31), (91.5, 91.5, 92, 93.5, 95.25, 97, 97.5)),
 )
+
+
+def supported(calib: DualCalib | None) -> bool:
+    """Whether DIS knows this camera with this lens guard."""
+    return bool(calib and (calib.camera, calib.lens_guard) in _PROFILES and calib.rear.v6 and calib.front.v6)
+
+
+def calibration(insv: Path, guard: str = "auto") -> DualCalib | None:
+    """The optics DIS works with: it has no use for the legacy calibration and looks for the guard instead."""
+    return parse_insv_calibration(insv, "auto" if guard == "legacy" else guard)
+
+
+def usable(insv: Path, guard: str = "auto") -> bool:
+    """Whether a clip in air can be stitched with DIS: what decides where it is the default."""
+    try:
+        return inspect(insv).kind == "dual2" and supported(calibration(insv, guard))
+    except (LookError, OSError):
+        return False
 
 
 def lens_mask(profile, side, size, cx, cy, radius):
@@ -372,7 +392,7 @@ class Stitcher:
 
     def __init__(self, calib: DualCalib, size: int):
         profile = (calib.camera, calib.lens_guard)
-        if profile not in _PROFILES or not (calib.rear.v6 and calib.front.v6):
+        if not supported(calib):
             raise LookError("DIS needs an X4 or X4 Air with V6 calibration and a resolved lens guard. "
                             "If auto detection failed, specify the guard used during recording.")
         rays, alpha, self.active, self.q = sphere()
@@ -392,6 +412,15 @@ class Stitcher:
             self.remaps.append(cv2.convertMaps(uv*size-.5, None, cv2.CV_16SC2))
         self.directions = (Direction(False), Direction(True))
         self.previous = None
+
+    def state(self) -> bytes:
+        """What the next frame's solution depends on, to go on from later (:meth:`resume`)."""
+        return pickle.dumps((self.previous, [(d.previous, d.median) for d in self.directions]))
+
+    def resume(self, state: bytes) -> None:
+        self.previous, sides = pickle.loads(state)
+        for d, (field, median) in zip(self.directions, sides):
+            d.previous, d.median = field, median
 
     def frame(self, frames, worker=None):
         pair = tuple(cv2.GaussianBlur(cv2.remap(frame, *lut, cv2.INTER_LINEAR,
@@ -455,8 +484,8 @@ def _proxy(src):
     return None, 1080
 
 
-def _write_maps(path, src, calib, seek, skip, count, quiet, proxy, size):
-    stitch = Stitcher(calib, size)
+def _lens_pairs(src, seek, skip, count, proxy, size):
+    """The luma of both lenses (rear, front), frame by frame, as small squares."""
     window = f"trim=start_frame={skip}:end_frame={skip+count}"
     if proxy:
         graph = f"[0:v:0]{window},format=gray[o]"
@@ -467,16 +496,25 @@ def _write_maps(path, src, calib, seek, skip, count, quiet, proxy, size):
     cmd = ["ffmpeg", "-v", "error", "-xerror", "-threads", "2", "-ss", f"{seek:.6f}", "-i", str(proxy or src),
            "-filter_complex_threads", "1", "-filter_complex", graph, "-map", "[o]", "-frames:v", str(count),
            "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    for frame in raw_frames(cmd, 2*size*size):
+        a = np.frombuffer(frame, np.uint8)
+        yield a.reshape(size, 2, size).transpose(1, 0, 2) if proxy else a.reshape(2, size, size)
+
+
+def _write_maps(path, src, calib, seek, skip, count, quiet, proxy, size):
+    stitch = Stitcher(calib, size)
+    sparse = path.is_file() or not path.exists()          # a pipe has to be given the empty rows as well
     n = 0
     progress = stage_progress(f"DIS overlap ({(proxy or src).name})", show=not quiet, unit=" frames")
     with path.open("wb") as fp, progress as tell, ThreadPoolExecutor(1) as worker:
-        for n, frame in enumerate(raw_frames(cmd, 2*size*size), 1):
-            a = np.frombuffer(frame, np.uint8)
-            frames = a.reshape(size, 2, size).transpose(1, 0, 2) if proxy else a.reshape(2, size, size)
+        for n, frames in enumerate(_lens_pairs(src, seek, skip, count, proxy, size), 1):
             data = pack(*stitch.frame(frames, worker))
-            fp.write(data[:MAP_H//2])
-            fp.seek(MAP_W * (MAP_H//2), 1)
-            fp.write(data[MAP_H:])
+            if sparse:
+                fp.write(data[:MAP_H//2])
+                fp.seek(MAP_W * (MAP_H//2), 1)
+                fp.write(data[MAP_H:])
+            else:
+                fp.write(data)
             tell(n, count)
     return n
 
@@ -498,3 +536,84 @@ def write_maps(path: Path, src: Path, calib: DualCalib, seek: float, skip: int, 
         raise LookError(f"DIS could not decode the lenses of {src.name}") from exc
     if n != count:
         raise LookError(f"DIS got {n} lens pairs for {count} output frames")
+
+
+class Track:
+    """The maps of single frames as a render from frame ``first`` on has them.
+
+    The filters look back (a still direction keeps 98% of its last flow), so the map of a frame depends on
+    where its shot begins: solved from the 30 frames before it alone, single places of an X4 clip lay 34 px of
+    3840 beside the render's.  The state is therefore kept every ``EVERY`` frames, in files under ``folder``,
+    and a frame goes on from the last one before it.  :meth:`fill` walks through the shot once to leave them."""
+
+    EVERY, NEAR, WARM = 90, 90, 30
+
+    def __init__(self, insv: Path, calib: DualCalib, first: int, folder: Path):
+        self.insv, self.calib, self.first, self.folder = insv, calib, first, Path(folder)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.pts, self.keys = video_frame_index(insv)
+        self.proxy, self.size = _proxy(insv)
+        self.states: dict[int, Path] = {}                 # frame -> the state before it
+        self.lock = threading.Lock()
+        self.stop = False
+
+    def _from(self, f: int) -> tuple[int, Path | None]:
+        with self.lock:
+            k = max((k for k in self.states if k <= f), default=None)
+            return (self.first, None) if k is None else (k, self.states[k])
+
+    def exact(self, f: int) -> bool:
+        """Is the frame's own solution near enough to work out while somebody waits?"""
+        return f - self._from(f)[0] <= self.NEAR
+
+    def _run(self, a: int, b: int, state: Path | None, keep: bool, halt=lambda: False):
+        """Frames ``a`` to ``b``; returns the last map, or None where the clip ended or ``halt`` said so."""
+        proxy, size = self.proxy, self.size
+        stitch = Stitcher(self.calib, size)
+        if state is not None:
+            stitch.resume(state.read_bytes())
+        seek, skip = keyframe_seek_plan(self.pts, self.keys, a)
+        f, maps = a - 1, None
+        with ThreadPoolExecutor(1) as worker:
+            for f, frames in enumerate(_lens_pairs(self.insv, seek, skip, b - a + 1, proxy, size), a):
+                maps = stitch.frame(frames, worker)
+                nxt = f + 1
+                if keep and (nxt - self.first) % self.EVERY == 0 and nxt not in self.states:
+                    path = self.folder / f"{self.first}_{nxt}.state"
+                    part = path.with_suffix(f".{threading.get_ident()}")     # fill() and a paused frame may meet here
+                    part.write_bytes(stitch.state())
+                    part.replace(path)
+                    with self.lock:
+                        self.states[nxt] = path
+                if halt():
+                    return None
+        return pack(*maps) if f == b else None
+
+    def map(self, f: int) -> tuple[bytes, bool]:
+        """Frame ``f``'s map as the kernel reads it, and whether it is the render's own."""
+        f = max(self.first, f)
+        for _ in range(2):
+            a, state = self._from(f)
+            exact = f - a <= self.NEAR
+            if not exact:
+                a, state = max(self.first, f - self.WARM), None
+            try:
+                got = self._run(a, f, state, keep=exact)
+            except subprocess.CalledProcessError:
+                got = None
+            if got is not None:
+                return got.tobytes(), exact
+            if self.proxy is None:
+                break
+            with self.lock:                               # the small copy does not decode: the lens streams, like a render
+                self.proxy, self.size, self.states = None, 1080, {}
+        raise LookError(f"DIS could not decode the lenses of {self.insv.name}")
+
+    def fill(self, last: int) -> None:
+        """Leave a state every ``EVERY`` frames up to frame ``last`` (100 frames a second from the small copy)."""
+        a, state = self._from(last)
+        if last - a >= self.EVERY:
+            try:
+                self._run(a, last, state, keep=True, halt=lambda: self.stop)
+            except subprocess.CalledProcessError:
+                pass                                      # a paused frame will say so

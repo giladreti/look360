@@ -2536,20 +2536,23 @@ def dive_filter_graph(
     return ";".join(lines), in_opts
 
 
-def run_gpu_ffmpeg(build, *, stage: str, n_frames: int, fps: float, show: bool) -> None:
+def run_gpu_ffmpeg(build, *, stage: str, n_frames: int, fps: float, show: bool, software: bool = False) -> None:
     """Run ``build(zero_copy) -> ffmpeg command``: zero-copy first, software frame upload if the
     driver cannot map its decoder surfaces into OpenCL, software decoding if the decoder itself fails.
 
     The GPU decoder turns frames down now and then ("HW busy", two 3840x3840 streams while another
     program decodes).  ffmpeg drops those frames, delivers later ones in their place and ends without an error: a
     picture of another moment, or no file.  So on the GPU one frame that does not decode fails the run; the
-    flags do not catch every case, its error output does."""
+    flags do not catch every case, its error output does.  ``software`` decodes in software from the start."""
     def go(cmd: list, fail_on: tuple[str, ...] = ()) -> None:
         run_progress(cmd, stage=stage, total_frames=n_frames, total_s=n_frames / fps, show=show, fail_on=fail_on)
 
     def strict(cmd: list) -> list:
         return [cmd[0], "-xerror", "-max_error_rate", "0", *cmd[1:]]
 
+    if software:
+        go(software_decode(build(False)))
+        return
     try:
         go(strict(build(True)), DECODE_ERRORS)
         return
@@ -2730,8 +2733,8 @@ def flow_filter_graph(
     look = None
     if dis:
         from .disflow import MAP_W, MAP_H
-        if extra_inputs is None or rows_in is not None or swap or info.kind != "dual2":
-            raise LookError("DIS maps need two lens streams in camera order and a dedicated data input")
+        if extra_inputs is None or rows_in is not None or swap or info.kind not in ("dual2", "dfisheye"):
+            raise LookError("DIS maps need both lenses in camera order and a dedicated data input")
         extra_inputs += ["-f", "rawvideo", "-pixel_format", "nv12", "-video_size", f"{MAP_W}x{MAP_H}",
                          "-framerate", f"{fps.numerator}/{fps.denominator}", "-i", str(dis_path)]
         fl_lines.append(f"[1:v]settb=expr={fps.denominator}/{fps.numerator},setpts=N,hwupload[dis]")
@@ -2871,8 +2874,8 @@ def flow_filter_graph(
         fl = f"crop={w2}:{h2}:0:0" if swap else f"crop={w2}:{h2}:{w2}:0"
         rl = f"crop={w2}:{h2}:{w2}:0" if swap else f"crop={w2}:{h2}:0:0"
         lines.append(f"[0:v]{window},split=2[pa][pb]")
-        lines.append(f"[pa]{fl},{up},split=2[s0a][s0b]")
-        lines.append(f"[pb]{rl},{up},split=2[s1a][s1b]")
+        for lens, (half, crop) in enumerate((("pa", fl), ("pb", rl))):
+            lines.append(f"[{half}]{crop},{up}," + (f"null[s{lens}b]" if dis else f"split=2[s{lens}a][s{lens}b]"))
     if dis:
         lines.append(f"{'[p10s]' if deep else ''}[s0b][s1b][dis]program_opencl=source={cl_path}"
                      f":kernel=stitch_flow_plain:inputs={3 + int(deep)}:size={w}x{h}")

@@ -223,8 +223,8 @@ class Finish:
     guided: bool = False             # the clean-up in two passes ("denoise": "auto"): the second is guided by the first
     color_match: bool = False        # bring the two lenses to one brightness and colour (see look360.lensfix)
     lens_guard: str = "legacy"
-    parallax: bool | str = False     # true = fine seam, "dis" = two-dimensional registration. On for every plan
-                                     # that does not say "parallax": false (from_plan)
+    parallax: bool | str = False     # true = fine seam, "dis" = two-dimensional registration, "auto" = a plan that
+                                     # does not say: DIS where the camera allows it (shots.resolve_parallax)
     parallax_asked: bool = False     # ... and asked for by name: then a shot it cannot be used on says so
     defringe: float = 0.0            # strength of the purple-fringe removal (0 = off)
     deflicker: bool = False          # take the flicker of lamps out (see look360.lensfix)
@@ -263,7 +263,7 @@ class Finish:
         """Settings of a shot from the plan and the shot's own keys; ``look`` / ``grade`` override
         both (see :func:`grade_values`)."""
         cfg: dict = dict(grade_values(plan, shot_extra, look=look, grade=grade)[1])
-        cfg["parallax"] = cfg["seam_blend"] = True           # unless the plan says otherwise
+        cfg["parallax"], cfg["seam_blend"] = "auto", True    # unless the plan says otherwise
         for src in (plan, shot_extra or {}):
             d = src.get("denoise")
             if d is not None:

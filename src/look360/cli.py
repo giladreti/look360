@@ -19,7 +19,7 @@ from .metadata import FIELDS as METADATA_FIELDS, SETTABLE as METADATA_SETTABLE
 from .plan import make_plan, summarise
 from .render import sheet_png, still_png, view_png
 from .shots import (ensure_plan_master, frame_picture, join_clips, load_plan, parse_shot, parse_span, plan_direct_insv,
-                    plan_uses_dis, plan_uses_guard, reframe, render_plan, save_plan, trim_plan, verify_stability)
+                    plan_uses_dis, plan_uses_guard, reframe, render_plan, save_plan, sphere_dis, trim_plan, verify_stability)
 from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC,
                      DEFAULT_DIVE_WATER_FOV, MASTER_SIZE,
                      PROXY_SIZE, PROJECTION_NAMES, PROJECTIONS, stitch_one)
@@ -110,7 +110,7 @@ def cmd_stitch(args):
     jobs: list[tuple[Path, str]] = []
     for f in raw:
         src, name = f, f.stem
-        if args.quality == "proxy" and f.suffix.lower() == ".insv" and not args.no_lrv:
+        if args.quality == "proxy" and f.suffix.lower() == ".insv" and not args.no_lrv and not args.dis:
             lrv = paired_proxy(f)
             if lrv is not None:
                 src = lrv
@@ -119,6 +119,8 @@ def cmd_stitch(args):
     out_dir = _out_dir(raw[0].parent, args.quality, args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     size = tuple(int(v) for v in args.size.split("x")) if args.size else None
+    if args.dis and (args.projection != "equirect" or args.swap or args.dive_case == "on"):
+        die("--dis stitches bare-lens clips to an equirect sphere: not with --projection, --swap or --dive-case")
     if size is None and args.quality == "proxy" and args.projection == "equirect" \
             and jobs[0][0].suffix.lower() == ".lrv":
         h = inspect(jobs[0][0]).height
@@ -132,6 +134,13 @@ def cmd_stitch(args):
             continue
         print(f"{prefix}stitching {src.name} -> {args.projection}")
         try:
+            if args.dis:
+                if src.suffix.lower() != ".insv":
+                    raise LookError(f"{src.name}: --dis wants the .insv (it finds the .lrv by itself)")
+                sphere_dis(src, out, lens_guard=args.lens_guard or "auto", size=size, quality=args.quality,
+                           lrv=not args.no_lrv, crf=args.crf, gop=args.gop, show=not args.quiet)
+                print(f"wrote {out}")
+                continue
             stitch_one(src, out, quality=args.quality, fov=args.fov, lens_guard=args.lens_guard or "auto",
                        swap=args.swap, interp=args.interp, enc=args.enc,
                        crf=args.crf, size=size, force=args.force, gop=args.gop,
@@ -588,6 +597,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-lrv", action="store_true",
                    help="proxy quality: stitch from the camera file itself even when a low-resolution .lrv exists "
                         "(with --size, a sharp proxy)")
+    p.add_argument("--dis", action="store_true",
+                   help="stitch an X4 / X4 Air clip with DIS (what `look360 render` does by default) instead of a seam")
     p.add_argument("--no-color-match", action="store_true",
                    help="disable automatic inter-lens exposure/white-balance matching")
     p.add_argument("--dive-case", default="off", choices=["on", "off"],
@@ -744,10 +755,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="direct renders: bring the two lenses to one brightness and colour where they meet")
     seam = p.add_mutually_exclusive_group()
     seam.add_argument("--dis", dest="parallax", action="store_const", const="dis",
-                      help="direct X4 / X4 Air render with bidirectional DIS, per-frame warp and lens masks")
+                      help="direct renders: the two-way DIS stitch with per-frame warp and lens masks; the default for "
+                           "X4 and X4 Air clips in air, given here it also overrides the plan")
     seam.add_argument("--parallax", action=argparse.BooleanOptionalAction, default=None,
-                   help="direct renders: align the lenses for every degree along the seam, for things close to the camera (on by "
-                        "default; --no-parallax for the older, quicker seam)")
+                   help="direct renders: the fine seam instead of DIS: one parallax for every degree along the seam (the default "
+                        "where DIS cannot be used; --no-parallax for the older, quicker seam)")
     p.add_argument("--deflicker", action=argparse.BooleanOptionalAction, default=None,
                    help="direct renders: take out the flicker of 50 / 60 Hz lamps")
     p.add_argument("--defringe", type=float, nargs="?", const=1.0, default=None, metavar="STRENGTH",

@@ -296,7 +296,7 @@ class Library:
 
     def close(self) -> None:
         for ed in self.editors.values():
-            ed.cancel()
+            getattr(ed, "close", ed.cancel)()           # (a photo's editor only has renders to stop)
 
 
 class _LibHandler(_Handler):

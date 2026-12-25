@@ -35,6 +35,7 @@ import math
 import re
 import shutil
 import tempfile
+import threading
 import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,9 +66,9 @@ from .fog import estimate_fog_tables
 from .lensfix import LensFix, denoise_strength, measure_flicker, measure_noise, measure_texture
 from .seamlens import aligned
 from .mctf import Finish, denoise_value, mctf_graph
-from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC, DEFAULT_DIVE_WATER_FOV,
+from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC, DEFAULT_DIVE_WATER_FOV, PROXY_SIZE,
                      DiveSpec, RollingShutter, _color_range, dive_fill_taps, dive_filter_graph, encoder,
-                     flow_filter_graph, run_gpu_ffmpeg, stitch_one, v_fov, view_half_width)
+                     flow_filter_graph, pick_encoder, run_gpu_ffmpeg, stitch_one, v_fov, view_half_width)
 from .util import (
     VAAPI_DEV,
     LookError,
@@ -973,12 +974,18 @@ def _reframe_direct(
     only the shot's own frames are ever decoded and stitched)."""
     info = inspect(insv)
     guard = finish.lens_guard if finish is not None else shot.lens_guard or "legacy"
-    dis = (finish.parallax if finish is not None else shot.parallax) == "dis"
+    mode = resolve_parallax(finish.parallax if finish is not None else shot.parallax, insv, guard, dive is not None)
+    if finish is not None:
+        finish = dataclasses.replace(finish, parallax=mode)
+    dis = mode == "dis"
     if dis:
         if dive is not None or info.kind != "dual2":
             raise LookError("DIS needs an X4 or X4 Air with two lens streams and no dive case")
         if guard == "legacy":
             guard = "auto"
+        if show_progress:
+            print("  stitching with DIS" + (" (\"seam_steady\" belongs to the older seam: not used)"
+                                           if finish is not None and finish.seam_steady else ""))
     if dive and guard not in ("auto", "legacy"):
         raise LookError("a dive case has its own calibration, remove the manual lens guard setting")
     calib = parse_insv_calibration(insv, "legacy" if dive else guard)
@@ -1682,20 +1689,40 @@ def plan_uses_guard(plan: dict) -> bool:
 
 
 def plan_uses_dis(plan: dict) -> bool:
+    """Whether a shot asks for DIS by name (the default does not count: :func:`plan_defaults_to_dis`)."""
     return any(s.get("parallax", plan.get("parallax")) == "dis" for s in plan.get("shots", []))
+
+
+def resolve_parallax(mode, insv: Path | str | None, guard: str = "auto", dive: bool = False):
+    """What ``"parallax": "auto"`` -- a plan that says nothing -- means for a clip: DIS where the camera and its
+    calibration allow it, else the fine seam.  Every other setting is returned as it is."""
+    if mode != "auto":
+        return mode
+    if dive or not insv or not Path(insv).is_file():
+        return True
+    from .disflow import usable
+    return "dis" if usable(Path(insv), guard) else True
+
+
+def plan_defaults_to_dis(plan: dict) -> bool:
+    """Whether a shot says nothing about its seam and its clip is stitched with DIS for that reason."""
+    dive = plan_dive_spec(plan) is not None
+    return any(s.get("parallax", plan.get("parallax")) is None
+               and resolve_parallax("auto", plan.get("insv"), s.get("lens_guard", plan.get("lens_guard", "legacy")), dive) == "dis"
+               for s in plan.get("shots", []))
 
 
 def plan_direct_insv(plan: dict) -> Path | None:
     """The ``.insv`` a plan can be rendered from directly (lenses -> flat view in one GPU pass, no
     equirect master), or ``None`` when the plan needs the master / proxy route.
 
-    Dive cases and lens guard profiles require the original lenses. Other plans
-    continue to use a master if one has already been stitched."""
+    Dive cases, lens guard profiles and DIS (asked for or by default) require the original lenses.
+    Other plans continue to use a master if one has already been stitched."""
     insv = plan.get("insv")
     if not insv:
         return None
     if (not plan_uses_dis(plan) and not plan_uses_guard(plan) and plan_dive_spec(plan) is None
-            and plan.get("master") and Path(plan["master"]).exists()):
+            and plan.get("master") and Path(plan["master"]).exists() and not plan_defaults_to_dis(plan)):
         return None
     insv_p = Path(insv)
     if not insv_p.is_file() or parse_insv_calibration(insv_p) is None or not has_opencl():
@@ -1772,7 +1799,7 @@ def sphere_size(insv: Path) -> tuple[int, int]:
 def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, quality: int = 3,
                  matrix: str = "bt601", seam_row: tuple[list[float], list[float]] | None = None,
                  fog: list | None = None, gpu_jpeg: bool = False, kernel_dir: Path | None = None,
-                 calib=None) -> Path:
+                 calib=None, dis_map: Path | None = None) -> Path:
     """One frame of the stitched sphere (equirect) straight from a bare-lens camera file, as a
     JPEG: the frame nearest ``t`` through the factory-calibrated seam-flow stitch of a direct
     render, at the lenses' full resolution unless ``width`` asks for less.
@@ -1789,7 +1816,10 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
 
     ``matrix="bt709"`` leaves the picture in the camera's own YCbCr matrix instead of converting
     it to the one a JPEG is read with (for a reader that undoes that itself).  ``gpu_jpeg`` also
-    encodes the JPEG on the GPU (VAAPI; full-range lenses only), which always leaves that matrix."""
+    encodes the JPEG on the GPU (VAAPI; full-range lenses only), which always leaves that matrix.
+
+    ``dis_map`` (a file with the frame's map, :meth:`look360.disflow.Track.map`) stitches it with DIS
+    instead of a seam; ``calib`` is then the calibration the map was made with."""
     info = inspect(insv)
     if calib is None:                       # given for lens frames that do not carry it themselves (a photo's, see photo.py)
         calib = parse_insv_calibration(insv)
@@ -1819,14 +1849,15 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
             extra: list[str] = []
             node, in_opts = flow_filter_graph(td, insv, info, calib, w=w, h=h, n_frames=1, pts=pts,
                                               frame_base=f, skip=skip, fog=fog, zero_copy=zero_copy, quiet=True,
-                                              seam_row=seam_row, extra_inputs=extra if seam_row is not None else None)
+                                              seam_row=None if dis_map else seam_row, dis_path=dis_map,
+                                              extra_inputs=extra if dis_map or seam_row is not None else None)
             cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                    "-init_hw_device", f"vaapi=va:{VAAPI_DEV}", "-init_hw_device", "opencl=ocl@va",
                    "-filter_hw_device", "ocl"] + in_opts
             if seek_t > 0.0:
                 cmd += ["-ss", f"{seek_t:.6f}"]
             cmd += ["-i", str(insv)] + extra
-            if extra:
+            if extra and not dis_map:
                 rows.append(Path(extra[-1]))
             if on_gpu:
                 return cmd + ["-filter_complex", f"{node},hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=4[o]",
@@ -1838,10 +1869,76 @@ def sphere_still(insv: Path, t: float, out: Path, *, width: int | None = None, q
                           "-map", "[o]", "-frames:v", "1", "-q:v", str(int(quality)), "-f", "image2", str(out)]
 
         try:
-            run_gpu_ffmpeg(build, stage="stitching one frame", n_frames=1, fps=info.fps or 30.0, show=False)
+            # Two 3840x3840 streams (X4 Air) hang the GPU's decoder more often than not: 20 s until the driver has
+            # reset it, for one frame that software decodes in a second or two.
+            run_gpu_ffmpeg(build, stage="stitching one frame", n_frames=1, fps=info.fps or 30.0, show=False,
+                           software=info.kind == "dual2" and info.width >= 3840)
         finally:
             for row in rows:
                 row.unlink(missing_ok=True)
+    return out
+
+
+def sphere_dis(insv: Path, out: Path, *, lens_guard: str = "auto", size: tuple[int, int] | None = None,
+               quality: str = "proxy", lrv: bool = True, crf: int | None = None, gop: int | None = None,
+               show: bool = True) -> Path:
+    """The whole clip as a sphere (equirect) stitched with DIS: what the editor plays from (``"proxy"``, H.264),
+    or a full-size ``"master"`` (HEVC).
+
+    The picture comes from the camera's small copy where that holds the same frames (``lrv``), else from
+    the lens streams.  The maps are worked out while the picture is stitched and go to ffmpeg through a
+    named pipe: as a file they would be 5 GB for seven minutes."""
+    from .disflow import _proxy, calibration, supported, write_maps
+    calib = calibration(insv, lens_guard)
+    if inspect(insv).kind != "dual2" or not supported(calib):
+        raise LookError(f"{insv.name}: DIS needs an X4 or X4 Air clip with two lens streams and a known lens guard")
+    if not has_opencl():
+        raise LookError("DIS needs OpenCL")
+    src = (_proxy(insv)[0] if lrv and quality == "proxy" else None) or insv
+    info = inspect(src)
+    w, h = size or (sphere_size(insv) if quality != "proxy" else
+                    (2 * info.height, info.height) if src != insv else PROXY_SIZE)
+    pts, _ = video_frame_index(insv)
+    n, enc = len(pts), pick_encoder("auto", quality)
+    tail, codec = encoder(enc, crf if crf is not None else 21 if quality == "proxy" else 22, gop)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        td, runs = Path(tmp), []
+
+        def build(zero_copy: bool) -> list:
+            pipe = td / f"maps{len(runs)}"                  # a run that is repeated gets its maps anew
+            os.mkfifo(pipe)
+            runs.append(pipe)
+
+            def feed():
+                try:
+                    write_maps(pipe, insv, calib, 0.0, 0, n, True)
+                except (LookError, OSError):
+                    pass                                    # ffmpeg is gone, or gets too few maps: the count below tells
+
+            threading.Thread(target=feed, daemon=True).start()
+            extra: list[str] = []
+            node, in_opts = flow_filter_graph(td, src, info, calib, w=w, h=h, n_frames=n, pts=pts, limited_out=True,
+                                              zero_copy=zero_copy, quiet=True, dis_path=pipe, extra_inputs=extra)
+            v = (f"{node},hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=16[o]" if enc in ("vaapi", "h264_vaapi")
+                 else f"{node},hwdownload,format=nv12{tail}[o]")
+            return ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-init_hw_device", f"vaapi=va:{VAAPI_DEV}",
+                    "-init_hw_device", "opencl=ocl@va", "-filter_hw_device", "ocl", *in_opts, "-i", str(src), *extra,
+                    "-filter_complex", v, "-map", "[o]", "-frames:v", str(n), "-map", "0:a:0?", "-c:a", "copy", *codec,
+                    "-color_range", "tv", "-movflags", "+faststart", str(out)]
+
+        try:
+            run_gpu_ffmpeg(build, stage=f"stitching with DIS {w}x{h}", n_frames=n, fps=info.fps or 30.0, show=show)
+        finally:
+            for pipe in runs:                               # a writer that nobody ever read from waits in open()
+                try:
+                    os.close(os.open(pipe, os.O_RDONLY | os.O_NONBLOCK))
+                except OSError:
+                    pass
+    got = len(video_frame_index(out)[0])
+    if got != n:
+        out.unlink(missing_ok=True)
+        raise LookError(f"{insv.name}: DIS stitched {got} of {n} frames")
     return out
 
 
