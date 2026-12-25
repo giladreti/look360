@@ -595,7 +595,7 @@ _OPENCL_STITCH_TEMPLATE = """\
 
 // Per-lens factory calibration (Record 0x0101 132096):
 // [rot(9), R/crop_h, cx_off/crop_h, cy_off/crop_h, c0, c1, c2, c3] = 16 floats, or (LENS_MODEL) the file's
-// own camera model: [rot(9), fx/crop_h, cx_off/crop_h, cy_off/crop_h, fy/crop_h, xi, k1..k4, p1, p2, rim unit] = 21
+// own camera model: [rot(9), fx/crop_h, cx_off/crop_h, cy_off/crop_h, fy/crop_h, xi, k1..k5, p1, p2, rim unit] = 22
 #define LENS_MODEL {lens_model}
 #define CAL_N {cal_n}
 __constant float FRONT_CAL[CAL_N] = {{ {front_cal} }};
@@ -682,9 +682,9 @@ inline float4 sample_cubic(__read_only image2d_t img, float2 uv) {{
 inline float2 lens_offset(__constant float *cal, float cx, float cy, float th) {{
     float m = sin(th) / (cos(th) + cal[13]);
     float x = m * cx, y = m * cy, q = m * m;
-    float g = 1.0f + q * (cal[14] + q * (cal[15] + q * (cal[16] + q * cal[17])));
-    return (float2)(cal[9]  * (x * g + 2.0f * cal[18] * x * y + cal[19] * (q + 2.0f * x * x)),
-                    cal[12] * (y * g + cal[18] * (q + 2.0f * y * y) + 2.0f * cal[19] * x * y));
+    float g = 1.0f + q * (cal[14] + q * (cal[15] + q * (cal[16] + q * (cal[17] + q * cal[18]))));
+    return (float2)(cal[9]  * (x * g + 2.0f * cal[19] * x * y + cal[20] * (q + 2.0f * x * x)),
+                    cal[12] * (y * g + cal[19] * (q + 2.0f * y * y) + 2.0f * cal[20] * x * y));
 }}
 #endif
 
@@ -696,7 +696,7 @@ inline float3 project_lens(__constant float *cal, float vx, float vy, float vz, 
 #if LENS_MODEL
     float inv_n = rsqrt(rx*rx + ry*ry + 1e-12f);
     float2 off = lens_offset(cal, rx * inv_n, ry * inv_n, th);
-    return (float3)(0.5f + cal[10] + off.x, 0.5f + cal[11] + off.y, length(off) * cal[20]);
+    return (float3)(0.5f + cal[10] + off.x, 0.5f + cal[11] + off.y, length(off) * cal[21]);
 #else
     float ut = th * 0.6366197723675814f;  // theta / (pi/2)
     float rf = ut * (cal[12] + ut * (cal[13] + ut * (cal[14] + ut * cal[15])));
@@ -764,7 +764,7 @@ inline float2 clamp_clean_uv(__constant float *cal, float vx, float vy, float vz
     float inv_n = rsqrt(rx*rx + ry*ry + 1e-12f);
 #if LENS_MODEL
     float2 off = lens_offset(cal, rx * inv_n, ry * inv_n, th);
-    off *= min(1.0f, r_clamp / (cal[20] * length(off) + 1e-6f));
+    off *= min(1.0f, r_clamp / (cal[21] * length(off) + 1e-6f));
     return clamp((float2)(0.5f + cal[10] + off.x, 0.5f + cal[11] + off.y), 0.004f, 0.996f);
 #else
     float ut = th * 0.6366197723675814f;
@@ -842,6 +842,20 @@ inline float gauss_cdf(float x, float sigma) {{
     return 0.5f + 0.5f * tanh(t);
 }}
 
+// Geometry and the multi-band difference image must sample the very same rays.
+inline float seam_shift(float distance_rad, float shift) {{
+#if {local_parallax}
+    // Corrected X4 optics already locate rays outside the overlap. Keep full
+    // parallax through the blend, then taper it over 6 degrees. For close
+    // objects widen the taper so its peak slope stays <= 1.5/4.
+    float width = fmax(radians(6.0f), 4.0f * fabs(shift));
+    float tw = clamp(1.0f - (distance_rad - 0.5f * FEATHER_RAD) / width, 0.0f, 1.0f);
+#else
+    float tw = clamp(1.0f - distance_rad * 1.79049311f, 0.0f, 1.0f);
+#endif
+    return shift * (tw * tw * (3.0f - 2.0f * tw));
+}}
+
 inline float mask_m0(float d_ang, float feather) {{
     float w_lin = clamp((d_ang + feather * 0.5f) / feather, 0.0f, 1.0f);
     return w_lin * w_lin * (3.0f - 2.0f * w_lin);
@@ -883,9 +897,7 @@ __kernel void mb_belt(__write_only image2d_t dst,
     float az  = (((float)loc.x + 0.5f) / (float)dsz.x) * 6.283185307179586f;
     float ang = BELT_ANG_MIN + (((float)loc.y + 0.5f) / (float)dsz.y) * BELT_ANG_SPAN;
     float2 sp = SEAM_PARAMS(az);
-    float dist_s = fabs(ang - sp.y);
-    float tw = clamp(1.0f - dist_s * 1.79049311f, 0.0f, 1.0f);
-    float s_eff = sp.x * (tw * tw * (3.0f - 2.0f * tw));
+    float s_eff = seam_shift(fabs(ang - sp.y), sp.x);
 
     float st = sin(ang), ct = cos(ang);
     float ca = cos(az), sa = sin(az);
@@ -1018,9 +1030,7 @@ inline float4 stitch_base(int2 loc, int2 dsz, unsigned int index,
     float s_az = sp.x;
     float ang_seam = sp.y;
 
-    float dist_s = fabs(ang - ang_seam);
-    float tw = clamp(1.0f - dist_s * 1.79049311f, 0.0f, 1.0f);
-    float s_eff = s_az * (tw * tw * (3.0f - 2.0f * tw));
+    float s_eff = seam_shift(fabs(ang - ang_seam), s_az);
 
     float rad_scale = RAD_SCALES[k0] * (1.0f - kt) + RAD_SCALES[k1] * kt;
     float wp = WATER_PROBS[k0] * (1.0f - kt) + WATER_PROBS[k1] * kt;
@@ -1863,9 +1873,9 @@ def _format_lens_cal(lens, crop_ratio: float) -> str:
     crop_h = lens.ref_h * crop_ratio
     r = lens.rot
     if lens.model:
-        xi, fx, fy, k1, k2, k3, k4, p1, p2 = lens.model
+        xi, fx, fy, k1, k2, k3, k4, k5, p1, p2 = lens.model
         return ", ".join(f"{v:.8f}f" for v in (*r[0], *r[1], *r[2], fx / crop_h, lens.cx_off / crop_h, lens.cy_off / crop_h,
-                                               fy / crop_h, xi, k1, k2, k3, k4, p1, p2, lens.unit))
+                                               fy / crop_h, xi, k1, k2, k3, k4, k5, p1, p2, lens.unit))
     vals = (
         r[0][0], r[0][1], r[0][2],
         r[1][0], r[1][1], r[1][2],
@@ -1890,10 +1900,19 @@ class RollingShutter:
     rear_flip: bool = False
 
 
+def _local_parallax(calib: DualCalib) -> bool:
+    """Use the shorter taper on guarded X4 optics (measured on the standard guard), and on an X5 or X6 with any
+    resolved profile (measured on bare ones)."""
+    if calib.camera in ("Insta360 X5", "Insta360 X6"):
+        return calib.lens_guard != "legacy"
+    return calib.camera == "Insta360 X4" and calib.lens_guard in ("standard", "premium", "mixed")
+
+
 def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ratio: float, *,
                     key_base: float = 0.0, view_mats: list[tuple[float, ...]] | None = None,
                     view_curve: float = 0.0, limited_out: bool = False,
-                    rolling: "RollingShutter | None" = None, flow_img: bool = False) -> str:
+                    rolling: "RollingShutter | None" = None, flow_img: bool = False,
+                    local_parallax: bool = False) -> str:
     """Instantiate ``_OPENCL_STITCH_TEMPLATE`` (seam flow + multi-band belt kernels) for one clip.
 
     ``key_base`` is the number of frames between the first seam keyframe and output frame 0 (a
@@ -1924,6 +1943,7 @@ def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ra
         key_step=flow.key_step_frames,
         key_base=key_base,
         flow_img=1 if flow_img else 0,
+        local_parallax=int(local_parallax),
         view_flat=1 if view_mats else 0,
         rs_n=rolling.n if rolling and view_mats else 0,
         rs_axis=rolling.axis if rolling else 0,
@@ -1940,7 +1960,7 @@ def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ra
         feather_rad=math.radians(2.6),
         feather_water=math.radians(3.0),
         lens_model=1 if front_cal.model else 0,
-        cal_n=21 if front_cal.model else 16,
+        cal_n=22 if front_cal.model else 16,
         front_cal=_format_lens_cal(front_cal, crop_ratio),
         rear_cal=_format_lens_cal(rear_cal, crop_ratio),
         s_flow_rows=",\n".join(s_rows),
@@ -1990,7 +2010,8 @@ def _stitch_opencl_flow(
 
     front_cal = calib.rear if swap else calib.front
     rear_cal = calib.front if swap else calib.rear
-    cl_src = _format_flow_cl(flow, w, front_cal, rear_cal, calib.crop_ratio)
+    cl_src = _format_flow_cl(flow, w, front_cal, rear_cal, calib.crop_ratio,
+                             local_parallax=_local_parallax(calib))
 
     tail, codec = encoder(enc, crf, gop)
     ow, oh = out_size
@@ -2681,7 +2702,8 @@ def flow_filter_graph(
     text = _format_flow_cl(
         flow, w, front_cal, rear_cal, calib.crop_ratio,
         key_base=float(frame_base - f_k0), view_mats=view_mats, view_curve=view_curve,
-        limited_out=limited_out and full, rolling=rolling, flow_img=rows_in is not None)
+        limited_out=limited_out and full, rolling=rolling, flow_img=rows_in is not None,
+        local_parallax=_local_parallax(calib))
     if deep:
         text = _p010_first(text, "stitch_flow")
     if steady_blend:                     # every layer is read at the seam, not at the pixel's own angle
@@ -2901,7 +2923,7 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                size: tuple[int, int] | None = None, force: bool = False,
                projection: str = "equirect", proj_fov: float | None = None,
                proj_pitch: float | None = None,
-               color_match: bool = True, optical_flow: bool = True,
+               color_match: bool = True, optical_flow: bool = True, lens_guard: str = "legacy",
                dive_case: str | bool = "off",
                water_segments: list[tuple[float, float]] | None = None,
                air_fov: float = DEFAULT_DIVE_AIR_FOV,
@@ -2943,8 +2965,12 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
     out.parent.mkdir(parents=True, exist_ok=True)
 
     # Prefer factory-calibrated OpenCL optical-flow stitcher whenever .insv calibration + OpenCL exist
+    if _dive_case_on(dive_case):
+        if lens_guard not in ("auto", "legacy"):
+            raise LookError("a dive case has its own calibration, remove the manual lens guard setting")
+        lens_guard = "legacy"
     if optical_flow and has_opencl():
-        calib = parse_insv_calibration(src)
+        calib = parse_insv_calibration(src, lens_guard)
         if calib is None and src.suffix.lower() == ".lrv":
             # Look for sibling .insv carrying Record 0x0101 calibration
             from .media import _NAME_RE
@@ -2954,7 +2980,7 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                 for sib in src.parent.glob("*.insv"):
                     sm = _NAME_RE.match(sib.stem)
                     if sm and (sm.group(1), sm.group(2)) == key:
-                        calib = parse_insv_calibration(sib)
+                        calib = parse_insv_calibration(sib, lens_guard)
                         break
         if calib is not None and _dive_case_on(dive_case):
             return _stitch_opencl_dive(
@@ -2968,6 +2994,8 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                 quiet=quiet, _window=_window, gop=gop,
             )
         if calib is not None:
+            if not quiet and lens_guard != "legacy":
+                print(f"lens guard {calib.lens_guard} ({calib.guard_reason or 'no supported guard profile'})")
             return _stitch_opencl_flow(
                 src, out, info, calib,
                 w=w, h=h, out_size=out_size, proj=proj,
@@ -2979,6 +3007,8 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                 quiet=quiet, gop=gop,
             )
 
+    if lens_guard not in ("legacy", "auto"):
+        raise LookError("manual lens guard correction requires calibration and the OpenCL optical-flow stitch")
     if color_match:
         with stage_progress(f"calibrating color ({src.name})", show=not quiet):
             cmd = stitch_cmd(src, out, w=w, h=h, fov=fov, swap=swap, interp=interp,

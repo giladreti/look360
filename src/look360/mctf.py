@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .fog import FOG_STRENGTH
+from .lensguard import guard_mode
 from .lensfix import P010_CL
 from .stitch import VIEW_DIR_CL
 from .util import LookError, even
@@ -221,6 +222,7 @@ class Finish:
     blackpoint: float = 0.0          # + deepens the darkest tones, - lifts them (-1..1)
     guided: bool = False             # the clean-up in two passes ("denoise": "auto"): the second is guided by the first
     color_match: bool = False        # bring the two lenses to one brightness and colour (see look360.lensfix)
+    lens_guard: str = "legacy"
     parallax: bool = False           # one parallax per degree along the seam (see look360.seamlens); on for every plan
                                      # that does not say "parallax": false (from_plan)
     parallax_asked: bool = False     # ... and asked for by name: then a shot it cannot be used on says so
@@ -286,6 +288,8 @@ class Finish:
                     cfg[key] = bool(src[key])
                     if key == "parallax":
                         cfg["parallax_asked"] = cfg[key]
+            if "lens_guard" in src:
+                cfg["lens_guard"] = guard_mode(src["lens_guard"])
             sb = src.get("seam_blend")
             if sb is not None:
                 if sb not in (True, False, "steady", "frame"):

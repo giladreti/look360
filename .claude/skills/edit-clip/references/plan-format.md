@@ -116,6 +116,7 @@ All on the plan or on a shot.
 
 | key | what it does | when |
 | --- | --- | --- |
+| `"lens_guard": "auto"` | on an X4, X4 Air, X5 or X6 V6 source, read the guard tags and check the overlap once for the clip. Force `"bare"`, `"standard"` (plastic), `"premium"` (glass) or `"mixed"` (material unknown). `"legacy"` keeps the previous calibration | new camera plans use Auto. Plans without the key keep Legacy. Override per shot or with `--lens-guard` for a single render or frame export. Use direct rendering. Dive cases have separate optics |
 | `"rolling_shutter": true` | stabilises every sensor row with the camera rotation of its own moment | anything shot in motion: it removes the wobble that shake leaves in a stabilised picture |
 | `"seam_steady": "static"` | holds the stitch seam still for the shot (a number is a smoothing time in seconds) | the seam lies inside a wide frame and something close, such as the carrier, sits on it |
 | `"seam_blend": "frame"` | goes back to the older blend, worked out anew in every frame; the default (`"steady"`) evens the two lenses out by their difference at the seam alone, held steady over almost a second | a plan has to render as before 2026-12-24. The older blend leaves a faint line at the seam and drifting clouds on snow, sand or plain sky |
@@ -234,3 +235,5 @@ in camera coordinates) or write a guess and let the person adjust it.
   ]
 }
 ```
+
+A photo plan can set `lens_guard` at the top level. Reopen the plan after editing it to refresh the stitched sphere.

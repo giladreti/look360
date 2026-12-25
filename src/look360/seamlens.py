@@ -39,10 +39,10 @@ def lens_uv(cal: LensCalib, crop_ratio: float, q: np.ndarray) -> tuple[np.ndarra
     ex, ey = q[..., 0] / n, q[..., 1] / n
     model = getattr(cal, "model", None)
     if model:
-        xi, fx, fy, k1, k2, k3, k4, p1, p2 = model
+        xi, fx, fy, k1, k2, k3, k4, k5, p1, p2 = model
         m = np.sin(th) / (np.cos(th) + xi)
         x, y, r2 = m * ex, m * ey, m * m
-        g = 1.0 + r2 * (k1 + r2 * (k2 + r2 * (k3 + r2 * k4)))
+        g = 1.0 + r2 * (k1 + r2 * (k2 + r2 * (k3 + r2 * (k4 + r2 * k5))))
         ox = fx * (x * g + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x))
         oy = fy * (y * g + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y)
     else:
@@ -290,13 +290,13 @@ def far_shift(src: Path, calib: DualCalib, duration: float, *, swap: bool = Fals
     """The shift (degrees, per degree of azimuth) at which the two lenses show *distant* things at one place.
 
     It should be 0, and nearly is (one X4: -0.1 degrees on the right, 0.4 on the left, in every clip, which changes
-    nothing that can be seen) -- but in one clip it was -1.4 ... -0.8 all round, probably glass in front of
-    the lenses, and everything far away stood there twice.  Measured once per file on a few moments along it; a
+    nothing that can be seen) -- but in one clip it was -1.4 ... -0.8 all round with the old polynomial
+    (the bare V6 model fits that clip), and everything far away stood there twice.  Measured once per file on a few moments along it; a
     tilt and a scale make a constant and one wave around the ring, so that is fitted.  **Only a negative one is used**:
     a near thing always lies at a positive shift, so a positive fit may be a rail or a rock beside the camera
     (believing it made such a clip worse), a negative one cannot be.  0 otherwise."""
     st = Path(src).stat()
-    key = (str(Path(src).resolve()), st.st_size, st.st_mtime_ns, swap)
+    key = (str(Path(src).resolve()), st.st_size, st.st_mtime_ns, swap, calib.front, calib.rear, calib.crop_ratio)
     if key in _FAR:
         return _FAR[key]
     az, sh = [], []

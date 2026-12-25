@@ -83,7 +83,7 @@ N_COL_BINS = 36  # 10-deg azimuth bins for smooth 1D Poisson YUV seam boundary e
 _CALIB_132096_RE = re.compile(rb"2_[0-9._-]+_132096")
 # The camera models a file carries besides that one, best first: (format code, numbers per lens, radial terms,
 # where p1 and p2 follow them).  Insta360's own stitcher uses the first (measured: AGENTS.md, Section 2, item 23).
-_CALIB_CAMERA_MODELS = ((394240, 27, 4, 16), (197632, 19, 3, 14))
+_CALIB_CAMERA_MODELS = ((394240, 27, 5, 16), (197632, 19, 3, 14))
 _X4_MEASURED = (5760 / 6000, 5888 / 6000)      # X4 crops with a measured polynomial stitch: 5.7K video, 18 MP photos
 _X4_CROP = 5760.0 / 6000.0     # the sensor crop DEFAULT_CROP_RATIO was fitted on (X4 5.7K video)
 RIM_ANGLE = 96.0               # deg off the lens axis at the X4's 1400 px: every camera's rim limits are read at this angle
@@ -122,7 +122,7 @@ class LensCalib:
     ref_w: float
     ref_h: float
     rot: Mat3              # Precomputed 3x3 extrinsic rotation matrix
-    # The file's own camera model (xi, fx, fy, k1, k2, k3, k4, p1, p2), focal lengths in sensor px; empty: the
+    # The file's own camera model (xi, fx, fy, k1..k5, p1, p2), focal lengths in sensor px; empty: the
     # radial polynomial ``c`` above
     model: tuple[float, ...] = ()
     unit: float = 2880.0   # what a radius of one lens width counts as in the rim limits (px of the X4's 2880 grid)
@@ -136,6 +136,8 @@ class DualCalib:
     crop_ratio: float = DEFAULT_CROP_RATIO
     camera: str = ""
     dive: "DualCalib | None" = None      # the polynomial model, which the dive-case refraction was fitted on
+    lens_guard: str = "legacy"          # resolved optical profile, not the requested setting
+    guard_reason: str = ""
 
     def for_dive(self) -> "DualCalib":
         if self.dive is None and self.front.model:
@@ -148,14 +150,14 @@ def _model_radius(model: tuple[float, ...], th: float) -> float:
     """Distance from the principal point (sensor px) of a ray ``th`` rad off the axis."""
     m = math.sin(th) / (math.cos(th) + model[0])
     q = m * m
-    return model[1] * m * (1.0 + q * (model[3] + q * (model[4] + q * (model[5] + q * model[6]))))
+    return model[1] * m * (1.0 + q * (model[3] + q * (model[4] + q * (model[5] + q * (model[6] + q * model[7])))))
 
 
 def _make_model_lens(v: list[float], ref_x: float, n_k: int, at_p: int, crop_ratio: float) -> LensCalib | None:
     """One lens of a camera-model calibration, or ``None`` when the numbers make no lens that sees past 90 deg."""
     xi, fx, fy, cx, cy, yaw, pitch, roll = v[:8]
     ref_w, ref_h = v[-3], v[-2]
-    k = tuple(v[11:11 + n_k]) + (0.0,) * (4 - n_k)
+    k = tuple(v[11:11 + n_k]) + (0.0,) * (5 - n_k)
     model = (xi, fx, fy) + k + (v[at_p], v[at_p + 1])
     if not (xi > 1.0 and fx > 0.0 and fy > 0.0 and ref_w > 0.0 and ref_h > 0.0):
         return None
@@ -169,38 +171,40 @@ def _make_model_lens(v: list[float], ref_x: float, n_k: int, at_p: int, crop_rat
                      c=(0.0, 0.0, 0.0, 0.0), ref_w=ref_w, ref_h=ref_h, rot=rot, model=model, unit=1400.0 / rim)
 
 
+def _fields(b: bytes):
+    def varint(o: int) -> tuple[int, int]:
+        v = s = 0
+        while True:
+            c = b[o]
+            v |= (c & 127) << s
+            s, o = s + 7, o + 1
+            if c < 128:
+                return v, o
+    o = 0
+    while o < len(b):
+        key, o = varint(o)
+        if key & 7 == 0:
+            v, o = varint(o)
+        elif key & 7 == 2:
+            n, o = varint(o)
+            v, o = b[o:o + n], o + n
+        elif key & 7 in (1, 5):
+            v, o = None, o + (8 if key & 7 == 1 else 4)
+        else:
+            return
+        yield key >> 3, v
+
+
 def _record_crop(data: bytes) -> tuple[float | None, str]:
     """From a metadata record: the share of the sensor's height one lens frame covers (field 27: sensor
     width, height, crop width, height; ``None`` unless it is a square) and the camera's name (field 2)."""
-    def fields(b: bytes):
-        def varint(o: int) -> tuple[int, int]:
-            v = s = 0
-            while True:
-                c = b[o]
-                v |= (c & 127) << s
-                s, o = s + 7, o + 1
-                if c < 128:
-                    return v, o
-        o = 0
-        while o < len(b):
-            key, o = varint(o)
-            if key & 7 == 0:
-                v, o = varint(o)
-            elif key & 7 == 2:
-                n, o = varint(o)
-                v, o = b[o:o + n], o + n
-            elif key & 7 in (1, 5):
-                v, o = None, o + (8 if key & 7 == 1 else 4)
-            else:
-                return
-            yield key >> 3, v
     crop, camera = None, ""
     try:
-        for f, v in fields(data):
+        for f, v in _fields(data):
             if f == 2 and isinstance(v, bytes):
                 camera = v.decode("utf-8", "replace")
             elif f == 27 and isinstance(v, bytes):
-                w = {k: x for k, x in fields(v) if isinstance(x, int)}
+                w = {k: x for k, x in _fields(v) if isinstance(x, int)}
                 if w.get(3) and w.get(3) == w.get(4) and w.get(2):
                     crop = w[3] / w[2]
     except IndexError:
@@ -246,7 +250,7 @@ def _make_lens(fields: list[float], half_center_x: float) -> LensCalib:
 
 
 @functools.lru_cache(maxsize=16)
-def _parse_calib_cached(resolved_path: str, mtime_ns: int) -> DualCalib | None:
+def _parse_calib_cached(resolved_path: str, mtime_ns: int, lens_guard: str) -> DualCalib | None:
     del mtime_ns
     path = Path(resolved_path)
     try:
@@ -298,6 +302,11 @@ def _parse_calib_cached(resolved_path: str, mtime_ns: int) -> DualCalib | None:
 
     crop, camera = _record_crop(data)
     old = _polynomial_calib(data, crop, camera)
+    if lens_guard != "legacy":
+        from .lensguard import resolve
+        resolved = resolve(path, data, crop, camera, old, lens_guard)
+        if resolved is not None:
+            return resolved
     # X4 video and photos at the size this stitch was measured on keep the lens model it was measured with: the
     # joins are as good as with the file's own (AGENTS.md, Section 2, item 23), and finished plans render as before
     if old is not None and camera == "Insta360 X4" and crop in _X4_MEASURED:
@@ -329,8 +338,10 @@ def _polynomial_calib(data: bytes, crop: float | None, camera: str) -> DualCalib
     return DualCalib(front=front, rear=rear, baseline_m=baseline_m, crop_ratio=ratio, camera=camera)
 
 
-def parse_insv_calibration(insv_path: Path) -> DualCalib | None:
-    """Read factory dual-lens optical calibration from an Insta360 ``.insv`` file."""
+def parse_insv_calibration(insv_path: Path, lens_guard: str = "legacy") -> DualCalib | None:
+    """Read dual-lens calibration. Old callers and saved plans keep the original model.
+    Pass ``lens_guard="auto"`` to select and verify a guard profile for this source.
+    """
     p = Path(insv_path)
     if not p.is_file():
         return None
@@ -338,7 +349,8 @@ def parse_insv_calibration(insv_path: Path) -> DualCalib | None:
         st = p.stat()
     except OSError:
         return None
-    return _parse_calib_cached(str(p.resolve()), st.st_mtime_ns)
+    from .lensguard import guard_mode
+    return _parse_calib_cached(str(p.resolve()), st.st_mtime_ns, guard_mode(lens_guard))
 
 
 def project_lens_norm(
@@ -356,11 +368,11 @@ def project_lens_norm(
     th = max(0.0, min(math.pi * 0.56, math.acos(max(-1.0, min(1.0, rz))) * rad_scale + d_theta))
     u_t = th / (math.pi * 0.5)
     if lens.model:
-        xi, fx, fy, k1, k2, k3, k4, p1, p2 = lens.model
+        xi, fx, fy, k1, k2, k3, k4, k5, p1, p2 = lens.model
         n = math.hypot(rx, ry) or 1.0
         m = math.sin(th) / (math.cos(th) + xi)
         x, y, q = m * rx / n, m * ry / n, m * m
-        g = 1.0 + q * (k1 + q * (k2 + q * (k3 + q * k4)))
+        g = 1.0 + q * (k1 + q * (k2 + q * (k3 + q * (k4 + q * k5))))
         crop_h = lens.ref_h * crop_ratio
         ox = fx * (x * g + 2.0 * p1 * x * y + p2 * (q + 2.0 * x * x)) / crop_h
         oy = fy * (y * g + p1 * (q + 2.0 * y * y) + 2.0 * p2 * x * y) / crop_h
@@ -941,12 +953,12 @@ def _lens_points(lens: LensCalib, crop_ratio: float, d: np.ndarray, d_theta: np.
     """:func:`project_lens_norm` for arrays, for a camera-model lens: flat pixel index in a ``size`` x ``size`` frame."""
     r = np.array(lens.rot)
     rx, ry, rz = (r[i, 0] * d[0] + r[i, 1] * d[1] + r[i, 2] * d[2] for i in range(3))
-    xi, fx, fy, k1, k2, k3, k4, p1, p2 = lens.model
+    xi, fx, fy, k1, k2, k3, k4, k5, p1, p2 = lens.model
     th = np.clip(np.arccos(np.clip(rz, -1.0, 1.0)) + d_theta, 0.0, math.pi * 0.56)
     n = np.maximum(np.hypot(rx, ry), 1e-9)
     m = np.sin(th) / (np.cos(th) + xi)
     x, y, q = m * rx / n, m * ry / n, m * m
-    g = 1.0 + q * (k1 + q * (k2 + q * (k3 + q * k4)))
+    g = 1.0 + q * (k1 + q * (k2 + q * (k3 + q * (k4 + q * k5))))
     crop_h = lens.ref_h * crop_ratio
     u = 0.5 + (lens.cx_off + fx * (x * g + 2.0 * p1 * x * y + p2 * (q + 2.0 * x * x))) / crop_h
     v = 0.5 + (lens.cy_off + fy * (y * g + p1 * (q + 2.0 * y * y) + 2.0 * p2 * x * y)) / crop_h
@@ -967,15 +979,27 @@ def seam_base(info: MediaInfo, calib: DualCalib) -> float:
     things (always further apart) do not move.  0 for a calibration without a camera model."""
     if not calib.front.model:
         return 0.0
+    shift, _, _ = seam_evidence(info, calib)
+    if shift is not None:
+        return shift
+    # The X4 +1.55 degree prior already includes a guard. Applying it on top of
+    # a corrected profile (or a known bare X4) would count it a second time.
+    if calib.lens_guard == "legacy" or (calib.lens_guard == "bare" and calib.camera == "Insta360 X4 Air"):
+        return math.radians(SEAM_BASE_DEG.get(calib.camera, 0.0))
+    return 0.0
+
+
+def seam_evidence(info: MediaInfo, calib: DualCalib) -> tuple[float | None, int, int]:
+    """Dominant radial shift in radians, number of agreeing patches and distinct sample times."""
     st = info.path.stat()
-    key = (str(info.path.resolve()), st.st_size, st.st_mtime_ns, calib.front, calib.rear)
+    key = (str(info.path.resolve()), st.st_size, st.st_mtime_ns, calib.front, calib.rear, calib.crop_ratio)
     with _SEAM_BASE_LOCK:
         if key not in _SEAM_BASES:
             _SEAM_BASES[key] = _measure_seam_base(info, calib)
         return _SEAM_BASES[key]
 
 
-def _measure_seam_base(info: MediaInfo, calib: DualCalib) -> float:
+def _measure_seam_base(info: MediaInfo, calib: DualCalib) -> tuple[float | None, int, int]:
     size, n_az = 960, 72
     cand = np.radians(np.arange(-3.0, 4.51, 0.1))
     az = (np.arange(n_az) + 0.5) * (2.0 * math.pi / n_az)
@@ -1001,9 +1025,13 @@ def _measure_seam_base(info: MediaInfo, calib: DualCalib) -> float:
         graph = (f"[0:v]split=2[a][b];[a]crop={w}:{h}:{w}:0,scale={size}:{size}:flags=area,format=gray[l0];"
                  f"[b]crop={w}:{h}:0:0,scale={size}:{size}:flags=area,format=gray[l1]")
     found: list[float] = []
-    for k in range(8):
+    moments: list[int] = []
+    photo = info.path.suffix.lower() == ".insp"
+    for k in range(1 if photo else 8):
         # the key frame there: any moment will do, and the frames after it cost seconds on two 8K streams
-        cmd = ["ffmpeg", "-v", "error", "-noaccurate_seek", "-skip_frame", "nokey",
+        # A single thread suffices for one key frame, including an 8K file without a proxy.
+        threads = [] if calib.lens_guard == "legacy" else ["-threads", "1", "-filter_complex_threads", "1"]
+        cmd = ["ffmpeg", "-v", "error", "-noaccurate_seek", *threads, "-skip_frame", "nokey",
                "-ss", f"{max(0.0, src.duration) * (k + 0.5) / 8.0:.3f}", "-i", str(src.path),
                "-filter_complex", graph + ";[l0][l1]vstack=inputs=2[o]", "-map", "[o]", "-frames:v", "1",
                "-f", "rawvideo", "-pix_fmt", "gray", "-"]
@@ -1021,14 +1049,17 @@ def _measure_seam_base(info: MediaInfo, calib: DualCalib) -> float:
         # a real match stands above what the other shifts give (an edge along the shift matches everywhere)
         clear = (top > 0.85) & (top - np.median(score, axis=1) > 0.25) & (best > 0) & (best < len(cand) - 1)
         found += cand[best[clear]].tolist()
+        moments.extend([k] * int(clear.sum()))
     if len(found) >= 12:
         f = np.sort(np.array(found))
         half = math.radians(0.4)
         inside = [np.count_nonzero(np.abs(f - c) <= half) for c in f]
-        near = f[np.abs(f - f[int(np.argmax(inside))]) <= half]
+        peak = f[int(np.argmax(inside))]
+        near = f[np.abs(f - peak) <= half]
         if len(near) >= max(8, 0.2 * len(f)):
-            return float(np.median(near))
-    return math.radians(SEAM_BASE_DEG.get(calib.camera, 0.0))
+            times = {t for t, v in zip(moments, found) if abs(v - peak) <= half}
+            return float(np.median(near)), len(near), len(times)
+    return None, 0, 0
 
 
 def solve_clip_seam_flow(

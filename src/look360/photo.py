@@ -101,11 +101,11 @@ def level_rotation(up: tuple[float, float, float] | None) -> list[float]:
     return [rx, ux, fx, ry, uy, fy, rz, uz, fz]
 
 
-def photo_sphere(insp: Path, out: Path, *, kernel_dir: Path | None = None) -> Path:
+def photo_sphere(insp: Path, out: Path, *, kernel_dir: Path | None = None, lens_guard: str = "auto") -> Path:
     """The photo as one stitched sphere (equirect JPEG, 5760x2880, camera coordinates)."""
     insp = Path(insp)
     info = inspect(insp, kind="dfisheye")
-    calib = parse_insv_calibration(insp)
+    calib = parse_insv_calibration(insp, lens_guard)
     if calib is None:
         raise LookError(f"{insp.name}: no factory lens calibration in the photo")
     half = info.width // 2
@@ -144,15 +144,20 @@ def photo_info(insp: Path) -> dict:
     return {"up": up, "rotation": level_rotation(up)}
 
 
-def write_photo_cache(insp: Path, folder: Path, *, kernel_dir: Path | None = None) -> tuple[Path, dict]:
+def write_photo_cache(insp: Path, folder: Path, *, kernel_dir: Path | None = None,
+                      lens_guard: str = "auto") -> tuple[Path, dict]:
     """The stitched sphere of a photo and its orientation, made once and kept in ``folder``."""
     sphere, meta = folder / f"{insp.stem}.jpg", folder / f"{insp.stem}.json"
-    if not sphere.is_file():
-        photo_sphere(insp, sphere, kernel_dir=kernel_dir)
     try:
         info = json.loads(meta.read_text())
     except (OSError, ValueError):
-        info = photo_info(insp)
+        info = {}
+    if (not sphere.is_file() or info.get("lens_guard", "legacy") != lens_guard
+            or sphere.stat().st_mtime_ns < insp.stat().st_mtime_ns):
+        photo_sphere(insp, sphere, kernel_dir=kernel_dir, lens_guard=lens_guard)
+        info = {}
+    if not info:
+        info = dict(photo_info(insp), lens_guard=lens_guard)
         meta.write_text(json.dumps(info))
     return sphere, info
 
@@ -271,8 +276,9 @@ class PhotoEditor:
         except (OSError, ValueError):
             self.plan = {}
         if not isinstance(self.plan, dict) or not self.plan.get("photo"):
-            self.plan = {"photo": str(self.insp), "views": [{"name": "View 1", "yaw": 0.0, "pitch": 0.0, "fov": 100.0, "curve": 0.0}]}
-        self.sphere, self.meta = write_photo_cache(self.insp, cache_dir, kernel_dir=kernel_dir)
+            self.plan = {"photo": str(self.insp), "lens_guard": "auto", "views": [{"name": "View 1", "yaw": 0.0, "pitch": 0.0, "fov": 100.0, "curve": 0.0}]}
+        self.sphere, self.meta = write_photo_cache(self.insp, cache_dir, kernel_dir=kernel_dir,
+                                                  lens_guard=self.plan.get("lens_guard", "legacy"))
         self._small: dict[int, Path] = {}
         self._backed_up = False
 
@@ -359,7 +365,7 @@ class PhotoEditor:
         width = max(1024, int(width) // 2 * 2)
         if width not in self._small:
             small = self.sphere.with_name(f"{self.sphere.stem}_{width}.jpg")
-            if not small.is_file():
+            if not small.is_file() or small.stat().st_mtime_ns < self.sphere.stat().st_mtime_ns:
                 run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", self.sphere,
                      "-vf", f"scale={width}:{width // 2}:flags=lanczos", "-q:v", "2", small])
             self._small[width] = small

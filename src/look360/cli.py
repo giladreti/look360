@@ -8,7 +8,9 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .calib import parse_insv_calibration
 from .editor import serve_editor
+from .lensguard import GUARD_MODES
 from .fog import FOG_STRENGTH
 from .enhance import enhance_plan
 from .mctf import GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, look_name, look_values, parse_grade
@@ -17,7 +19,7 @@ from .metadata import FIELDS as METADATA_FIELDS, SETTABLE as METADATA_SETTABLE
 from .plan import make_plan, summarise
 from .render import sheet_png, still_png, view_png
 from .shots import (ensure_plan_master, frame_picture, join_clips, load_plan, parse_shot, parse_span, plan_direct_insv,
-                    reframe, render_plan, save_plan, trim_plan, verify_stability)
+                    plan_uses_guard, reframe, render_plan, save_plan, trim_plan, verify_stability)
 from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC,
                      DEFAULT_DIVE_WATER_FOV, MASTER_SIZE,
                      PROXY_SIZE, PROJECTION_NAMES, PROJECTIONS, stitch_one)
@@ -99,6 +101,21 @@ def _water_segments(specs: list[str]) -> list[tuple[float, float]]:
     return out
 
 
+def cmd_guard(args):
+    files = [p for p in _collect(Path(args.path)) if p.suffix.lower() in (".insv", ".insp", ".lrv")]
+    paired = {paired_proxy(p) for p in files if p.suffix.lower() == ".insv"}
+    files = [p for p in files if p not in paired]
+    if not files:
+        die("no camera files")
+    for p in files:
+        cal = parse_insv_calibration(p, args.lens_guard or "auto")
+        if cal is None:
+            print(f"{p.name}  no calibration")
+            continue
+        reason = cal.guard_reason or ("manual" if args.lens_guard == "legacy" else "no supported guard profile")
+        print(f"{p.name}  {cal.lens_guard}  ({reason})")
+
+
 def cmd_stitch(args):
     raw = [f for f in _collect(Path(args.path)) if f.suffix.lower() in (".insv", ".lrv")]
     if not raw:
@@ -130,7 +147,7 @@ def cmd_stitch(args):
             continue
         print(f"{prefix}stitching {src.name} -> {args.projection}")
         try:
-            stitch_one(src, out, quality=args.quality, fov=args.fov,
+            stitch_one(src, out, quality=args.quality, fov=args.fov, lens_guard=args.lens_guard or "auto",
                        swap=args.swap, interp=args.interp, enc=args.enc,
                        crf=args.crf, size=size, force=args.force, gop=args.gop,
                        projection=args.projection, proj_fov=args.proj_fov,
@@ -203,6 +220,8 @@ def cmd_plan(args):
                      yaws=tuple(float(v) for v in args.yaws.split(",") if v.strip()),
                      pitch=args.pitch, fov=args.fov, master=args.master,
                      min_len=args.min_len)
+    if m.path.suffix.lower() == ".insv" and m.kind == "dual2":
+        plan.update(insv=str(m.path.resolve()), lens_guard="auto")
     out = Path(args.out)
     save_plan(out, plan)
     print(f"wrote {out}  ({len(plan['shots'])} shots)")
@@ -218,8 +237,17 @@ def _denoise_arg(text: str):
         raise argparse.ArgumentTypeError("expected auto or a number of frames") from None
 
 
-def cmd_frame(args):
+def _render_input(args):
     plan = load_plan(Path(args.plan))
+    if args.lens_guard:
+        plan["lens_guard"] = args.lens_guard
+        for shot in plan.get("shots", []):
+            shot.pop("lens_guard", None)
+    return plan
+
+
+def cmd_frame(args):
+    plan = _render_input(args)
     if args.insv:
         plan = {**plan, "insv": args.insv}
     t = parse_time(args.t)
@@ -253,7 +281,7 @@ def cmd_enhance(args):
 
 
 def cmd_render(args):
-    plan = load_plan(Path(args.plan))
+    plan = _render_input(args)
     if args.insv:
         plan = {**plan, "insv": args.insv}
     show = not args.quiet
@@ -277,6 +305,8 @@ def cmd_render(args):
     # unless the two-step master route is asked for.
     via_master = args.from_master or args.stitch_master or args.force_stitch
     direct = None if via_master else plan_direct_insv(plan)
+    if direct is None and plan_uses_guard(plan):
+        raise LookError("lens guard correction needs a direct render from the original insv, without master flags")
     if direct is None and (args.stitch_master or args.force_stitch):
         ensure_plan_master(plan, force=args.force_stitch, show_progress=show)
     master = plan.get("master")
@@ -527,6 +557,15 @@ def build_parser() -> argparse.ArgumentParser:
                        choices=["dual2", "dfisheye", "equirect"],
                        help="force the input layout instead of guessing")
 
+    def guard_opt(p):
+        p.add_argument("--lens-guard", choices=GUARD_MODES,
+                       help="lens guard calibration for this run (X4, X4 Air, X5, X6; auto checks the camera tags and seam alignment)")
+
+    p = sub.add_parser("guard", help="show the lens guard profile and how it was chosen")
+    p.add_argument("path")
+    guard_opt(p)
+    p.set_defaults(fn=cmd_guard)
+
     p = sub.add_parser("probe", help="list files, detect packing, total duration")
     p.add_argument("path")
     kind_opt(p)
@@ -549,6 +588,7 @@ def build_parser() -> argparse.ArgumentParser:
     trim_options(insv.add_subparsers(required=True).add_parser("trim", help="same as look360 trim"))
 
     p = sub.add_parser("stitch", help="stitch .insv/.lrv dual fisheye -> equirect 360")
+    guard_opt(p)
     p.add_argument("path")
     p.add_argument("-o", "--out", help="output file (single input) or directory")
     p.add_argument("--quality", choices=["master", "proxy"], default="master")
@@ -663,6 +703,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_plan)
 
     p = sub.add_parser("frame", help="one frame of a plan as a picture (JPEG / PNG), as a render shows it")
+    guard_opt(p)
     p.add_argument("plan")
     p.add_argument("--t", required=True, help="time of the frame in the clip (seconds or m:ss)")
     p.add_argument("--shot", type=int, default=None, help="number of the shot (1 = first; default: the shot that holds the time)")
@@ -678,6 +719,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_frame)
 
     p = sub.add_parser("render", help="render a plan JSON to flat clips (default 4K)")
+    guard_opt(p)
     p.add_argument("plan")
     p.add_argument("-o", "--out", help="output directory")
     p.add_argument("--w", type=int, default=None, help="output width (default 3840 or derived from --aspect)")

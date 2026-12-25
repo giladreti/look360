@@ -215,6 +215,7 @@ written by hand or by a program:
 | `defog` | plan, shot | measure and remove the grey veil of a fogged or smeared lens |
 | `rolling_shutter` | plan, shot | stabilise every sensor row with the rotation of its own moment |
 | `seam_steady` | plan, shot | `"static"` holds the seam still when something close sits on it |
+| `lens_guard` | plan, shot | `"auto"`, `"bare"`, `"standard"` (plastic), `"premium"` (glass), `"mixed"` (material unknown) or `"legacy"` (pre-guard calibration). New camera edits default to Auto. Existing plans with no key keep Legacy. |
 | `seam_blend` | plan, shot | `"steady"` (default): no line and no faint clouds of colour at the seam on snow, sand or plain sky; `"frame"`: the older blend |
 | `parallax` | plan, shot | on unless `false`: solves the seam and the parallax together, so that things close to the camera run on across the join; `false` renders faster, with the older seam |
 | `color_match` | plan, shot | bring the two lenses to one brightness and colour |
@@ -232,10 +233,39 @@ keyframe keeps pointing at the same thing however the camera shakes.
 narrow flat view at 4K enlarges that two to four times and looks soft or grainy; a
 wide view (`"curve": 1`, fov 130 to 150) enlarges it about 1.5 times and stays crisp.
 
+### Lens guards on X4, X4 Air, X5 and X6
+
+`look360 guard CLIP.insv` shows the profile chosen for a file and the evidence for it.
+Auto reads the camera tags and checks the overlap at several points through the clip.
+It can reject an apparent guard when the lenses line up much better without it.
+The choice holds throughout the clip. Close objects alone cannot identify the guard
+material. If you know the hardware, select **Lens guard** under **Corrections and finish**
+or set the plan or shot key. The shot overrides the plan. A command-line choice applies
+to all shots for one run.
+
+```sh
+look360 render plans/ride.json --lens-guard auto
+look360 frame plans/ride.json --t 3 --lens-guard premium -o check.png
+look360 stitch CLIP.insv --lens-guard bare -o processed/bare
+```
+
+Use the original camera file for exports. An already stitched master cannot change
+its lens geometry. Standalone `stitch` defaults to Auto and skips existing outputs
+unless you specify `--force`. The video's preview and pause image keep their old
+geometry. Check a frame export to see the correction. New photo plans also use Auto.
+For a photo override, set `lens_guard` in its JSON plan and reopen it.
+
+Profiles cover the measured X4, X4 Air, X5 and X6 V6 lens families. The Air, X5 and
+X6 each use one profile for all guard settings, and Auto uses the X5's for its ND16,
+ND32 and ND64 filters as well. The X5 and X6 guard profiles match MediaSDK's
+calibration, but no footage shot through those guards was at hand. Auto retains the existing calibration on unsupported
+files. A manual profile needs a supported calibration. Dive cases use their own optics.
+
 ## Commands
 
 | command | purpose |
 | --- | --- |
+| `guard PATH` | show lens guard selection for a clip, photo or folder |
 | `probe PATH` | list clips, their layout and length |
 | `edit PLAN.json`, `edit CLIP.insv`, `edit PHOTO.insp` or `edit FOLDER` | the web editor: a clip, a photo, or everything in a folder |
 | `render PLAN.json` | render every shot of a plan (`--join`, `--cut`, `--keep`, `--look`, `--grade`, `--defog`, `--denoise`, `--parallax`, `--color-match`, `--defringe`, `--deflicker`, `--bits 10`, `--enhance`, `--aspect 9:16`) |

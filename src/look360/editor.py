@@ -39,6 +39,7 @@ from .calib import (load_seam_flow, parse_insv_calibration, save_seam_flow, seam
                     solve_clip_seam_flow, steady_seam_flow)
 from . import detect
 from .enhance import enhance_plan
+from .lensguard import guard_mode
 from .fog import FOG_STRENGTH, estimate_fog_tables
 from .gyro import build_flowstate_rotations, video_frame_index
 from .insv import video_frame_count
@@ -96,7 +97,7 @@ def shot_fx(plan: dict, raw: dict | None) -> dict:
     camera file's own, 0 = off), seam steadiness (seconds, or "static"), clean-up radius ("auto": two
     passes as strong as the shot's noise asks for) and strength, the lens corrections, fades in seconds."""
     f = Finish.from_plan(plan, raw)
-    return {"defog": round(f.defog, 4), "rolling_shutter": f.rolling_shutter,
+    return {"lens_guard": f.lens_guard, "defog": round(f.defog, 4), "rolling_shutter": f.rolling_shutter,
             "seam_steady": "static" if math.isinf(f.seam_steady) else f.seam_steady,
             "denoise": "auto" if f.guided else int(f.denoise), "denoise_strength": f.strength,
             "color_match": f.color_match, "parallax": f.parallax, "seam_blend": f.seam_blend, "deflicker": f.deflicker,
@@ -133,6 +134,8 @@ def _apply_fx(raw: dict, fx: dict, had: dict) -> None:
     for key in ("color_match", "parallax", "deflicker"):
         if bool(fx.get(key, had[key])) != had[key]:
             raw[key] = not had[key]
+    if "lens_guard" in fx and fx["lens_guard"] != had["lens_guard"]:
+        raw["lens_guard"] = guard_mode(fx["lens_guard"])
     if bool(fx.get("seam_blend", had["seam_blend"])) != had["seam_blend"]:
         raw["seam_blend"] = "frame" if had["seam_blend"] else "steady"
     vio = num("defringe", 0.0, 1.0)
@@ -175,7 +178,7 @@ def starter_plan(insv: Path) -> dict:
     """A one-shot plan covering the whole clip, to start editing from."""
     info = inspect(insv)
     return {
-        "insv": str(insv), "coord_frame": "world", "ease": "spline", "curve": 1.0,
+        "insv": str(insv), "lens_guard": "auto", "coord_frame": "world", "ease": "spline", "curve": 1.0,
         "shots": [{"name": f"{insv.stem}_shot_1", "start": 0.0, "end": round(max(1.0, info.duration - 0.1), 2),
                    "keyframes": [[0.0, 0.0, -10.0, 130.0], [round(max(1.0, info.duration - 0.1), 2), 0.0, -10.0, 130.0]]}],
     }
@@ -1536,6 +1539,11 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   </div>
   <div class="tab" id="tab-fix">
   <h3>Corrections and finish <span class="dim" style="text-transform:none;letter-spacing:0">(fog removal, "Seam", the fine seam and the steady blend also show in a paused frame; all the rest only in a render)</span></h3>
+  <div class="row"><label for="fxguard" title="X4, X4 Air, X5 and X6. Applies to rendered video and frame exports.">Lens guard</label>
+   <select id="fxguard"><option value="auto">Auto</option><option value="bare">Bare lenses</option>
+    <option value="standard">Standard (plastic)</option><option value="premium">Premium (glass)</option>
+    <option value="mixed">Guard of unknown type</option><option value="legacy">Legacy calibration</option></select>
+   <span class="dim">exports only</span></div>
   <div class="row"><label class="ck" title="Takes the grey veil of a fogged or smeared lens off: it is measured per lens over the shot and removed before stitching. Adds about half a minute per shot."><input type="checkbox" id="fxfog"> Fog removal</label>
    <span class="dim">strength</span><input type="number" id="fxfogs" step="0.1" min="0.2" max="4" style="width:56px" title="1.8 is the default; 1 takes off exactly the measured veil"></div>
   <div id="fogstat" class="dim" style="margin:-2px 0 4px 22px"></div>
@@ -5192,6 +5200,7 @@ function buildFx() {
   $('fxfog').checked = f.defog > 0; $('fxfogs').disabled = !(f.defog > 0); $('fxfogs').value = +(f.defog > 0 ? f.defog : S.fog_strength).toFixed(2);
   $('fxrs').checked = f.rolling_shutter !== 0;
   pick('fxseam', f.seam_steady, `steady over ${f.seam_steady} s`); pick('fxdn', f.denoise, `${f.denoise} frames each side`);
+  $('fxguard').value = f.lens_guard || 'legacy'; $('fxguard').disabled = !!S.dive;
   $('fxpar').checked = f.parallax; $('fxblend').checked = f.seam_blend; $('fxmatch').checked = f.color_match; $('fxflick').checked = f.deflicker;
   $('fxvio').checked = f.defringe > 0; $('fxvios').disabled = !(f.defringe > 0); $('fxvios').value = +(f.defringe || 1).toFixed(2);
   ['fxpar', 'fxblend', 'fxmatch', 'fxflick', 'fxvio'].forEach(id => { if (S.dive) { $(id).disabled = true; $(id).parentNode.title = 'Not for dive-case footage.'; } });
@@ -5205,6 +5214,7 @@ $('fxfogs').onchange = fxSet(f => { f.defog = fxNum('fxfogs', S.fog_strength, 0.
 $('fxrs').onchange = fxSet(f => { f.rolling_shutter = $('fxrs').checked ? -1 : 0; });
 $('fxseam').onchange = fxSet(f => { const v = $('fxseam').value; f.seam_steady = v === 'static' ? 'static' : parseFloat(v); });
 $('fxdn').onchange = fxSet(f => { f.denoise = $('fxdn').value === 'auto' ? 'auto' : parseInt($('fxdn').value, 10) || 0; });
+$('fxguard').onchange = fxSet(f => { f.lens_guard = $('fxguard').value; });
 $('fxpar').onchange = fxSet(f => { f.parallax = $('fxpar').checked; });
 $('fxblend').onchange = fxSet(f => { f.seam_blend = $('fxblend').checked; });
 $('fxmatch').onchange = fxSet(f => { f.color_match = $('fxmatch').checked; });
