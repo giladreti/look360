@@ -126,6 +126,7 @@ class LensCalib:
     # radial polynomial ``c`` above
     model: tuple[float, ...] = ()
     unit: float = 2880.0   # what a radius of one lens width counts as in the rim limits (px of the X4's 2880 grid)
+    v6: tuple[float, ...] = field(default=(), repr=False)   # k5, p3, p4 and four prism terms (DIS only)
 
 
 @dataclass(frozen=True)
@@ -168,7 +169,8 @@ def _make_model_lens(v: list[float], ref_x: float, n_k: int, at_p: int, crop_rat
     rot = matmul(matmul(_r_z(-(roll - 90.0)), _r_y(pitch)), _r_x(yaw))
     rim = _model_radius(model, math.radians(RIM_ANGLE)) / (ref_h * crop_ratio)
     return LensCalib(radius=fx, cx_off=cx - ref_w * ref_x, cy_off=cy - ref_h * 0.5, yaw=yaw, pitch=pitch, roll=roll,
-                     c=(0.0, 0.0, 0.0, 0.0), ref_w=ref_w, ref_h=ref_h, rot=rot, model=model, unit=1400.0 / rim)
+                     c=(0.0, 0.0, 0.0, 0.0), ref_w=ref_w, ref_h=ref_h, rot=rot, model=model, unit=1400.0 / rim,
+                     v6=(v[15], *v[18:24]) if len(v) == 27 else ())
 
 
 def _fields(b: bytes):

@@ -683,8 +683,7 @@ inline float2 lens_offset(__constant float *cal, float cx, float cy, float th) {
     float m = sin(th) / (cos(th) + cal[13]);
     float x = m * cx, y = m * cy, q = m * m;
     float g = 1.0f + q * (cal[14] + q * (cal[15] + q * (cal[16] + q * cal[17])));
-    return (float2)(cal[9]  * (x * g + 2.0f * cal[18] * x * y + cal[19] * (q + 2.0f * x * x)),
-                    cal[12] * (y * g + cal[18] * (q + 2.0f * y * y) + 2.0f * cal[19] * x * y));
+{projection}
 }}
 #endif
 
@@ -966,7 +965,7 @@ __kernel void mb_compose(__write_only image2d_t dst,
     }}
 }}
 
-inline float4 stitch_base(int2 loc, int2 dsz, unsigned int index,
+{dis_helpers}inline float4 stitch_base(int2 loc, int2 dsz, unsigned int index,
                           __read_only image2d_t src0, __read_only image2d_t src1 FL_ARG,
                           float *ang_out, float *az_out)
 {{
@@ -1003,61 +1002,7 @@ inline float4 stitch_base(int2 loc, int2 dsz, unsigned int index,
     float dz = cp * cos(yaw);
 #endif
 
-    float ang = acos(clamp(dz, -1.0f, 1.0f));
-    float az = atan2(dy, dx);
-    if (az < 0.0f) az += 6.283185307179586f;
-    *ang_out = ang;
-    *az_out = az;
-
-    float kf = ((float)index + KEY_BASE) / KEY_STEP;
-    int k0 = clamp((int)floor(kf), 0, N_KEYS - 1);
-    int k1 = min(k0 + 1, N_KEYS - 1);
-    float kt = clamp(kf - (float)k0, 0.0f, 1.0f);
-
-    float2 sp = SEAM_PARAMS(az);
-    float s_az = sp.x;
-    float ang_seam = sp.y;
-
-    float dist_s = fabs(ang - ang_seam);
-    float tw = clamp(1.0f - dist_s * 1.79049311f, 0.0f, 1.0f);
-    float s_eff = s_az * (tw * tw * (3.0f - 2.0f * tw));
-
-    float rad_scale = RAD_SCALES[k0] * (1.0f - kt) + RAD_SCALES[k1] * kt;
-    float wp = WATER_PROBS[k0] * (1.0f - kt) + WATER_PROBS[k1] * kt;
-    float feather = FEATHER_RAD * (1.0f - wp) + FEATHER_WATER * wp;
-
-    float w_rear = mask_m0(ang - ang_seam, feather);
-
-    if (w_rear <= 0.001f) {{
-        float3 p0 = lens_front(dx, dy, dz, rad_scale, s_eff, index);
-        float2 uv0 = clamp(p0.xy, 0.002f, 0.998f);
-        return is_uv ? read_imagef(src0, smp_lin, uv0) : sample_cubic(src0, uv0);
-    }}
-    if (w_rear >= 0.999f) {{
-        float3 p1 = lens_rear(dx, dy, dz, rad_scale, s_eff, index);
-        float2 uv1 = clamp(p1.xy, 0.002f, 0.998f);
-        return is_uv ? read_imagef(src1, smp_lin, uv1) : sample_cubic(src1, uv1);
-    }}
-    float3 p0 = lens_front(dx, dy, dz, rad_scale, s_eff, index);
-    float3 p1 = lens_rear(dx, dy, dz, rad_scale, s_eff, index);
-    float v_ok0 = edge_ok(p0, rad_scale, wp, is_uv);
-    float v_ok1 = edge_ok(p1, rad_scale, wp, is_uv);
-    float sin_az = sin(az);
-    float nadir_lo = min(1410.0f, 1340.0f * rad_scale);
-    float nadir_hi = min(1428.0f, 1358.0f * rad_scale);
-    if (sin_az < -0.84f && p0.z > nadir_lo) {{
-        v_ok0 *= clamp((nadir_hi - p0.z) / 18.0f, 0.0f, 1.0f);
-    }}
-    float wf = (1.0f - w_rear) * v_ok0;
-    float wr = w_rear * v_ok1;
-    float ws = wf + wr;
-    float alpha = (ws > 1e-5f) ? (wr / ws) : w_rear;
-
-    float2 uv0 = clamp(p0.xy, 0.002f, 0.998f);
-    float2 uv1 = clamp(p1.xy, 0.002f, 0.998f);
-    float4 c0 = is_uv ? read_imagef(src0, smp_lin, uv0) : sample_cubic(src0, uv0);
-    float4 c1 = is_uv ? read_imagef(src1, smp_lin, uv1) : sample_cubic(src1, uv1);
-    return c0 * (1.0f - alpha) + c1 * alpha;
+{stitch_body}
 }}
 
 __kernel void stitch_flow(__write_only image2d_t dst,
@@ -1859,13 +1804,15 @@ __kernel void dive_pyr_dn(__write_only image2d_t dst,
 DIVE_PYR_SIZES = ((720, 360), (360, 180), (180, 90))
 
 
-def _format_lens_cal(lens, crop_ratio: float) -> str:
+def _format_lens_cal(lens, crop_ratio: float, *, dis: bool = False) -> str:
     crop_h = lens.ref_h * crop_ratio
     r = lens.rot
     if lens.model:
         xi, fx, fy, k1, k2, k3, k4, p1, p2 = lens.model
-        return ", ".join(f"{v:.8f}f" for v in (*r[0], *r[1], *r[2], fx / crop_h, lens.cx_off / crop_h, lens.cy_off / crop_h,
-                                               fy / crop_h, xi, k1, k2, k3, k4, p1, p2, lens.unit))
+        center = .5 if dis else 0.
+        vals = (*r[0], *r[1], *r[2], fx / crop_h, (lens.cx_off + center) / crop_h, (lens.cy_off + center) / crop_h,
+                fy / crop_h, xi, k1, k2, k3, k4, p1, p2, lens.unit)
+        return ", ".join(f"{v:.8f}f" for v in (vals + lens.v6 if dis else vals))
     vals = (
         r[0][0], r[0][1], r[0][2],
         r[1][0], r[1][1], r[1][2],
@@ -1890,10 +1837,125 @@ class RollingShutter:
     rear_flip: bool = False
 
 
+_SEAM_BODY = """    float ang = acos(clamp(dz, -1.0f, 1.0f));
+    float az = atan2(dy, dx);
+    if (az < 0.0f) az += 6.283185307179586f;
+    *ang_out = ang;
+    *az_out = az;
+
+    float kf = ((float)index + KEY_BASE) / KEY_STEP;
+    int k0 = clamp((int)floor(kf), 0, N_KEYS - 1);
+    int k1 = min(k0 + 1, N_KEYS - 1);
+    float kt = clamp(kf - (float)k0, 0.0f, 1.0f);
+
+    float2 sp = SEAM_PARAMS(az);
+    float s_az = sp.x;
+    float ang_seam = sp.y;
+
+    float dist_s = fabs(ang - ang_seam);
+    float tw = clamp(1.0f - dist_s * 1.79049311f, 0.0f, 1.0f);
+    float s_eff = s_az * (tw * tw * (3.0f - 2.0f * tw));
+
+    float rad_scale = RAD_SCALES[k0] * (1.0f - kt) + RAD_SCALES[k1] * kt;
+    float wp = WATER_PROBS[k0] * (1.0f - kt) + WATER_PROBS[k1] * kt;
+    float feather = FEATHER_RAD * (1.0f - wp) + FEATHER_WATER * wp;
+
+    float w_rear = mask_m0(ang - ang_seam, feather);
+
+    if (w_rear <= 0.001f) {
+        float3 p0 = lens_front(dx, dy, dz, rad_scale, s_eff, index);
+        float2 uv0 = clamp(p0.xy, 0.002f, 0.998f);
+        return is_uv ? read_imagef(src0, smp_lin, uv0) : sample_cubic(src0, uv0);
+    }
+    if (w_rear >= 0.999f) {
+        float3 p1 = lens_rear(dx, dy, dz, rad_scale, s_eff, index);
+        float2 uv1 = clamp(p1.xy, 0.002f, 0.998f);
+        return is_uv ? read_imagef(src1, smp_lin, uv1) : sample_cubic(src1, uv1);
+    }
+    float3 p0 = lens_front(dx, dy, dz, rad_scale, s_eff, index);
+    float3 p1 = lens_rear(dx, dy, dz, rad_scale, s_eff, index);
+    float v_ok0 = edge_ok(p0, rad_scale, wp, is_uv);
+    float v_ok1 = edge_ok(p1, rad_scale, wp, is_uv);
+    float sin_az = sin(az);
+    float nadir_lo = min(1410.0f, 1340.0f * rad_scale);
+    float nadir_hi = min(1428.0f, 1358.0f * rad_scale);
+    if (sin_az < -0.84f && p0.z > nadir_lo) {
+        v_ok0 *= clamp((nadir_hi - p0.z) / 18.0f, 0.0f, 1.0f);
+    }
+    float wf = (1.0f - w_rear) * v_ok0;
+    float wr = w_rear * v_ok1;
+    float ws = wf + wr;
+    float alpha = (ws > 1e-5f) ? (wr / ws) : w_rear;
+
+    float2 uv0 = clamp(p0.xy, 0.002f, 0.998f);
+    float2 uv1 = clamp(p1.xy, 0.002f, 0.998f);
+    float4 c0 = is_uv ? read_imagef(src0, smp_lin, uv0) : sample_cubic(src0, uv0);
+    float4 c1 = is_uv ? read_imagef(src1, smp_lin, uv1) : sample_cubic(src1, uv1);
+    return c0 * (1.0f - alpha) + c1 * alpha;"""
+
+_PROJECTION = """    return (float2)(cal[9]  * (x * g + 2.0f * cal[18] * x * y + cal[19] * (q + 2.0f * x * x)),
+                    cal[12] * (y * g + cal[18] * (q + 2.0f * y * y) + 2.0f * cal[19] * x * y));"""
+
+_DIS_V6 = """
+    // See disflow._project. V6 stores x tangential first, followed by y.
+    g += q*q*q*q*q * cal[21];
+    float px = cal[18] + q * cal[22], py = cal[19] + q * cal[23];
+    return (float2)(cal[9] * (x*g + px*(q + 2*x*x) + 2*py*x*y + q*(cal[24] + q*cal[26])),
+                    cal[12] * (y*g + py*(q + 2*y*y) + 2*px*x*y + q*(cal[25] + q*cal[27])));
+"""
+
+# Per-frame normalized lens offsets. Interpolate high and low bytes independently
+# in hardware. Linear reconstruction commutes with bilinear interpolation.
+_DIS_HELPERS = """
+inline float dis_code(__read_only image2d_t fl, float2 uv, int layer, int chroma) {
+    const sampler_t s = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
+    uv.y += layer * 100;
+    float2 code = read_imagef(fl, s, uv).xy;
+    if (!chroma) code.y = read_imagef(fl, s, uv + (float2)(201.0f, 0.0f)).x;
+    return dot(code, (float2)(65280.0f, 255.0f));
+}
+
+inline float2 dis_shift(__read_only image2d_t fl, float2 uv, int layer, int chroma) {
+    float2 d = (float2)(dis_code(fl, uv, layer, chroma), dis_code(fl, uv, layer+1, chroma));
+    return (d - 32768.0f) / 262144.0f;
+}
+
+"""
+
+_DIS_BODY = """
+    // Only the overlap needs the 200 x 100 table. Retain the full-resolution
+    // analytic projection, including per-pixel rolling shutter, on both lenses.
+    *ang_out = *az_out = 0.0f;
+    int overlap = fabs(dz) < 0.2f;
+    float alpha = dz < 0.0f ? 1.0f : 0.0f;
+    float2 pos = (float2)(0.0f);
+    if (overlap) {
+        float u = atan2(-dx, -dz) * (100.0f / M_PI_F);
+        if (u < 0.0f) u += 200.0f;
+        pos = (float2)(u, acos(clamp(dy, -1.0f, 1.0f)) * (99.0f / M_PI_F)) + 0.5f;
+        alpha = clamp(dis_code(fl, pos, 0, is_uv) / 65535.0f, 0.0f, 1.0f);
+    }
+    float4 front = (float4)(0.0f), rear = (float4)(0.0f);
+    if (alpha < 1.0f) {
+        float2 uv = lens_front(dx, dy, dz, 1.0f, 0.0f, index).xy;
+        if (overlap) uv += dis_shift(fl, pos, 3, is_uv);
+        uv = clamp(uv, 0.002f, 0.998f);
+        front = is_uv ? read_imagef(src0, smp_lin, uv) : sample_cubic(src0, uv);
+    }
+    if (alpha > 0.0f) {
+        float2 uv = lens_rear(dx, dy, dz, 1.0f, 0.0f, index).xy;
+        if (overlap) uv += dis_shift(fl, pos, 1, is_uv);
+        uv = clamp(uv, 0.002f, 0.998f);
+        rear = is_uv ? read_imagef(src1, smp_lin, uv) : sample_cubic(src1, uv);
+    }
+    return mix(front, rear, alpha);
+"""
+
+
 def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ratio: float, *,
                     key_base: float = 0.0, view_mats: list[tuple[float, ...]] | None = None,
                     view_curve: float = 0.0, limited_out: bool = False,
-                    rolling: "RollingShutter | None" = None, flow_img: bool = False) -> str:
+                    rolling: "RollingShutter | None" = None, flow_img: bool = False, dis: bool = False) -> str:
     """Instantiate ``_OPENCL_STITCH_TEMPLATE`` (seam flow + multi-band belt kernels) for one clip.
 
     ``key_base`` is the number of frames between the first seam keyframe and output frame 0 (a
@@ -1918,6 +1980,9 @@ def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ra
         for i in range(0, flow.n_keys, 12)
     ]
     return _OPENCL_STITCH_TEMPLATE.format(
+        projection=_DIS_V6 if dis else _PROJECTION,
+        dis_helpers=_DIS_HELPERS if dis else "",
+        stitch_body=_DIS_BODY if dis else _SEAM_BODY,
         out_w=w,
         n_keys=flow.n_keys,
         n_bins=flow.n_bins,
@@ -1940,9 +2005,9 @@ def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ra
         feather_rad=math.radians(2.6),
         feather_water=math.radians(3.0),
         lens_model=1 if front_cal.model else 0,
-        cal_n=21 if front_cal.model else 16,
-        front_cal=_format_lens_cal(front_cal, crop_ratio),
-        rear_cal=_format_lens_cal(rear_cal, crop_ratio),
+        cal_n=28 if dis else (21 if front_cal.model else 16),
+        front_cal=_format_lens_cal(front_cal, crop_ratio, dis=dis),
+        rear_cal=_format_lens_cal(rear_cal, crop_ratio, dis=dis),
         s_flow_rows=",\n".join(s_rows),
         seam_delta_rows=",\n".join(d_rows),
         rad_scale_rows=",\n".join(r_rows),
@@ -2624,6 +2689,7 @@ def flow_filter_graph(
     lens_fix: "LensFix | None" = None,
     steady_blend: bool = False,
     even_texture: list[float] | None = None,
+    dis_path: Path | None = None,
 ) -> tuple[str, list[str]]:
     """Bare-lens counterpart of :func:`dive_filter_graph`: the factory-calibrated seam-flow stitch
     (1D epipolar parallax, optimal seam, multi-band seam belt) for exactly ``n_frames`` frames
@@ -2650,7 +2716,8 @@ def flow_filter_graph(
     ``BLEND_REACH`` frames on either side, leaves out of them what only one lens sees, and carries the
     blend in 10 bits (AGENTS.md, item 28).  ``even_texture`` (72 numbers round the ring, logarithm of front
     / rear: :func:`look360.lensfix.measure_texture`) brings the fine texture of both lenses to one strength
-    near the seam (only with ``steady_blend``).
+    near the seam (only with ``steady_blend``). With ``dis_path``, the auxiliary NV12 input supplies
+    both lens warps and the final alpha. Skip the legacy multiband belt and use the direct kernel.
     """
     if info.kind != "dual2":
         zero_copy = False            # the two lenses have to be cropped out of one frame first
@@ -2659,7 +2726,20 @@ def flow_filter_graph(
     fps = Fraction(fps_f).limit_denominator(1001)
     fl_lines: list[str] = []
     rows_in = list(seam_rows) if seam_rows else ([seam_row] if seam_row is not None else None)
-    if rows_in is not None:
+    dis = dis_path is not None
+    look = None
+    if dis:
+        from .disflow import MAP_W, MAP_H
+        if extra_inputs is None or rows_in is not None or swap or info.kind != "dual2":
+            raise LookError("DIS maps need two lens streams in camera order and a dedicated data input")
+        extra_inputs += ["-f", "rawvideo", "-pixel_format", "nv12", "-video_size", f"{MAP_W}x{MAP_H}",
+                         "-framerate", f"{fps.numerator}/{fps.denominator}", "-i", str(dis_path)]
+        fl_lines.append(f"[1:v]settb=expr={fps.denominator}/{fps.numerator},setpts=N,hwupload[dis]")
+    if dis and not (lens_fix and lens_fix.match):
+        f_k0 = frame_base
+        flow = SeamFlowSolution(n_keys=1, n_bins=1, key_step_frames=1.0, shifts_rad=[0.0],
+                                seam_delta_rad=[0.0], color_gains=[], rad_scales=[1.0], water_probs=[0.0])
+    elif rows_in is not None:
         # the frame's seam parameters as data: nothing frame-specific in the kernel text
         n_bins = len(rows_in[0][0])
         flow = SeamFlowSolution(n_keys=1, n_bins=n_bins, key_step_frames=1.0, shifts_rad=[0.0] * n_bins,
@@ -2707,7 +2787,7 @@ def flow_filter_graph(
     rear_cal = calib.front if swap else calib.rear
     rng_main = _color_range(src)
     deep = lens_fix is not None and lens_fix.bits == 10
-    steady_blend = steady_blend and rows_in is None
+    steady_blend = steady_blend and rows_in is None and not dis
     if steady_blend:
         flow = _seam_level_below(flow)
     head = P010_CL if deep or steady_blend else ""
@@ -2723,9 +2803,9 @@ def flow_filter_graph(
     text = _format_flow_cl(
         flow, w, front_cal, rear_cal, calib.crop_ratio,
         key_base=float(frame_base - f_k0), view_mats=view_mats, view_curve=view_curve,
-        limited_out=limited_out and full, rolling=rolling, flow_img=rows_in is not None)
+        limited_out=limited_out and full, rolling=rolling, flow_img=rows_in is not None or dis, dis=dis)
     if deep:
-        text = _p010_first(text, "stitch_flow")
+        text = _p010_first(text, "stitch_flow_plain" if dis else "stitch_flow")
     if steady_blend:                     # every layer is read at the seam, not at the pixel's own angle
         at = "float vc = clamp(v, 0.04f, 0.96f);"
         assert text.count(at) == 1
@@ -2771,6 +2851,7 @@ def flow_filter_graph(
     if info.kind == "dual2":
         front_s, rear_s = ("1", "0") if swap else ("0", "1")
         for lens, stream in enumerate((front_s, rear_s)):
+            output = f"null[s{lens}b]" if dis else f"split=2[s{lens}a][s{lens}b]"
             table = fog[int(stream)] if fog and int(stream) < len(fog) and full else None
             if maps is not None or (lens_fix is not None and lens_fix.defringe > 0.0):
                 lines.append(f"[0:v:{stream}]{window},{up}[lxin{lens}]")
@@ -2778,13 +2859,13 @@ def flow_filter_graph(
                                     lens_h=info.height, maps=maps[lens] if maps else None, rate=rate, ten=lens10)
                 if table is not None:
                     lines += fog_graph(td, str(lens), table, info.width, info.height, f"lxout{lens}", f"fgout{lens}")
-                lines.append(f"[{'fgout' if table is not None else 'lxout'}{lens}]split=2[s{lens}a][s{lens}b]")
+                lines.append(f"[{'fgout' if table is not None else 'lxout'}{lens}]{output}")
             elif table is None:
-                lines.append(f"[0:v:{stream}]{window},{up},split=2[s{lens}a][s{lens}b]")
+                lines.append(f"[0:v:{stream}]{window},{up},{output}")
             else:
                 lines.append(f"[0:v:{stream}]{window},{up}[fgin{lens}]")
                 lines += fog_graph(td, str(lens), table, info.width, info.height, f"fgin{lens}", f"fgout{lens}")
-                lines.append(f"[fgout{lens}]split=2[s{lens}a][s{lens}b]")
+                lines.append(f"[fgout{lens}]{output}")
     else:
         w2, h2 = even(info.width // 2), even(info.height)
         fl = f"crop={w2}:{h2}:0:0" if swap else f"crop={w2}:{h2}:{w2}:0"
@@ -2792,7 +2873,10 @@ def flow_filter_graph(
         lines.append(f"[0:v]{window},split=2[pa][pb]")
         lines.append(f"[pa]{fl},{up},split=2[s0a][s0b]")
         lines.append(f"[pb]{rl},{up},split=2[s1a][s1b]")
-    if steady_blend:
+    if dis:
+        lines.append(f"{'[p10s]' if deep else ''}[s0b][s1b][dis]program_opencl=source={cl_path}"
+                     f":kernel=stitch_flow_plain:inputs={3 + int(deep)}:size={w}x{h}")
+    elif steady_blend:
         # the layers are tiny (360x120 and less): they cross to the CPU, where the wide ones are averaged over time
         def mean(reach: int) -> str:
             return (f",tpad=stop={reach}:stop_mode=clone,tmix=frames={2 * reach + 1},"
@@ -2817,8 +2901,9 @@ def flow_filter_graph(
             f"[m3a]program_opencl=source={down_path}:kernel=mb_down:inputs=1:size=46x16[m4];"
             f"[m1b][m2b][m3b][m4]{fl[1]}program_opencl=source={cl_path}:kernel=mb_compose:inputs={4 + extra}:size=720x240[mbc]"
         )
-    lines.append(f"{'[p10s]' if deep else ''}[s0b][s1b][mbc]{fl[2]}program_opencl=source={cl_path}:kernel=stitch_flow"
-                 f":inputs={3 + extra + (1 if deep else 0)}:size={w}x{h}")
+    if not dis:
+        lines.append(f"{'[p10s]' if deep else ''}[s0b][s1b][mbc]{fl[2]}program_opencl=source={cl_path}:kernel=stitch_flow"
+                     f":inputs={3 + extra + (1 if deep else 0)}:size={w}x{h}")
     in_opts = ["-hwaccel", "vaapi", "-hwaccel_device", "va"]
     if zero_copy:
         in_opts += ["-hwaccel_output_format", "vaapi", "-extra_hw_frames", "16"]

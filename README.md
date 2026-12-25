@@ -58,6 +58,13 @@ the editor needs it once, to prepare the model that finds people. Without it
 (`pip install -e .`: only numpy, onnxruntime and OpenCV) everything else works the same and
 the editor finds people with a smaller detector in the browser.
 
+For two-stream X4 and X4 Air video in air, `look360 render plan.json --dis`
+uses bidirectional optical flow, per-frame lens warps and visibility masks.
+Choose **DIS** under **Parallax** in Corrections and finish to save it in the plan.
+A C compiler and Python headers enable the optional fast path during installation.
+An existing source checkout can build it with `.venv/bin/python setup.py build_ext --inplace`.
+Without it the same calculations run in NumPy. See the [settings and measurements](docs/dis-stitch.md).
+
 ## Quick start
 
 ```bash
@@ -179,7 +186,7 @@ written by hand or by a program:
 | `seam_steady` | plan, shot | `"static"` holds the seam still when something close sits on it |
 | `lens_guard` | plan, shot | `"auto"`, `"bare"`, `"standard"` (plastic), `"premium"` (glass), `"mixed"` (material unknown) or `"legacy"` (pre-guard calibration). New camera edits default to Auto. Existing plans with no key keep Legacy. |
 | `seam_blend` | plan, shot | `"steady"` (default): no line and no faint clouds of colour at the seam on snow, sand or plain sky; `"frame"`: the older blend |
-| `parallax` | plan, shot | on unless `false`: solves the seam and the parallax together, so that things close to the camera run on across the join; `false` renders faster, with the older seam |
+| `parallax` | plan, shot | `true` (default) solves the fine seam, `false` uses the basic seam, `"dis"` uses a two-dimensional warp and its own blend on direct X4 and X4 Air video. DIS ignores `seam_blend` and `seam_steady` and resolves Legacy optics as Auto. |
 | `color_match` | plan, shot | bring the two lenses to one brightness and colour |
 | `defringe` | plan, shot | take the violet out of fringes beside burnt-out areas (`true`, or a strength from 0 to 1) |
 | `deflicker` | plan, shot | take out the flicker of lamps on 50 / 60 Hz mains |
@@ -228,7 +235,7 @@ files. A manual profile needs a supported calibration. Dive cases use their own 
 | `guard PATH` | show lens guard selection for a clip, photo or folder |
 | `probe PATH` | list clips, their layout and length |
 | `edit PLAN.json`, `edit CLIP.insv`, `edit PHOTO.insp` or `edit FOLDER` | the web editor: a clip, a photo, or everything in a folder |
-| `render PLAN.json` | render every shot of a plan (`--join`, `--cut`, `--keep`, `--look`, `--grade`, `--defog`, `--denoise`, `--parallax`, `--color-match`, `--defringe`, `--deflicker`, `--bits 10`, `--enhance`, `--aspect 9:16`) |
+| `render PLAN.json` | render every shot of a plan (`--join`, `--cut`, `--keep`, `--look`, `--grade`, `--defog`, `--denoise`, `--dis`, `--parallax`, `--color-match`, `--defringe`, `--deflicker`, `--bits 10`, `--enhance`, `--aspect 9:16`) |
 | `enhance PLAN.json` | set the picture controls of every shot from what it looks like (`-n` only prints them) |
 | `frame PLAN.json --t 12.3 -o PIC.jpg` | one frame of a plan as a picture, as a render shows it (JPEG or PNG) |
 | `sheet FILE -o OUT` | contact sheets: times down, directions across, labelled |

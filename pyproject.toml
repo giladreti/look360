@@ -8,11 +8,11 @@ version = "1.0.0"
 description = "Stitch, stabilise and reframe Insta360 X4 footage with a virtual camera: a web editor and a plan-file CLI on top of ffmpeg."
 readme = "README.md"
 requires-python = ">=3.9"
-# ffmpeg/ffprobe do the pixel work of a render; numpy, onnxruntime and OpenCV run the editor's finder (detect.py)
+# ffmpeg renders the view. NumPy and OpenCV also register the two lenses for optional DIS video.
 dependencies = [
     "numpy>=2.0.2",
     "onnxruntime>=1.20.1",
-    "opencv-python>=4.8",        # outlines of the finder's masks, and cutting a marked thing out by its colours (GrabCut)
+    "opencv-python>=4.8",        # DIS optical flow and finder masks
 ]
 
 [project.optional-dependencies]

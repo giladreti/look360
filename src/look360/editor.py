@@ -129,7 +129,11 @@ def _apply_fx(raw: dict, fx: dict, had: dict) -> None:
     st = num("denoise_strength", 0.1, 4.0)
     if abs(st - had["denoise_strength"]) > 1e-6:
         raw["denoise_strength"] = round(st, 3)
-    for key in ("color_match", "parallax", "deflicker"):
+    if fx.get("parallax", had["parallax"]) != had["parallax"]:
+        if fx["parallax"] not in (True, False, "dis"):
+            raise LookError("invalid parallax mode")
+        raw["parallax"] = fx["parallax"]
+    for key in ("color_match", "deflicker"):
         if bool(fx.get(key, had[key])) != had[key]:
             raw[key] = not had[key]
     if "lens_guard" in fx and fx["lens_guard"] != had["lens_guard"]:
@@ -1480,7 +1484,8 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   <div class="row"><label class="ck" title="Stabilises every sensor row with the camera rotation of its own exposure moment: removes the wobble that shake leaves in the picture."><input type="checkbox" id="fxrs"> Rolling-shutter correction</label></div>
   <div class="row"><label style="min-width:60px" title="How the stitch line between the two lenses behaves. It normally follows the scene several times a second (right when people walk through it); held steady it stops squeezing the scenery next to something close that stays on the seam.">Seam</label>
    <select id="fxseam"><option value="0">follows the scene</option><option value="1">steady over 1 s</option><option value="3">steady over 3 s</option><option value="static">frozen for the shot</option></select></div>
-  <div class="row"><label class="ck" title="Finds for every degree of the seam where and how the two lenses fit together best, so that things near the camera and long edges run on across it. Slower to render. Shows in a render only."><input type="checkbox" id="fxpar"> Fine seam (parallax)</label></div>
+  <div class="row"><label for="fxpar" title="Render only. DIS uses both lenses on every frame with its own blend and temporal filter.">Parallax</label>
+   <select id="fxpar"><option value="true">Fine seam</option><option value="dis">DIS · X4 / X4 Air</option><option value="false">Basic seam</option></select></div>
   <div class="row"><label class="ck" title="Evens the two lenses out at the seam and holds that steady over almost a second: no line and no drifting clouds of colour on snow, sand or plain sky. Off: the older blend, worked out anew in every frame. Shows in a render only: paused frames keep the older blend."><input type="checkbox" id="fxblend"> Steady blend</label></div>
   <div class="row"><label class="ck" title="Brings the two lenses to one brightness and colour where they meet, for instance with the sun on one side."><input type="checkbox" id="fxmatch"> Match the lenses' colours</label></div>
   <div class="row"><label class="ck" title="Takes the violet out of fringes beside burnt-out sky and water. Violet things stay."><input type="checkbox" id="fxvio"> Remove purple fringes</label>
@@ -5130,7 +5135,9 @@ function buildFx() {
   $('fxrs').checked = f.rolling_shutter !== 0;
   pick('fxseam', f.seam_steady, `steady over ${f.seam_steady} s`); pick('fxdn', f.denoise, `${f.denoise} frames each side`);
   $('fxguard').value = f.lens_guard || 'legacy'; $('fxguard').disabled = !!S.dive;
-  $('fxpar').checked = f.parallax; $('fxblend').checked = f.seam_blend; $('fxmatch').checked = f.color_match; $('fxflick').checked = f.deflicker;
+  $('fxpar').value = String(f.parallax);
+  $('fxseam').disabled = $('fxblend').disabled = f.parallax === 'dis' || !!S.dive;
+  $('fxblend').checked = f.seam_blend; $('fxmatch').checked = f.color_match; $('fxflick').checked = f.deflicker;
   $('fxvio').checked = f.defringe > 0; $('fxvios').disabled = !(f.defringe > 0); $('fxvios').value = +(f.defringe || 1).toFixed(2);
   ['fxpar', 'fxblend', 'fxmatch', 'fxflick', 'fxvio'].forEach(id => { if (S.dive) { $(id).disabled = true; $(id).parentNode.title = 'Not for dive-case footage.'; } });
   $('fxdns').disabled = !f.denoise || f.denoise === 'auto'; $('fxdns').title = f.denoise === 'auto' ? 'measured from the noise in the shot' : ''; $('fxdns').value = +f.denoise_strength.toFixed(2);
@@ -5144,7 +5151,7 @@ $('fxrs').onchange = fxSet(f => { f.rolling_shutter = $('fxrs').checked ? -1 : 0
 $('fxseam').onchange = fxSet(f => { const v = $('fxseam').value; f.seam_steady = v === 'static' ? 'static' : parseFloat(v); });
 $('fxdn').onchange = fxSet(f => { f.denoise = $('fxdn').value === 'auto' ? 'auto' : parseInt($('fxdn').value, 10) || 0; });
 $('fxguard').onchange = fxSet(f => { f.lens_guard = $('fxguard').value; });
-$('fxpar').onchange = fxSet(f => { f.parallax = $('fxpar').checked; });
+$('fxpar').onchange = fxSet(f => { const v = $('fxpar').value; f.parallax = v === 'dis' ? v : v === 'true'; });
 $('fxblend').onchange = fxSet(f => { f.seam_blend = $('fxblend').checked; });
 $('fxmatch').onchange = fxSet(f => { f.color_match = $('fxmatch').checked; });
 $('fxflick').onchange = fxSet(f => { f.deflicker = $('fxflick').checked; });

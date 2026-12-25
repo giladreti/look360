@@ -223,7 +223,7 @@ class Finish:
     guided: bool = False             # the clean-up in two passes ("denoise": "auto"): the second is guided by the first
     color_match: bool = False        # bring the two lenses to one brightness and colour (see look360.lensfix)
     lens_guard: str = "legacy"
-    parallax: bool = False           # one parallax per degree along the seam (see look360.seamlens); on for every plan
+    parallax: bool | str = False     # true = fine seam, "dis" = two-dimensional registration. On for every plan
                                      # that does not say "parallax": false (from_plan)
     parallax_asked: bool = False     # ... and asked for by name: then a shot it cannot be used on says so
     defringe: float = 0.0            # strength of the purple-fringe removal (0 = off)
@@ -287,7 +287,11 @@ class Finish:
                 if src.get(key) is not None:
                     cfg[key] = bool(src[key])
                     if key == "parallax":
-                        cfg["parallax_asked"] = cfg[key]
+                        if src[key] == "dis":
+                            cfg[key] = "dis"
+                        elif not isinstance(src[key], bool):
+                            raise LookError('parallax accepts true, false or "dis"')
+                        cfg["parallax_asked"] = bool(cfg[key])
             if "lens_guard" in src:
                 cfg["lens_guard"] = guard_mode(src["lens_guard"])
             sb = src.get("seam_blend")

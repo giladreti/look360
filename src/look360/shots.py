@@ -178,6 +178,7 @@ class Shot:
     speeds: list[float] | None = None    # per keyframe: the speed from it to the next, where it changes
     lens_guard: str | None = None
     cuts: list[tuple[float, float]] | None = None    # stretches of the clip left out of the shot (direct renders only)
+    parallax: bool | str | None = None
 
     @property
     def fov(self) -> float:
@@ -243,6 +244,8 @@ class Shot:
             d["speeds"] = [round(v, 1) for v in self.speeds]
         elif abs(self.speed - 1.0) > 1e-6:
             d["speed"] = round(self.speed, 1)
+        if self.parallax is not None:
+            d["parallax"] = self.parallax
         if self.lens_guard is not None:
             d["lens_guard"] = self.lens_guard
         if self.cuts:
@@ -320,7 +323,7 @@ class Shot:
                    coord_frame=coord,
                    horizon_lock=bool(d.get("horizon_lock", True)),
                    ease=ease, transitions=transitions, curve=curve, curves=curves,
-                   speed=speed, speeds=speeds, cuts=cuts,
+                   speed=speed, speeds=speeds, cuts=cuts, parallax=d.get("parallax"),
                    lens_guard=guard_mode(d["lens_guard"]) if "lens_guard" in d else None)
 
     @property
@@ -386,7 +389,7 @@ def save_plan(path: Path, plan: dict) -> Path:
 def plan_shots(plan: dict) -> list[Shot]:
     default_cf = str(plan.get("coord_frame", "camera")).lower()
     default_ease = str(plan.get("ease", "smoothstep")).lower()
-    defaults = {"lens_guard": plan["lens_guard"]} if "lens_guard" in plan else {}
+    defaults = {k: plan[k] for k in ("lens_guard", "parallax") if k in plan}
     return [Shot.from_dict({**defaults, **d}, default_coord_frame=default_cf, default_ease=default_ease,
                            default_curve=float(plan.get("curve", 0.0) or 0.0),
                            default_speed=speed_value(plan.get("speed", 1.0) or 1.0))
@@ -936,7 +939,7 @@ def _lens_fix(insv: Path, info: MediaInfo, calib, finish: Finish | None, dive, r
         if wanted and show:
             print(f"  {', '.join(wanted)}: only for bare lenses with a stream each, left out here")
         return LensFix(bits=finish.bits)
-    fix = LensFix(match=finish.color_match, parallax=finish.parallax, defringe=finish.defringe, bits=finish.bits)
+    fix = LensFix(match=finish.color_match, parallax=finish.parallax is True, defringe=finish.defringe, bits=finish.bits)
     if finish.deflicker:
         track = parse_insv_imu(insv)
         ms = track.rolling_shutter_ms if track else None
@@ -970,6 +973,12 @@ def _reframe_direct(
     only the shot's own frames are ever decoded and stitched)."""
     info = inspect(insv)
     guard = finish.lens_guard if finish is not None else shot.lens_guard or "legacy"
+    dis = (finish.parallax if finish is not None else shot.parallax) == "dis"
+    if dis:
+        if dive is not None or info.kind != "dual2":
+            raise LookError("DIS needs an X4 or X4 Air with two lens streams and no dive case")
+        if guard == "legacy":
+            guard = "auto"
     if dive and guard not in ("auto", "legacy"):
         raise LookError("a dive case has its own calibration, remove the manual lens guard setting")
     calib = parse_insv_calibration(insv, "legacy" if dive else guard)
@@ -1001,11 +1010,11 @@ def _reframe_direct(
         fin = dataclasses.replace(fin, strength=fin.strength * denoise_strength(noise))
         if show_progress:
             print(f"  noise: {noise:.1f} levels of 255 -> clean-up at strength {fin.strength:.2f}")
-    if dive is None and finish is not None and finish.parallax:
+    if not dis and dive is None and finish is not None and finish.parallax:
         with stage_progress(f"aligning the lenses ({insv.name})", show=show_progress):
             calib = aligned(insv, calib, info.duration)
     even = None
-    if dive is None and finish is not None and finish.seam_blend and calib is not None:
+    if not dis and dive is None and finish is not None and finish.seam_blend and calib is not None:
         even = measure_texture(insv, calib, shot.start, shot.end - shot.start)
         if fin is not None and fin.denoise > 0:
             even = even * 2.0        # the clean-up keeps what is above its threshold: 1.2 becomes 1.6 (item 29)
@@ -1065,7 +1074,14 @@ def _reframe_direct(
               + f"  ->  {n_play / float(fps_q):.1f} s")
 
     with tempfile.TemporaryDirectory() as td:
+        dis_path = None
+        if dis:
+            from .disflow import write_maps
+            dis_path = Path(td) / "dis.nv12"
+            write_maps(dis_path, insv, calib, seek_t, skip, n_out, not show_progress)
+
         def build(zero_copy: bool) -> list:
+            extra = []
             if dive is not None:
                 node, in_opts = dive_filter_graph(
                     Path(td), insv, info, calib, w=ww, h=wh, n_frames=n_out, dive=dive,
@@ -1079,7 +1095,8 @@ def _reframe_direct(
                     seam_steady=finish.seam_steady if finish is not None else 0.0,
                     rolling=rolling,
                     limited_out=True, zero_copy=zero_copy, quiet=not show_progress, lens_fix=lens_fix,
-                    steady_blend=finish is not None and finish.seam_blend, even_texture=even,
+                    steady_blend=not dis and finish is not None and finish.seam_blend, even_texture=even,
+                    dis_path=dis_path, extra_inputs=extra,
                 )
             if fin:
                 node = ";".join([f"{node}[st]"] + mctf_graph(
@@ -1102,14 +1119,14 @@ def _reframe_direct(
             ] + in_opts
             if seek_t > 0.0:
                 cmd += ["-ss", f"{seek_t:.6f}"]
-            cmd += ["-i", str(insv)]
+            cmd += ["-i", str(insv), *extra]
             maps = ["-map", "[o]", "-frames:v", str(n_play)]
             if audio and info.audio:
                 frame_dur = 1.0 / (info.fps or 30.0)
                 # Separate audio-only input guarantees 0.000s A/V sync independent of video keyframe seek;
                 # with speeds, the sound of every run at the speed of its picture (same pitch)
                 cmd += ["-vn", "-i", str(insv)]
-                v_chain += ";" + _sound_chain("[1:a:0]", _sound_spans(pts, f_start, f_end, runs, fps_q, frame_dur))
+                v_chain += ";" + _sound_chain(f"[{2 if extra else 1}:a:0]", _sound_spans(pts, f_start, f_end, runs, fps_q, frame_dur))
                 maps += ["-map", "[ao]", "-c:a", "aac", "-b:a", "192k"]
             else:
                 maps += ["-an"]
@@ -1664,6 +1681,10 @@ def plan_uses_guard(plan: dict) -> bool:
                for s in plan.get("shots", []))
 
 
+def plan_uses_dis(plan: dict) -> bool:
+    return any(s.get("parallax", plan.get("parallax")) == "dis" for s in plan.get("shots", []))
+
+
 def plan_direct_insv(plan: dict) -> Path | None:
     """The ``.insv`` a plan can be rendered from directly (lenses -> flat view in one GPU pass, no
     equirect master), or ``None`` when the plan needs the master / proxy route.
@@ -1673,7 +1694,8 @@ def plan_direct_insv(plan: dict) -> Path | None:
     insv = plan.get("insv")
     if not insv:
         return None
-    if not plan_uses_guard(plan) and plan_dive_spec(plan) is None and plan.get("master") and Path(plan["master"]).exists():
+    if (not plan_uses_dis(plan) and not plan_uses_guard(plan) and plan_dive_spec(plan) is None
+            and plan.get("master") and Path(plan["master"]).exists()):
         return None
     insv_p = Path(insv)
     if not insv_p.is_file() or parse_insv_calibration(insv_p) is None or not has_opencl():
@@ -2028,6 +2050,8 @@ def render_plan(info: MediaInfo | None, plan: dict, out_dir: Path, *, out_w: int
     dive = plan_dive_spec(plan) if direct else None
     if direct and not insv_src:
         raise LookError("direct render needs a plan with an 'insv' source")
+    if not direct and plan_uses_dis(plan):
+        raise LookError("DIS needs a direct render from the original dual-stream insv")
     if not direct and plan_uses_guard(plan):
         raise LookError("lens guard correction needs a direct render from the original insv (without --from-master)")
     if not direct and info is None:

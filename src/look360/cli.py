@@ -19,7 +19,7 @@ from .metadata import FIELDS as METADATA_FIELDS, SETTABLE as METADATA_SETTABLE
 from .plan import make_plan, summarise
 from .render import sheet_png, still_png, view_png
 from .shots import (ensure_plan_master, frame_picture, join_clips, load_plan, parse_shot, parse_span, plan_direct_insv,
-                    plan_uses_guard, reframe, render_plan, save_plan, trim_plan, verify_stability)
+                    plan_uses_dis, plan_uses_guard, reframe, render_plan, save_plan, trim_plan, verify_stability)
 from .stitch import (DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC,
                      DEFAULT_DIVE_WATER_FOV, MASTER_SIZE,
                      PROXY_SIZE, PROJECTION_NAMES, PROJECTIONS, stitch_one)
@@ -274,8 +274,12 @@ def cmd_render(args):
         plan = enhance_plan(plan, strength=args.enhance, tell=_tell_grade if show else None)
     over = {k: v for k, v in (("color_match", args.color_match), ("parallax", args.parallax),
                               ("deflicker", args.deflicker), ("bits", args.bits)) if v is not None}
-    if args.parallax:
-        over["parallax_asked"] = True
+    if args.parallax is not None:
+        # Set it on the plan before choosing between an existing master and direct rendering.
+        plan["parallax"] = args.parallax
+        for shot in plan.get("shots", []):
+            shot.pop("parallax", None)
+        over["parallax_asked"] = bool(args.parallax)
     if args.defringe is not None:
         over["defringe"] = min(1.0, max(0.0, args.defringe))
     if args.cut or args.keep:
@@ -290,6 +294,8 @@ def cmd_render(args):
     # unless the two-step master route is asked for.
     via_master = args.from_master or args.stitch_master or args.force_stitch
     direct = None if via_master else plan_direct_insv(plan)
+    if direct is None and plan_uses_dis(plan):
+        raise LookError("DIS needs a direct render from the original insv, without master flags")
     if direct is None and plan_uses_guard(plan):
         raise LookError("lens guard correction needs a direct render from the original insv, without master flags")
     if direct is None and (args.stitch_master or args.force_stitch):
@@ -736,7 +742,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "strong grade (default: the plan's \"bits\", else 8)")
     p.add_argument("--color-match", action=argparse.BooleanOptionalAction, default=None,
                    help="direct renders: bring the two lenses to one brightness and colour where they meet")
-    p.add_argument("--parallax", action=argparse.BooleanOptionalAction, default=None,
+    seam = p.add_mutually_exclusive_group()
+    seam.add_argument("--dis", dest="parallax", action="store_const", const="dis",
+                      help="direct X4 / X4 Air render with bidirectional DIS, per-frame warp and lens masks")
+    seam.add_argument("--parallax", action=argparse.BooleanOptionalAction, default=None,
                    help="direct renders: align the lenses for every degree along the seam, for things close to the camera (on by "
                         "default; --no-parallax for the older, quicker seam)")
     p.add_argument("--deflicker", action=argparse.BooleanOptionalAction, default=None,
