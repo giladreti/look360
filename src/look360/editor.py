@@ -1539,7 +1539,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
   </div>
   <div class="tab" id="tab-fix">
   <h3>Corrections and finish <span class="dim" style="text-transform:none;letter-spacing:0">(fog removal, "Seam", the fine seam and the steady blend also show in a paused frame; all the rest only in a render)</span></h3>
-  <div class="row"><label for="fxguard" title="X4 and X4 Air. Applies to rendered video and frame exports.">Lens guard</label>
+  <div class="row"><label for="fxguard" title="X4, X4 Air, X5 and X6. Applies to rendered video and frame exports.">Lens guard</label>
    <select id="fxguard"><option value="auto">Auto</option><option value="bare">Bare lenses</option>
     <option value="standard">Standard (plastic)</option><option value="premium">Premium (glass)</option>
     <option value="mixed">Guard of unknown type</option><option value="legacy">Legacy calibration</option></select>

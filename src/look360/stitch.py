@@ -595,7 +595,7 @@ _OPENCL_STITCH_TEMPLATE = """\
 
 // Per-lens factory calibration (Record 0x0101 132096):
 // [rot(9), R/crop_h, cx_off/crop_h, cy_off/crop_h, c0, c1, c2, c3] = 16 floats, or (LENS_MODEL) the file's
-// own camera model: [rot(9), fx/crop_h, cx_off/crop_h, cy_off/crop_h, fy/crop_h, xi, k1..k4, p1, p2, rim unit] = 21
+// own camera model: [rot(9), fx/crop_h, cx_off/crop_h, cy_off/crop_h, fy/crop_h, xi, k1..k5, p1, p2, rim unit] = 22
 #define LENS_MODEL {lens_model}
 #define CAL_N {cal_n}
 __constant float FRONT_CAL[CAL_N] = {{ {front_cal} }};
@@ -682,9 +682,9 @@ inline float4 sample_cubic(__read_only image2d_t img, float2 uv) {{
 inline float2 lens_offset(__constant float *cal, float cx, float cy, float th) {{
     float m = sin(th) / (cos(th) + cal[13]);
     float x = m * cx, y = m * cy, q = m * m;
-    float g = 1.0f + q * (cal[14] + q * (cal[15] + q * (cal[16] + q * cal[17])));
-    return (float2)(cal[9]  * (x * g + 2.0f * cal[18] * x * y + cal[19] * (q + 2.0f * x * x)),
-                    cal[12] * (y * g + cal[18] * (q + 2.0f * y * y) + 2.0f * cal[19] * x * y));
+    float g = 1.0f + q * (cal[14] + q * (cal[15] + q * (cal[16] + q * (cal[17] + q * cal[18]))));
+    return (float2)(cal[9]  * (x * g + 2.0f * cal[19] * x * y + cal[20] * (q + 2.0f * x * x)),
+                    cal[12] * (y * g + cal[19] * (q + 2.0f * y * y) + 2.0f * cal[20] * x * y));
 }}
 #endif
 
@@ -696,7 +696,7 @@ inline float3 project_lens(__constant float *cal, float vx, float vy, float vz, 
 #if LENS_MODEL
     float inv_n = rsqrt(rx*rx + ry*ry + 1e-12f);
     float2 off = lens_offset(cal, rx * inv_n, ry * inv_n, th);
-    return (float3)(0.5f + cal[10] + off.x, 0.5f + cal[11] + off.y, length(off) * cal[20]);
+    return (float3)(0.5f + cal[10] + off.x, 0.5f + cal[11] + off.y, length(off) * cal[21]);
 #else
     float ut = th * 0.6366197723675814f;  // theta / (pi/2)
     float rf = ut * (cal[12] + ut * (cal[13] + ut * (cal[14] + ut * cal[15])));
@@ -764,7 +764,7 @@ inline float2 clamp_clean_uv(__constant float *cal, float vx, float vy, float vz
     float inv_n = rsqrt(rx*rx + ry*ry + 1e-12f);
 #if LENS_MODEL
     float2 off = lens_offset(cal, rx * inv_n, ry * inv_n, th);
-    off *= min(1.0f, r_clamp / (cal[20] * length(off) + 1e-6f));
+    off *= min(1.0f, r_clamp / (cal[21] * length(off) + 1e-6f));
     return clamp((float2)(0.5f + cal[10] + off.x, 0.5f + cal[11] + off.y), 0.004f, 0.996f);
 #else
     float ut = th * 0.6366197723675814f;
@@ -1873,9 +1873,9 @@ def _format_lens_cal(lens, crop_ratio: float) -> str:
     crop_h = lens.ref_h * crop_ratio
     r = lens.rot
     if lens.model:
-        xi, fx, fy, k1, k2, k3, k4, p1, p2 = lens.model
+        xi, fx, fy, k1, k2, k3, k4, k5, p1, p2 = lens.model
         return ", ".join(f"{v:.8f}f" for v in (*r[0], *r[1], *r[2], fx / crop_h, lens.cx_off / crop_h, lens.cy_off / crop_h,
-                                               fy / crop_h, xi, k1, k2, k3, k4, p1, p2, lens.unit))
+                                               fy / crop_h, xi, k1, k2, k3, k4, k5, p1, p2, lens.unit))
     vals = (
         r[0][0], r[0][1], r[0][2],
         r[1][0], r[1][1], r[1][2],
@@ -1901,7 +1901,10 @@ class RollingShutter:
 
 
 def _local_parallax(calib: DualCalib) -> bool:
-    """Use the shorter taper on guarded X4 optics, measured on the standard guard."""
+    """Use the shorter taper on guarded X4 optics (measured on the standard guard), and on an X5 or X6 with any
+    resolved profile (measured on bare ones)."""
+    if calib.camera in ("Insta360 X5", "Insta360 X6"):
+        return calib.lens_guard != "legacy"
     return calib.camera == "Insta360 X4" and calib.lens_guard in ("standard", "premium", "mixed")
 
 
@@ -1957,7 +1960,7 @@ def _format_flow_cl(flow: SeamFlowSolution, w: int, front_cal, rear_cal, crop_ra
         feather_rad=math.radians(2.6),
         feather_water=math.radians(3.0),
         lens_model=1 if front_cal.model else 0,
-        cal_n=21 if front_cal.model else 16,
+        cal_n=22 if front_cal.model else 16,
         front_cal=_format_lens_cal(front_cal, crop_ratio),
         rear_cal=_format_lens_cal(rear_cal, crop_ratio),
         s_flow_rows=",\n".join(s_rows),

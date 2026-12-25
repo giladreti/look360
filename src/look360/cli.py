@@ -559,7 +559,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def guard_opt(p):
         p.add_argument("--lens-guard", choices=GUARD_MODES,
-                       help="X4 lens calibration for this run (auto checks the camera tags and seam alignment)")
+                       help="lens guard calibration for this run (X4, X4 Air, X5, X6; auto checks the camera tags and seam alignment)")
 
     p = sub.add_parser("guard", help="show the lens guard profile and how it was chosen")
     p.add_argument("path")

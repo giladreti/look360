@@ -5,7 +5,9 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from look360 import editor, lensguard as guard, stitch
+import numpy as np
+
+from look360 import calib, editor, lensguard as guard, seamlens, stitch
 from look360.calib import seam_base
 from look360.mctf import Finish
 from look360.shots import Shot, plan_shots
@@ -60,6 +62,62 @@ class Guards(unittest.TestCase):
         self.assertIsNone(resolve(state=2))
         self.assertIsNone(resolve(detected=5))
 
+    def test_x5_and_x6_profiles(self):
+        # V6 pairs of an X5 and an X6; the focal lengths are what MediaSDK 3.2.0 made of them.
+        x5 = [[2., 4274.49, 4274.8, 2691.43, 2670.73, -.149, .21, 89.967, 0, 0, 0, .25148308, 1.24594259, .43043503,
+               -5.57897186, 0, -.00048037, .00079513, 0, 0, 0, 0, 0, 0, 10752, 5376, 113],
+              [2., 4275., 4276.27, 8074.71, 2681.97, -.199, .356, 90.415, 0, 0, -.032032, .24696033, 1.22971344,
+               .5572753, -5.90666437, 0, -.00061648, -.00045814, 0, 0, 0, 0, 0, 0, 10752, 5376, 113]]
+        x6 = [[2.45543, 7220.78, 7220.78, 3871.41, 3886.06, .129, -.118, 89.675, 0, 0, 0, 1.32664454, -1.69687271,
+               5.84480333, 3.59865284, 0, -.00130939, .00063843, 0, 0, 0, 0, 0, 0, 15488, 7744, 193],
+              [2.45543, 7183.7, 7183.7, 11595.8, 3876.8, .143, .1, 90.114, 0, 0, -.032646, 1.25464082, -.27072537,
+               -3.77816486, 29.03912354, 0, -.00205445, -.00040213, 0, 0, 0, 0, 0, 0, 15488, 7744, 193]]
+
+        def on(camera, rows, crop, mode, state, detected):
+            data = "_".join(map(str, [2, *rows[0], *rows[1], 394240])).encode()
+            with patch.object(guard, "_fields", return_value=[(111, data), (68, state), (104, detected)]), \
+                    patch.object(guard, "inspect", return_value=Mock(kind="dual2")), \
+                    patch.object(guard, "seam_evidence", return_value=(None, 0, 0)):
+                return guard.resolve(Path("clip.insv"), b"", crop, camera, None, mode)
+
+        for camera, rows, crop, rear, front, k5 in [
+                ("Insta360 X5", x5, 5312 / 5376, 4366.746, 4363.487, 0.),
+                ("Insta360 X6", x6, 7680 / 7744, 7345.665, 7323.959, -1330.51074219)]:
+            for mode in ("standard", "premium", "mixed"):
+                c = on(camera, rows, crop, mode, 0, 3)
+                self.assertEqual(c.lens_guard, "standard")
+                self.assertAlmostEqual(c.rear.model[1], rear, delta=.003)
+                self.assertAlmostEqual(c.front.model[1], front, delta=.003)
+                self.assertEqual(c.front.model[7], k5)
+                self.assertEqual(c.rear.model[-2:], tuple(rows[0][16:18]))
+            self.assertEqual(on(camera, rows, crop, "auto", 0, 3).lens_guard, "bare")
+            self.assertEqual(on(camera, rows, crop, "auto", 0, 1).lens_guard, "standard")
+            self.assertEqual(on(camera, rows, crop, "auto", 0, 2).lens_guard, "standard")
+            self.assertIsNone(on(camera, rows, crop, "auto", 10, 0))      # in a dive case
+            self.assertIsNone(on(camera, rows, crop, "auto", 0, 5))
+        # An ND filter on the X5 has the guard's optics, once both tags name it. The X6 stays bare in the SDK.
+        self.assertEqual(on("Insta360 X5", x5, 5312 / 5376, "auto", 8, 6).lens_guard, "standard")
+        self.assertIsNone(on("Insta360 X5", x5, 5312 / 5376, "auto", 7, 6))
+        self.assertIsNone(on("Insta360 X6", x6, 7680 / 7744, "auto", 8, 6))
+
+    def test_fifth_radial_term_is_the_same_everywhere(self):
+        # numpy, scalar and seam-solver projections, with a k5 as large as the X6 guard's
+        row = [2.455428, 7345.665, 7345.665, 3840, 3840, .129, -.118, 89.675, 0, 0, 0, *guard._PROFILES[guard._X6, "standard"][0],
+               -.00130939, .00063843, 0, 0, 0, 0, 0, 0, 15360, 7680, 197]
+        lens = calib._make_model_lens(row, .25, 5, 16, 1.)
+        t, a = np.radians(np.linspace(1, 96, 30)), np.linspace(0, 6, 30)
+        rays = np.stack([np.sin(t) * np.cos(a), np.sin(t) * np.sin(a), np.cos(t)], -1)
+        u, v, _ = seamlens.lens_uv(lens, 1., rays)
+        world = rays @ np.array(lens.rot)
+        flat = calib._lens_points(lens, 1., world.T, np.zeros(30), 4096)
+        for i, d in enumerate(world):
+            x, y, _ = calib.project_lens_norm(lens, *d, crop_ratio=1.)
+            self.assertAlmostEqual(x, u[i], places=9)
+            self.assertAlmostEqual(y, v[i], places=9)
+            self.assertEqual(flat[i], int(y * 4096) * 4096 + int(x * 4096))
+        radius = calib._model_radius(lens.model, math.radians(90))
+        self.assertAlmostEqual(radius, 3617, delta=1)      # 500 px more without the term
+
     def test_vote_and_override(self):
         self.assertEqual(resolve(deg=-1.5).lens_guard, "bare")
         self.assertEqual(resolve(deg=-1.5, times=1).lens_guard, "standard")
@@ -102,6 +160,9 @@ class Guards(unittest.TestCase):
         self.assertTrue(stitch._local_parallax(resolve("mixed")))
         self.assertFalse(stitch._local_parallax(resolve(deg=-1.5)))
         self.assertFalse(stitch._local_parallax(replace(resolve("standard"), lens_guard="legacy")))
+        for camera in ("Insta360 X5", "Insta360 X6"):
+            self.assertTrue(stitch._local_parallax(replace(resolve("bare"), camera=camera)))
+            self.assertFalse(stitch._local_parallax(replace(resolve("bare"), camera=camera, lens_guard="legacy")))
 
     def test_no_old_seam_prior(self):
         with patch("look360.calib.seam_evidence", return_value=(None, 0, 0)):

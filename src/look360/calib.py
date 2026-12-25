@@ -83,7 +83,7 @@ N_COL_BINS = 36  # 10-deg azimuth bins for smooth 1D Poisson YUV seam boundary e
 _CALIB_132096_RE = re.compile(rb"2_[0-9._-]+_132096")
 # The camera models a file carries besides that one, best first: (format code, numbers per lens, radial terms,
 # where p1 and p2 follow them).  Insta360's own stitcher uses the first (measured: AGENTS.md, Section 2, item 23).
-_CALIB_CAMERA_MODELS = ((394240, 27, 4, 16), (197632, 19, 3, 14))
+_CALIB_CAMERA_MODELS = ((394240, 27, 5, 16), (197632, 19, 3, 14))
 _X4_MEASURED = (5760 / 6000, 5888 / 6000)      # X4 crops with a measured polynomial stitch: 5.7K video, 18 MP photos
 _X4_CROP = 5760.0 / 6000.0     # the sensor crop DEFAULT_CROP_RATIO was fitted on (X4 5.7K video)
 RIM_ANGLE = 96.0               # deg off the lens axis at the X4's 1400 px: every camera's rim limits are read at this angle
@@ -122,7 +122,7 @@ class LensCalib:
     ref_w: float
     ref_h: float
     rot: Mat3              # Precomputed 3x3 extrinsic rotation matrix
-    # The file's own camera model (xi, fx, fy, k1, k2, k3, k4, p1, p2), focal lengths in sensor px; empty: the
+    # The file's own camera model (xi, fx, fy, k1..k5, p1, p2), focal lengths in sensor px; empty: the
     # radial polynomial ``c`` above
     model: tuple[float, ...] = ()
     unit: float = 2880.0   # what a radius of one lens width counts as in the rim limits (px of the X4's 2880 grid)
@@ -150,14 +150,14 @@ def _model_radius(model: tuple[float, ...], th: float) -> float:
     """Distance from the principal point (sensor px) of a ray ``th`` rad off the axis."""
     m = math.sin(th) / (math.cos(th) + model[0])
     q = m * m
-    return model[1] * m * (1.0 + q * (model[3] + q * (model[4] + q * (model[5] + q * model[6]))))
+    return model[1] * m * (1.0 + q * (model[3] + q * (model[4] + q * (model[5] + q * (model[6] + q * model[7])))))
 
 
 def _make_model_lens(v: list[float], ref_x: float, n_k: int, at_p: int, crop_ratio: float) -> LensCalib | None:
     """One lens of a camera-model calibration, or ``None`` when the numbers make no lens that sees past 90 deg."""
     xi, fx, fy, cx, cy, yaw, pitch, roll = v[:8]
     ref_w, ref_h = v[-3], v[-2]
-    k = tuple(v[11:11 + n_k]) + (0.0,) * (4 - n_k)
+    k = tuple(v[11:11 + n_k]) + (0.0,) * (5 - n_k)
     model = (xi, fx, fy) + k + (v[at_p], v[at_p + 1])
     if not (xi > 1.0 and fx > 0.0 and fy > 0.0 and ref_w > 0.0 and ref_h > 0.0):
         return None
@@ -368,11 +368,11 @@ def project_lens_norm(
     th = max(0.0, min(math.pi * 0.56, math.acos(max(-1.0, min(1.0, rz))) * rad_scale + d_theta))
     u_t = th / (math.pi * 0.5)
     if lens.model:
-        xi, fx, fy, k1, k2, k3, k4, p1, p2 = lens.model
+        xi, fx, fy, k1, k2, k3, k4, k5, p1, p2 = lens.model
         n = math.hypot(rx, ry) or 1.0
         m = math.sin(th) / (math.cos(th) + xi)
         x, y, q = m * rx / n, m * ry / n, m * m
-        g = 1.0 + q * (k1 + q * (k2 + q * (k3 + q * k4)))
+        g = 1.0 + q * (k1 + q * (k2 + q * (k3 + q * (k4 + q * k5))))
         crop_h = lens.ref_h * crop_ratio
         ox = fx * (x * g + 2.0 * p1 * x * y + p2 * (q + 2.0 * x * x)) / crop_h
         oy = fy * (y * g + p1 * (q + 2.0 * y * y) + 2.0 * p2 * x * y) / crop_h
@@ -953,12 +953,12 @@ def _lens_points(lens: LensCalib, crop_ratio: float, d: np.ndarray, d_theta: np.
     """:func:`project_lens_norm` for arrays, for a camera-model lens: flat pixel index in a ``size`` x ``size`` frame."""
     r = np.array(lens.rot)
     rx, ry, rz = (r[i, 0] * d[0] + r[i, 1] * d[1] + r[i, 2] * d[2] for i in range(3))
-    xi, fx, fy, k1, k2, k3, k4, p1, p2 = lens.model
+    xi, fx, fy, k1, k2, k3, k4, k5, p1, p2 = lens.model
     th = np.clip(np.arccos(np.clip(rz, -1.0, 1.0)) + d_theta, 0.0, math.pi * 0.56)
     n = np.maximum(np.hypot(rx, ry), 1e-9)
     m = np.sin(th) / (np.cos(th) + xi)
     x, y, q = m * rx / n, m * ry / n, m * m
-    g = 1.0 + q * (k1 + q * (k2 + q * (k3 + q * k4)))
+    g = 1.0 + q * (k1 + q * (k2 + q * (k3 + q * (k4 + q * k5))))
     crop_h = lens.ref_h * crop_ratio
     u = 0.5 + (lens.cx_off + fx * (x * g + 2.0 * p1 * x * y + p2 * (q + 2.0 * x * x))) / crop_h
     v = 0.5 + (lens.cy_off + fy * (y * g + p1 * (q + 2.0 * y * y) + 2.0 * p2 * x * y)) / crop_h

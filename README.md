@@ -233,7 +233,7 @@ keyframe keeps pointing at the same thing however the camera shakes.
 narrow flat view at 4K enlarges that two to four times and looks soft or grainy; a
 wide view (`"curve": 1`, fov 130 to 150) enlarges it about 1.5 times and stays crisp.
 
-### Lens guards on X4 and X4 Air
+### Lens guards on X4, X4 Air, X5 and X6
 
 `look360 guard CLIP.insv` shows the profile chosen for a file and the evidence for it.
 Auto reads the camera tags and checks the overlap at several points through the clip.
@@ -255,8 +255,10 @@ unless you specify `--force`. The video's preview and pause image keep their old
 geometry. Check a frame export to see the correction. New photo plans also use Auto.
 For a photo override, set `lens_guard` in its JSON plan and reopen it.
 
-Profiles cover the measured X4 and X4 Air V6 lens families. The Air uses the same
-profile for both guard settings. Auto retains the existing calibration on unsupported
+Profiles cover the measured X4, X4 Air, X5 and X6 V6 lens families. The Air, X5 and
+X6 each use one profile for all guard settings, and Auto uses the X5's for its ND16,
+ND32 and ND64 filters as well. The X5 and X6 guard profiles match MediaSDK's
+calibration, but no footage shot through those guards was at hand. Auto retains the existing calibration on unsupported
 files. A manual profile needs a supported calibration. Dive cases use their own optics.
 
 ## Commands

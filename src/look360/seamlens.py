@@ -39,10 +39,10 @@ def lens_uv(cal: LensCalib, crop_ratio: float, q: np.ndarray) -> tuple[np.ndarra
     ex, ey = q[..., 0] / n, q[..., 1] / n
     model = getattr(cal, "model", None)
     if model:
-        xi, fx, fy, k1, k2, k3, k4, p1, p2 = model
+        xi, fx, fy, k1, k2, k3, k4, k5, p1, p2 = model
         m = np.sin(th) / (np.cos(th) + xi)
         x, y, r2 = m * ex, m * ey, m * m
-        g = 1.0 + r2 * (k1 + r2 * (k2 + r2 * (k3 + r2 * k4)))
+        g = 1.0 + r2 * (k1 + r2 * (k2 + r2 * (k3 + r2 * (k4 + r2 * k5))))
         ox = fx * (x * g + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x))
         oy = fy * (y * g + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y)
     else:
