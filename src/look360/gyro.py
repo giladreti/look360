@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from .media import resolve_card_path
-from .util import ffprobe, run
+from .util import LookError, ffprobe, run
 
 INSV_MAGIC = b"8db42d694ccc418790edff439fe026bf"
 
@@ -178,6 +178,8 @@ class ImuTrack:
     gyro_scale: float | None = None
     # Sensor readout time of one frame in milliseconds (Record 0x0101 field 25, rolling_shutter_time)
     rolling_shutter_ms: float | None = None
+    # Main stream exposure offset from the optional TEO1 trailer record, in frames.
+    trim_start_frame: int | None = None
 
     @property
     def imu(self) -> tuple[tuple[int, int, int, int, int, int, int], ...]:
@@ -251,6 +253,16 @@ def _parse_r101_imu_meta(r101: bytes) -> tuple[int | None, float | None, float |
     return first_frame_ts, gyro_scale, rolling_ms
 
 
+def _trim_start_frame(record: bytes) -> int | None:
+    """Read only a valid main-stream entry in the v1 trim exposure table."""
+    if len(record) < 28:
+        return None
+    magic, version, mask, main = struct.unpack_from("<4sHHi", record)
+    if magic != b"TEO1" or version != 1 or not (mask & 1) or main < 0:
+        return None
+    return main
+
+
 def parse_insv_imu(insv_path: Path) -> ImuTrack | None:
     """Read Record ``0x0003`` (1000 Hz IMU), ``0x0004`` (frame timestamps), and ``0x0101`` sync metadata."""
     path = Path(insv_path)
@@ -296,6 +308,12 @@ def parse_insv_imu(insv_path: Path) -> ImuTrack | None:
             r3 = f.read(r3_len)
             f.seek(start_meta + r4_off)
             r4 = f.read(r4_len)
+            trim_start = None
+            if 0x003D in records:
+                size, offset = records[0x003D]
+                if size >= 28 and offset + size <= extra_size:
+                    f.seek(start_meta + offset)
+                    trim_start = _trim_start_frame(f.read(28))
             if 0x0101 in records:
                 r101_len, r101_off = records[0x0101]
                 if 0 < r101_len <= extra_size and r101_off + r101_len <= extra_size:
@@ -320,6 +338,7 @@ def parse_insv_imu(insv_path: Path) -> ImuTrack | None:
         first_frame_ts=first_frame_ts,
         gyro_scale=gyro_scale,
         rolling_shutter_ms=rolling_ms,
+        trim_start_frame=trim_start,
     )
 
 
@@ -563,6 +582,16 @@ def _frame_clock(track: ImuTrack, lag_us: int | None, scale_g: float | None) -> 
             eff_lag = DEFAULT_LAG_US
     else:
         eff_lag = lag_us
+    if track.trim_start_frame is not None:
+        # Some trims retain the entire original IMU and exposure tracks. The
+        # offset counts from the original video anchor, after any pre-roll.
+        # Keep only the visible interval for the gravity and bias estimates.
+        first = track.trim_start_frame
+        count = len(video_frame_index(track.insv_path)[0])
+        if count < 2 or first + count > len(frm_ts):
+            raise LookError(f"{track.insv_path.name}: trim needs {count} frames from {first}, "
+                            f"but only {len(frm_ts)} exposure timestamps are available")
+        frm_ts = frm_ts[first:first + count]
     return frm_ts, eff_lag, eff_scale
 
 
@@ -727,7 +756,7 @@ def _gyro_steps(samples: np.ndarray, scale: float):
 # Read back they take 15 ms and are the same numbers bit for bit (float64).  A file that changes
 # (its size or time: `look360 metadata set date`) is solved again; the old entry is left behind.
 # Bump TRACK_VERSION whenever a change here alters a single bit of the result.
-TRACK_VERSION = 2
+TRACK_VERSION = 3
 
 
 def _track_file(resolved_path: str, size: int, mtime_ns: int, lag_us: int | None, scale_g: float | None,
