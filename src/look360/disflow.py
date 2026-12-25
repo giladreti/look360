@@ -11,6 +11,7 @@ import pickle
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -390,7 +391,8 @@ def _project(rays, lens, crop, side):
 class Stitcher:
     """Per-shot state. Only the previous belts, fields and three patch grids survive a frame."""
 
-    def __init__(self, calib: DualCalib, size: int):
+    def __init__(self, calib: DualCalib, size: int, shift: float = 0.):
+        """``size``: the lens pictures :meth:`frame` gets, ``shift``: how far they lie right of and below the original."""
         profile = (calib.camera, calib.lens_guard)
         if not supported(calib):
             raise LookError("DIS needs an X4 or X4 Air with V6 calibration and a resolved lens guard. "
@@ -409,7 +411,7 @@ class Stitcher:
             self.base.append(_project(rays, lens, calib.crop_ratio, k))
             uv = _project(line, lens, calib.crop_ratio, k)
             self.belts.append(uv)
-            self.remaps.append(cv2.convertMaps(uv*size-.5, None, cv2.CV_16SC2))
+            self.remaps.append(cv2.convertMaps(uv*size - np.float32(.5-shift), None, cv2.CV_16SC2))
         self.directions = (Direction(False), Direction(True))
         self.previous = None
 
@@ -484,6 +486,26 @@ def _proxy(src):
     return None, 1080
 
 
+def corner_shift(size: int, full: int) -> float:
+    """How far the camera's small copy lies right of and below the full lens picture, in its own pixels.
+
+    The camera shrinks a picture by lining up the first pixels and not the outer edges. 0.36 px of 832 on an
+    X4 and 0.39 on an X4 Air are half a belt pixel between the two lenses, 6 px of a 4K view."""
+    return .5 - .5*size/full
+
+
+def small_copy(calib: DualCalib, size: int, full: int) -> DualCalib:
+    """The calibration for a picture that is itself taken from the camera's small copy."""
+    def moved(lens):
+        by = corner_shift(size, full)/size * lens.ref_h*calib.crop_ratio
+        return replace(lens, cx_off=lens.cx_off + by, cy_off=lens.cy_off + by)
+    return replace(calib, front=moved(calib.front), rear=moved(calib.rear))
+
+
+def _stitcher(src, calib, proxy, size):
+    return Stitcher(calib, size, corner_shift(size, inspect(src).height) if proxy else 0.)
+
+
 def _lens_pairs(src, seek, skip, count, proxy, size):
     """The luma of both lenses (rear, front), frame by frame, as small squares."""
     window = f"trim=start_frame={skip}:end_frame={skip+count}"
@@ -491,7 +513,8 @@ def _lens_pairs(src, seek, skip, count, proxy, size):
         graph = f"[0:v:0]{window},format=gray[o]"
     else:
         # The GPU can stall on two simultaneous 8K hardware decoder sessions.
-        window += f",scale={size}:{size}:flags=fast_bilinear,format=gray"
+        # Not fast_bilinear: its picture lies 0.65 px to the left.
+        window += f",scale={size}:{size}:flags=bilinear,format=gray"
         graph = f"[0:v:1]{window}[r];[0:v:0]{window}[f];[r][f]vstack[o]"
     cmd = ["ffmpeg", "-v", "error", "-xerror", "-threads", "2", "-ss", f"{seek:.6f}", "-i", str(proxy or src),
            "-filter_complex_threads", "1", "-filter_complex", graph, "-map", "[o]", "-frames:v", str(count),
@@ -502,7 +525,7 @@ def _lens_pairs(src, seek, skip, count, proxy, size):
 
 
 def _write_maps(path, src, calib, seek, skip, count, quiet, proxy, size):
-    stitch = Stitcher(calib, size)
+    stitch = _stitcher(src, calib, proxy, size)
     sparse = path.is_file() or not path.exists()          # a pipe has to be given the empty rows as well
     n = 0
     progress = stage_progress(f"DIS overlap ({(proxy or src).name})", show=not quiet, unit=" frames")
@@ -569,7 +592,7 @@ class Track:
     def _run(self, a: int, b: int, state: Path | None, keep: bool, halt=lambda: False):
         """Frames ``a`` to ``b``; returns the last map, or None where the clip ended or ``halt`` said so."""
         proxy, size = self.proxy, self.size
-        stitch = Stitcher(self.calib, size)
+        stitch = _stitcher(self.insv, self.calib, proxy, size)
         if state is not None:
             stitch.resume(state.read_bytes())
         seek, skip = keyframe_seek_plan(self.pts, self.keys, a)

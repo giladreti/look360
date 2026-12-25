@@ -238,13 +238,36 @@ class Integration(unittest.TestCase):
             # Two pairs of 2x2 proxy squares, left rear and right front.
             pair = bytes([1, 1, 2, 2]*2)
             with patch.object(d, "_proxy", return_value=(Path("a.lrv"), 2)), \
-                    patch.object(d, "raw_frames", return_value=[pair, pair]), patch.object(d, "Stitcher") as factory:
+                    patch.object(d, "raw_frames", return_value=[pair, pair]), \
+                    patch.object(d, "inspect", return_value=MediaInfo(path, kind="dual2", width=8, height=8)), \
+                    patch.object(d, "Stitcher") as factory:
                 factory.return_value.frame.side_effect = [(x, x, a), (x, x, 1-a)]
                 d.write_maps(path, Path("a.insv"), calibration(), 0., 0, 2, True)
+                self.assertEqual(factory.call_args.args[1:], (2, .375))
                 frames = factory.return_value.frame.call_args.args[0]
                 np.testing.assert_array_equal(frames[0], 1)
                 np.testing.assert_array_equal(frames[1], 2)
                 self.assertEqual(path.read_bytes(), d.pack(x, x, a).tobytes() + d.pack(x, x, 1-a).tobytes())
+
+    def test_small_copy_lies_where_the_full_picture_does(self):
+        # The camera's small copy lines up the first pixels, a reduction of our own the outer edges.
+        self.assertAlmostEqual(d.corner_shift(832, 2880), .3556, 4)
+        c, full, size = calibration(), 1024, 256
+        y, x = np.indices((full, full), dtype=np.float32)
+        def scene(x, y):
+            return (128 + 60*np.sin(x/41) + 60*np.cos(y/37)).astype(np.float32)
+        step = full/size
+        own = scene(x[:size, :size]*step + (step-1)/2, y[:size, :size]*step + (step-1)/2)
+        camera = scene(x[:size, :size]*step, y[:size, :size]*step)
+        uv = d.Stitcher(c, size).belts[0]
+        inside = ((uv > .02) & (uv < .98)).all(-1)
+        def belt(picture, shift):
+            return cv2.remap(picture, *d.Stitcher(c, size, shift).remaps[0], cv2.INTER_LINEAR)[inside]
+        want = belt(own, 0.)
+        self.assertLess(np.abs(belt(camera, d.corner_shift(size, full)) - want).mean(), .5)
+        self.assertGreater(np.abs(belt(camera, 0.) - want).mean(), 2)
+        moved = d.small_copy(c, size, full)
+        self.assertAlmostEqual((moved.rear.cx_off - c.rear.cx_off)/(c.rear.ref_h*c.crop_ratio)*size, .375, 5)
 
     def test_profiles(self):
         from dataclasses import replace

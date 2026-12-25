@@ -912,7 +912,8 @@ class Editor:
         the one stitched with DIS, named by the guard that was found."""
         if not guard:
             return self.sharp if kind == "sharp" else self.proxy
-        name = f"{self.insv.stem}.dis-{self._dis_calib(guard).lens_guard}.mp4"
+        # dis2: copies called .dis- were stitched half a belt pixel off (disflow.corner_shift)
+        name = f"{self.insv.stem}.dis2-{self._dis_calib(guard).lens_guard}.mp4"
         return self.proxy.parent / ("sharp" if kind == "sharp" else "dis") / name
 
     def start_copy(self, kind: str, guard: str = "") -> None:

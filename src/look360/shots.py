@@ -1888,7 +1888,7 @@ def sphere_dis(insv: Path, out: Path, *, lens_guard: str = "auto", size: tuple[i
     The picture comes from the camera's small copy where that holds the same frames (``lrv``), else from
     the lens streams.  The maps are worked out while the picture is stitched and go to ffmpeg through a
     named pipe: as a file they would be 5 GB for seven minutes."""
-    from .disflow import _proxy, calibration, supported, write_maps
+    from .disflow import _proxy, calibration, small_copy, supported, write_maps
     calib = calibration(insv, lens_guard)
     if inspect(insv).kind != "dual2" or not supported(calib):
         raise LookError(f"{insv.name}: DIS needs an X4 or X4 Air clip with two lens streams and a known lens guard")
@@ -1896,6 +1896,7 @@ def sphere_dis(insv: Path, out: Path, *, lens_guard: str = "auto", size: tuple[i
         raise LookError("DIS needs OpenCL")
     src = (_proxy(insv)[0] if lrv and quality == "proxy" else None) or insv
     info = inspect(src)
+    optics = calib if src == insv else small_copy(calib, info.height, inspect(insv).height)
     w, h = size or (sphere_size(insv) if quality != "proxy" else
                     (2 * info.height, info.height) if src != insv else PROXY_SIZE)
     pts, _ = video_frame_index(insv)
@@ -1918,7 +1919,7 @@ def sphere_dis(insv: Path, out: Path, *, lens_guard: str = "auto", size: tuple[i
 
             threading.Thread(target=feed, daemon=True).start()
             extra: list[str] = []
-            node, in_opts = flow_filter_graph(td, src, info, calib, w=w, h=h, n_frames=n, pts=pts, limited_out=True,
+            node, in_opts = flow_filter_graph(td, src, info, optics, w=w, h=h, n_frames=n, pts=pts, limited_out=True,
                                               zero_copy=zero_copy, quiet=True, dis_path=pipe, extra_inputs=extra)
             v = (f"{node},hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=16[o]" if enc in ("vaapi", "h264_vaapi")
                  else f"{node},hwdownload,format=nv12{tail}[o]")
