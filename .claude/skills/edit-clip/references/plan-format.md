@@ -126,7 +126,8 @@ All on the plan or on a shot.
 | `"color_match": true` | brings the two lenses to one brightness and colour | a visible step in sky or water at the join. Not a cure for a wet or fogged lens |
 | `"defringe": true` | takes violet out of the edges beside burnt-out areas (a number from 0 to 1 is the strength) | twigs or railings against a white sky |
 | `"deflicker": true` | takes out the moving bands of lamps on 50 / 60 Hz mains; does nothing where there are none | indoor or night footage under lamps |
-| `"denoise": "auto"` | clean-up in two passes, as strong as the shot's own noise asks for (`"denoise_strength"` scales it) | dark or noisy shots; try it before a number |
+| `"denoise": "auto"` | clean-up in two passes, every patch as strongly as its own noise asks for (`"denoise_strength"` scales it) | dark or noisy shots, grainy sky; try it before a number |
+| `"denoise": "iso"` | the same clean-up, one strength for the whole frame from the ISO the camera recorded (`"denoise_strength"` scales it) | when `"auto"` leaves dots; it takes a little more faint texture |
 | `"denoise": 2` | clean-up of compression grain; `"denoise_strength": 1.3` to tune | narrow views that must stay narrow. It softens fine texture; try a wider view first |
 | `"fade": [in, out]` | fade in and out, seconds | shots that will be joined |
 | `"bits": 10` | HEVC with 10 bits per sample | skies and water under a strong look, or a film that will be graded further. Some older players cannot play it |
@@ -136,7 +137,7 @@ footage rendered from the camera file; a dive-case plan leaves the first four ou
 refuses `"bits": 10`.
 
 `look360 render` can switch most of them for one run: `--defog [STRENGTH]`,
-`--denoise auto|N`, `--parallax`, `--color-match`, `--deflicker` (each also as
+`--denoise auto|iso|N`, `--parallax`, `--color-match`, `--deflicker` (each also as
 `--no-...`), `--defringe [STRENGTH]`, `--bits 10`, and `--look` / `--grade` below.
 
 ## Look

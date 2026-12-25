@@ -87,7 +87,7 @@ stitching. Limits worth knowing:
 
 ## Grain and `denoise`
 
-Flat sky in this footage is clean, so the "grain" is not sensor noise. It is the
+Most "grain" in this footage is not sensor noise. It is the
 camera's encoder giving up on dark foliage, water and rock that move fast, and it
 is in the lens frames themselves. Enlarged 2.5 times it reads as coarse grain.
 
@@ -95,9 +95,14 @@ is in the lens frames themselves. Enlarged 2.5 times it reads as coarse grain.
 look alike. It also renders about five times slower. Use it for shots that have to
 stay narrow, and leave it off for wide ones.
 
-`"denoise": "auto"` is gentler: it measures the shot's noise, works only as hard as
-that, and leaves clean footage practically as it is. Use it for dark shots; for the
-hatching of an enlarged narrow view the number is still the stronger tool.
+A blue sky can have real grain, though, most of it towards the edge of a lens, and a
+strong grade makes it plainer. For that and for dark shots use `"denoise": "auto"`:
+it measures the noise of every small patch, works only as hard as that patch needs,
+and leaves clean places and real texture practically as they are. `"denoise": "iso"`
+is the simple version: one strength for the whole frame, from the ISO the camera
+wrote down. It leaves the fewest dots and takes a little faint texture (dry grass,
+ripples) with them. For the hatching of an enlarged narrow view the number is still
+the stronger tool.
 
 ## Looks
 

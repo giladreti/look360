@@ -94,12 +94,12 @@ _SHOT_KEYS = ("name", "start", "end", "yaw", "pitch", "fov", "keyframes", "ease"
 def shot_fx(plan: dict, raw: dict | None) -> dict:
     """The corrections and finish in force for a shot (plan-level keys, then the shot's own), in
     the form the page edits: fog removal strength (0 = off), rolling-shutter readout (-1 = the
-    camera file's own, 0 = off), seam steadiness (seconds, or "static"), clean-up radius ("auto": two
-    passes as strong as the shot's noise asks for) and strength, the lens corrections, fades in seconds."""
+    camera file's own, 0 = off), seam steadiness (seconds, or "static"), clean-up radius ("auto" / "iso":
+    two passes as strong as the noise of each place / the camera's ISO asks for) and strength, the lens corrections, fades in seconds."""
     f = Finish.from_plan(plan, raw)
     return {"lens_guard": f.lens_guard, "defog": round(f.defog, 4), "rolling_shutter": f.rolling_shutter,
             "seam_steady": "static" if math.isinf(f.seam_steady) else f.seam_steady,
-            "denoise": "auto" if f.guided else int(f.denoise), "denoise_strength": f.strength,
+            "denoise": f.guided or int(f.denoise), "denoise_strength": f.strength,
             "color_match": f.color_match, "parallax": f.parallax, "seam_blend": f.seam_blend, "deflicker": f.deflicker,
             "defringe": round(f.defringe, 3), "fade_in": f.fade_in, "fade_out": f.fade_out}
 
@@ -125,7 +125,8 @@ def _apply_fx(raw: dict, fx: dict, had: dict) -> None:
     seam = "static" if str(seam).lower() in ("static", "frozen", "inf") else num("seam_steady", 0.0, 600.0)
     if seam != had["seam_steady"]:
         raw["seam_steady"] = seam if seam == "static" else round(seam, 3)
-    dn = "auto" if fx.get("denoise", had["denoise"]) == "auto" else int(round(num("denoise", 0, 4)))
+    dn = fx.get("denoise", had["denoise"])
+    dn = dn if dn in ("auto", "iso") else int(round(num("denoise", 0, 4)))
     if dn != had["denoise"]:
         raw["denoise"] = dn
     st = num("denoise_strength", 0.1, 4.0)
@@ -1557,7 +1558,7 @@ kbd{background:#2a2e36;border:1px solid var(--line);border-radius:3px;padding:0 
    <span class="dim">strength</span><input type="number" id="fxvios" step="0.1" min="0.1" max="1" style="width:56px"></div>
   <div class="row"><label class="ck" title="Takes out the flicker and the travelling bands of 50 / 60 Hz lamps. Daylight is left as it is."><input type="checkbox" id="fxflick"> Remove lamp flicker</label></div>
   <div class="row"><label style="min-width:60px" title="Removes the camera encoder's ripple and block patterns. It trades fine texture for smoothness and renders about five times slower: meant for narrow (zoomed-in) shots.">Clean-up</label>
-   <select id="fxdn"><option value="0">off</option><option value="auto">auto</option><option value="1">light</option><option value="2">normal</option><option value="3">strong</option></select>
+   <select id="fxdn"><option value="0">off</option><option value="auto">auto</option><option value="iso">by ISO</option><option value="1">light</option><option value="2">normal</option><option value="3">strong</option></select>
    <span class="dim">strength</span><input type="number" id="fxdns" step="0.1" min="0.1" max="4" style="width:56px"></div>
   <div class="row"><label style="min-width:60px">Fade</label><span class="dim">in</span><input type="number" id="fxfi" step="0.1" min="0" max="30" style="width:56px">
    <span class="dim">out</span><input type="number" id="fxfo" step="0.1" min="0" max="30" style="width:56px"><span class="dim">s</span></div>
@@ -5204,7 +5205,7 @@ function buildFx() {
   $('fxpar').checked = f.parallax; $('fxblend').checked = f.seam_blend; $('fxmatch').checked = f.color_match; $('fxflick').checked = f.deflicker;
   $('fxvio').checked = f.defringe > 0; $('fxvios').disabled = !(f.defringe > 0); $('fxvios').value = +(f.defringe || 1).toFixed(2);
   ['fxpar', 'fxblend', 'fxmatch', 'fxflick', 'fxvio'].forEach(id => { if (S.dive) { $(id).disabled = true; $(id).parentNode.title = 'Not for dive-case footage.'; } });
-  $('fxdns').disabled = !f.denoise || f.denoise === 'auto'; $('fxdns').title = f.denoise === 'auto' ? 'measured from the noise in the shot' : ''; $('fxdns').value = +f.denoise_strength.toFixed(2);
+  $('fxdns').disabled = !f.denoise || f.denoise === 'auto' || f.denoise === 'iso'; $('fxdns').title = f.denoise === 'auto' ? 'measured from the noise in the shot, place by place' : f.denoise === 'iso' ? 'from the ISO the camera wrote down' : ''; $('fxdns').value = +f.denoise_strength.toFixed(2);
   $('fxfi').value = +f.fade_in.toFixed(2); $('fxfo').value = +f.fade_out.toFixed(2);
 }
 const fxSet = fn => () => { const sh = shot(); if (!sh || !sh.fx) return; pushUndo(); fn(sh.fx); buildFx(); };
@@ -5213,7 +5214,7 @@ $('fxfog').onchange = fxSet(f => { f.defog = $('fxfog').checked ? fxNum('fxfogs'
 $('fxfogs').onchange = fxSet(f => { f.defog = fxNum('fxfogs', S.fog_strength, 0.2, 4); });
 $('fxrs').onchange = fxSet(f => { f.rolling_shutter = $('fxrs').checked ? -1 : 0; });
 $('fxseam').onchange = fxSet(f => { const v = $('fxseam').value; f.seam_steady = v === 'static' ? 'static' : parseFloat(v); });
-$('fxdn').onchange = fxSet(f => { f.denoise = $('fxdn').value === 'auto' ? 'auto' : parseInt($('fxdn').value, 10) || 0; });
+$('fxdn').onchange = fxSet(f => { f.denoise = ['auto', 'iso'].includes($('fxdn').value) ? $('fxdn').value : parseInt($('fxdn').value, 10) || 0; });
 $('fxguard').onchange = fxSet(f => { f.lens_guard = $('fxguard').value; });
 $('fxpar').onchange = fxSet(f => { f.parallax = $('fxpar').checked; });
 $('fxblend').onchange = fxSet(f => { f.seam_blend = $('fxblend').checked; });
