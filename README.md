@@ -79,6 +79,43 @@ look360 render plans/<clip>.json --join film.mp4          # and one film of all 
 look360 render plans/<clip>.json --cut 12.5-20 --cut 1:02-1:30   # without these stretches of the clip
 ```
 
+## Trim a camera file
+
+Keep part of a recording as a new, editable `.insv`. The matching `.lrv` follows it
+unless you pass `--no-lrv`. Both files keep the same picture times, lens calibration,
+gyro, accelerometer and exposure data. Originals are never overwritten.
+
+```bash
+look360 trim recording.insv --start 1:20 --end 1:35 -o run.insv
+look360 trim recording.insv --start 42 --duration 12 --keyframe
+look360 insv trim recording.insv -o aligned.insv
+```
+
+Times are seconds or `H:MM:SS.s`, rounded to the nearest frame. The end is
+exclusive. Keep at least two frames. Omit `-o` to append `-trim` to the name.
+
+- **For a fast cut**, use `--keyframe`. The start moves back to the previous
+  keyframe when necessary. The command prints the actual interval.
+- **For an exact start**, leave that option off. A cut on a keyframe copies the
+  X4 lens streams. Between keyframes, lossless HEVC encoding of the selected
+  frames preserves every decoded pixel but can take much longer and use much
+  more space. A shorter cut re-encodes sound as AAC and can re-encode the
+  preview as H.264.
+- **To make an already trimmed clip self-contained**, omit both time bounds. The command
+  keeps the existing video and audio bytes and rebuilds the sensor records.
+  This works for a continuous trim with a verified original time map. If the
+  map is missing and the clocks disagree, trim the original recording instead.
+
+Some trimmed clips keep the entire recording's gyro history. You can open
+them directly. The editor and renderer read the embedded time map (record
+`0x80`) to find each picture's original exposure time. The trim command
+requires a continuous run of source frames so it can copy the corresponding
+sensor records.
+
+Tested with X4 and X4 Air dual-stream camera files. The output is for look360.
+It omits the camera's cached thumbnails, which could show discarded footage.
+Compatibility with other editors has not been verified.
+
 ## The editor
 
 Drag the picture to aim the camera. While the video plays, dragging steers and the

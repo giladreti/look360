@@ -49,6 +49,21 @@ def _media(path: Path, kind: str | None = None) -> MediaInfo:
     return m
 
 
+def cmd_trim(args):
+    from .trim import trim_insv
+    start = parse_time(args.start)
+    end = parse_time(args.end) if args.end is not None else None
+    if args.duration is not None:
+        end = start + parse_time(args.duration)
+    try:
+        files = trim_insv(Path(args.file), Path(args.out) if args.out else None, start=start, end=end,
+                          keyframe=args.keyframe, with_lrv=not args.no_lrv)
+    except OSError as e:
+        raise LookError(str(e)) from e
+    for path in files:
+        print(f"wrote {path}")
+
+
 def cmd_probe(args):
     files = _collect(Path(args.path))
     if not files:
@@ -516,6 +531,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("path")
     kind_opt(p)
     p.set_defaults(fn=cmd_probe)
+
+    def trim_options(p):
+        p.add_argument("file", help="source .insv (the matching .lrv follows it when present)")
+        p.add_argument("-o", "--out", help="new .insv file (default: append -trim)")
+        p.add_argument("--start", default="0", help="first frame, in seconds or H:MM:SS.s (default: 0)")
+        stop = p.add_mutually_exclusive_group()
+        stop.add_argument("--end", help="exclusive end time (default: end of clip)")
+        stop.add_argument("--duration", help="length to keep from --start")
+        p.add_argument("--keyframe", action="store_true",
+                       help="start at the preceding keyframe to avoid re-encoding the lenses")
+        p.add_argument("--no-lrv", action="store_true", help="skip the companion preview")
+        p.set_defaults(fn=cmd_trim)
+
+    trim_options(sub.add_parser("trim", help="trim a camera .insv with sound, gyro and lens metadata"))
+    insv = sub.add_parser("insv", help="camera file operations")
+    trim_options(insv.add_subparsers(required=True).add_parser("trim", help="same as look360 trim"))
 
     p = sub.add_parser("stitch", help="stitch .insv/.lrv dual fisheye -> equirect 360")
     p.add_argument("path")

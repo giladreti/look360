@@ -297,6 +297,7 @@ def run_progress(
                 emit(done=False)
 
         rc = proc.wait()
+        proc.stdout.close()
         if rc == 0 and fail_on:
             err_f.seek(0)
             check_decoded(args, err_f.read(), fail_on)
