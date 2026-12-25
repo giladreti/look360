@@ -290,13 +290,13 @@ def far_shift(src: Path, calib: DualCalib, duration: float, *, swap: bool = Fals
     """The shift (degrees, per degree of azimuth) at which the two lenses show *distant* things at one place.
 
     It should be 0, and nearly is (one X4: -0.1 degrees on the right, 0.4 on the left, in every clip, which changes
-    nothing that can be seen) -- but in one clip it was -1.4 ... -0.8 all round, probably glass in front of
-    the lenses, and everything far away stood there twice.  Measured once per file on a few moments along it; a
+    nothing that can be seen) -- but in one clip it was -1.4 ... -0.8 all round with the old polynomial
+    (the bare V6 model fits that clip), and everything far away stood there twice.  Measured once per file on a few moments along it; a
     tilt and a scale make a constant and one wave around the ring, so that is fitted.  **Only a negative one is used**:
     a near thing always lies at a positive shift, so a positive fit may be a rail or a rock beside the camera
     (believing it made such a clip worse), a negative one cannot be.  0 otherwise."""
     st = Path(src).stat()
-    key = (str(Path(src).resolve()), st.st_size, st.st_mtime_ns, swap)
+    key = (str(Path(src).resolve()), st.st_size, st.st_mtime_ns, swap, calib.front, calib.rear, calib.crop_ratio)
     if key in _FAR:
         return _FAR[key]
     az, sh = [], []

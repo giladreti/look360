@@ -46,7 +46,7 @@ def shot_views(insv: Path, shot, *, aspect: float = 16 / 9, frames: int = FRAMES
     """Small pictures of what a shot shows, ``[n, h, w, 3]`` (Y, Cb, Cr; full range, 0..1)."""
     from .shots import _to_world_keyframes, _view_matrices, build_flowstate_rotations, video_frame_index, _nearest_frame
     info = inspect(insv)
-    calib = parse_insv_calibration(insv)
+    calib = parse_insv_calibration(insv, shot.lens_guard or "legacy")
     if calib is None or info.kind != "dual2":
         raise LookError(f"{Path(insv).name}: auto enhance needs a camera file with a stream per lens")
     pts, kf = video_frame_index(insv)

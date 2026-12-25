@@ -136,6 +136,8 @@ class DualCalib:
     crop_ratio: float = DEFAULT_CROP_RATIO
     camera: str = ""
     dive: "DualCalib | None" = None      # the polynomial model, which the dive-case refraction was fitted on
+    lens_guard: str = "legacy"          # resolved optical profile, not the requested setting
+    guard_reason: str = ""
 
     def for_dive(self) -> "DualCalib":
         if self.dive is None and self.front.model:
@@ -169,38 +171,40 @@ def _make_model_lens(v: list[float], ref_x: float, n_k: int, at_p: int, crop_rat
                      c=(0.0, 0.0, 0.0, 0.0), ref_w=ref_w, ref_h=ref_h, rot=rot, model=model, unit=1400.0 / rim)
 
 
+def _fields(b: bytes):
+    def varint(o: int) -> tuple[int, int]:
+        v = s = 0
+        while True:
+            c = b[o]
+            v |= (c & 127) << s
+            s, o = s + 7, o + 1
+            if c < 128:
+                return v, o
+    o = 0
+    while o < len(b):
+        key, o = varint(o)
+        if key & 7 == 0:
+            v, o = varint(o)
+        elif key & 7 == 2:
+            n, o = varint(o)
+            v, o = b[o:o + n], o + n
+        elif key & 7 in (1, 5):
+            v, o = None, o + (8 if key & 7 == 1 else 4)
+        else:
+            return
+        yield key >> 3, v
+
+
 def _record_crop(data: bytes) -> tuple[float | None, str]:
     """From a metadata record: the share of the sensor's height one lens frame covers (field 27: sensor
     width, height, crop width, height; ``None`` unless it is a square) and the camera's name (field 2)."""
-    def fields(b: bytes):
-        def varint(o: int) -> tuple[int, int]:
-            v = s = 0
-            while True:
-                c = b[o]
-                v |= (c & 127) << s
-                s, o = s + 7, o + 1
-                if c < 128:
-                    return v, o
-        o = 0
-        while o < len(b):
-            key, o = varint(o)
-            if key & 7 == 0:
-                v, o = varint(o)
-            elif key & 7 == 2:
-                n, o = varint(o)
-                v, o = b[o:o + n], o + n
-            elif key & 7 in (1, 5):
-                v, o = None, o + (8 if key & 7 == 1 else 4)
-            else:
-                return
-            yield key >> 3, v
     crop, camera = None, ""
     try:
-        for f, v in fields(data):
+        for f, v in _fields(data):
             if f == 2 and isinstance(v, bytes):
                 camera = v.decode("utf-8", "replace")
             elif f == 27 and isinstance(v, bytes):
-                w = {k: x for k, x in fields(v) if isinstance(x, int)}
+                w = {k: x for k, x in _fields(v) if isinstance(x, int)}
                 if w.get(3) and w.get(3) == w.get(4) and w.get(2):
                     crop = w[3] / w[2]
     except IndexError:
@@ -246,7 +250,7 @@ def _make_lens(fields: list[float], half_center_x: float) -> LensCalib:
 
 
 @functools.lru_cache(maxsize=16)
-def _parse_calib_cached(resolved_path: str, mtime_ns: int) -> DualCalib | None:
+def _parse_calib_cached(resolved_path: str, mtime_ns: int, lens_guard: str) -> DualCalib | None:
     del mtime_ns
     path = Path(resolved_path)
     try:
@@ -298,6 +302,11 @@ def _parse_calib_cached(resolved_path: str, mtime_ns: int) -> DualCalib | None:
 
     crop, camera = _record_crop(data)
     old = _polynomial_calib(data, crop, camera)
+    if lens_guard != "legacy":
+        from .lensguard import resolve
+        resolved = resolve(path, data, crop, camera, old, lens_guard)
+        if resolved is not None:
+            return resolved
     # X4 video and photos at the size this stitch was measured on keep the lens model it was measured with: the
     # joins are as good as with the file's own (AGENTS.md, Section 2, item 23), and finished plans render as before
     if old is not None and camera == "Insta360 X4" and crop in _X4_MEASURED:
@@ -329,8 +338,10 @@ def _polynomial_calib(data: bytes, crop: float | None, camera: str) -> DualCalib
     return DualCalib(front=front, rear=rear, baseline_m=baseline_m, crop_ratio=ratio, camera=camera)
 
 
-def parse_insv_calibration(insv_path: Path) -> DualCalib | None:
-    """Read factory dual-lens optical calibration from an Insta360 ``.insv`` file."""
+def parse_insv_calibration(insv_path: Path, lens_guard: str = "legacy") -> DualCalib | None:
+    """Read dual-lens calibration. Old callers and saved plans keep the original model.
+    Pass ``lens_guard="auto"`` to select and verify a guard profile for this source.
+    """
     p = Path(insv_path)
     if not p.is_file():
         return None
@@ -338,7 +349,8 @@ def parse_insv_calibration(insv_path: Path) -> DualCalib | None:
         st = p.stat()
     except OSError:
         return None
-    return _parse_calib_cached(str(p.resolve()), st.st_mtime_ns)
+    from .lensguard import guard_mode
+    return _parse_calib_cached(str(p.resolve()), st.st_mtime_ns, guard_mode(lens_guard))
 
 
 def project_lens_norm(
@@ -967,15 +979,27 @@ def seam_base(info: MediaInfo, calib: DualCalib) -> float:
     things (always further apart) do not move.  0 for a calibration without a camera model."""
     if not calib.front.model:
         return 0.0
+    shift, _, _ = seam_evidence(info, calib)
+    if shift is not None:
+        return shift
+    # The X4 +1.55 degree prior already includes a guard. Applying it on top of
+    # a corrected profile (or a known bare X4) would count it a second time.
+    if calib.lens_guard == "legacy" or (calib.lens_guard == "bare" and calib.camera == "Insta360 X4 Air"):
+        return math.radians(SEAM_BASE_DEG.get(calib.camera, 0.0))
+    return 0.0
+
+
+def seam_evidence(info: MediaInfo, calib: DualCalib) -> tuple[float | None, int, int]:
+    """Dominant radial shift in radians, number of agreeing patches and distinct sample times."""
     st = info.path.stat()
-    key = (str(info.path.resolve()), st.st_size, st.st_mtime_ns, calib.front, calib.rear)
+    key = (str(info.path.resolve()), st.st_size, st.st_mtime_ns, calib.front, calib.rear, calib.crop_ratio)
     with _SEAM_BASE_LOCK:
         if key not in _SEAM_BASES:
             _SEAM_BASES[key] = _measure_seam_base(info, calib)
         return _SEAM_BASES[key]
 
 
-def _measure_seam_base(info: MediaInfo, calib: DualCalib) -> float:
+def _measure_seam_base(info: MediaInfo, calib: DualCalib) -> tuple[float | None, int, int]:
     size, n_az = 960, 72
     cand = np.radians(np.arange(-3.0, 4.51, 0.1))
     az = (np.arange(n_az) + 0.5) * (2.0 * math.pi / n_az)
@@ -1001,9 +1025,13 @@ def _measure_seam_base(info: MediaInfo, calib: DualCalib) -> float:
         graph = (f"[0:v]split=2[a][b];[a]crop={w}:{h}:{w}:0,scale={size}:{size}:flags=area,format=gray[l0];"
                  f"[b]crop={w}:{h}:0:0,scale={size}:{size}:flags=area,format=gray[l1]")
     found: list[float] = []
-    for k in range(8):
+    moments: list[int] = []
+    photo = info.path.suffix.lower() == ".insp"
+    for k in range(1 if photo else 8):
         # the key frame there: any moment will do, and the frames after it cost seconds on two 8K streams
-        cmd = ["ffmpeg", "-v", "error", "-noaccurate_seek", "-skip_frame", "nokey",
+        # A single thread suffices for one key frame, including an 8K file without a proxy.
+        threads = [] if calib.lens_guard == "legacy" else ["-threads", "1", "-filter_complex_threads", "1"]
+        cmd = ["ffmpeg", "-v", "error", "-noaccurate_seek", *threads, "-skip_frame", "nokey",
                "-ss", f"{max(0.0, src.duration) * (k + 0.5) / 8.0:.3f}", "-i", str(src.path),
                "-filter_complex", graph + ";[l0][l1]vstack=inputs=2[o]", "-map", "[o]", "-frames:v", "1",
                "-f", "rawvideo", "-pix_fmt", "gray", "-"]
@@ -1021,14 +1049,17 @@ def _measure_seam_base(info: MediaInfo, calib: DualCalib) -> float:
         # a real match stands above what the other shifts give (an edge along the shift matches everywhere)
         clear = (top > 0.85) & (top - np.median(score, axis=1) > 0.25) & (best > 0) & (best < len(cand) - 1)
         found += cand[best[clear]].tolist()
+        moments.extend([k] * int(clear.sum()))
     if len(found) >= 12:
         f = np.sort(np.array(found))
         half = math.radians(0.4)
         inside = [np.count_nonzero(np.abs(f - c) <= half) for c in f]
-        near = f[np.abs(f - f[int(np.argmax(inside))]) <= half]
+        peak = f[int(np.argmax(inside))]
+        near = f[np.abs(f - peak) <= half]
         if len(near) >= max(8, 0.2 * len(f)):
-            return float(np.median(near))
-    return math.radians(SEAM_BASE_DEG.get(calib.camera, 0.0))
+            times = {t for t, v in zip(moments, found) if abs(v - peak) <= half}
+            return float(np.median(near)), len(near), len(times)
+    return None, 0, 0
 
 
 def solve_clip_seam_flow(

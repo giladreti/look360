@@ -2901,7 +2901,7 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                size: tuple[int, int] | None = None, force: bool = False,
                projection: str = "equirect", proj_fov: float | None = None,
                proj_pitch: float | None = None,
-               color_match: bool = True, optical_flow: bool = True,
+               color_match: bool = True, optical_flow: bool = True, lens_guard: str = "legacy",
                dive_case: str | bool = "off",
                water_segments: list[tuple[float, float]] | None = None,
                air_fov: float = DEFAULT_DIVE_AIR_FOV,
@@ -2943,8 +2943,12 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
     out.parent.mkdir(parents=True, exist_ok=True)
 
     # Prefer factory-calibrated OpenCL optical-flow stitcher whenever .insv calibration + OpenCL exist
+    if _dive_case_on(dive_case):
+        if lens_guard not in ("auto", "legacy"):
+            raise LookError("a dive case has its own calibration, remove the manual lens guard setting")
+        lens_guard = "legacy"
     if optical_flow and has_opencl():
-        calib = parse_insv_calibration(src)
+        calib = parse_insv_calibration(src, lens_guard)
         if calib is None and src.suffix.lower() == ".lrv":
             # Look for sibling .insv carrying Record 0x0101 calibration
             from .media import _NAME_RE
@@ -2954,7 +2958,7 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                 for sib in src.parent.glob("*.insv"):
                     sm = _NAME_RE.match(sib.stem)
                     if sm and (sm.group(1), sm.group(2)) == key:
-                        calib = parse_insv_calibration(sib)
+                        calib = parse_insv_calibration(sib, lens_guard)
                         break
         if calib is not None and _dive_case_on(dive_case):
             return _stitch_opencl_dive(
@@ -2968,6 +2972,8 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                 quiet=quiet, _window=_window, gop=gop,
             )
         if calib is not None:
+            if not quiet and lens_guard != "legacy":
+                print(f"lens guard {calib.lens_guard} ({calib.guard_reason or 'no supported guard profile'})")
             return _stitch_opencl_flow(
                 src, out, info, calib,
                 w=w, h=h, out_size=out_size, proj=proj,
@@ -2979,6 +2985,8 @@ def stitch_one(src: Path, out: Path, *, quality: str = "master",
                 quiet=quiet, gop=gop,
             )
 
+    if lens_guard not in ("legacy", "auto"):
+        raise LookError("manual lens guard correction requires calibration and the OpenCL optical-flow stitch")
     if color_match:
         with stage_progress(f"calibrating color ({src.name})", show=not quiet):
             cmd = stitch_cmd(src, out, w=w, h=h, fov=fov, swap=swap, interp=interp,
