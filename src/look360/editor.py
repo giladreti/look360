@@ -41,6 +41,7 @@ from . import detect
 from .enhance import enhance_plan
 from .fog import FOG_STRENGTH, estimate_fog_tables
 from .gyro import build_flowstate_rotations, video_frame_index
+from .insv import video_frame_count
 from .mctf import (GRADE_KEYS, GRADE_LIMITS, LOOK_TITLES, LOOKS, Finish, grade_value, grade_values, look_name,
                    look_values)
 from .media import inspect, paired_proxy
@@ -192,12 +193,29 @@ def editor_proxy(plan: dict, insv: Path, *, show_progress: bool = True) -> Path:
             pass
     out = insv.parent / "processed" / "proxies" / f"{insv.stem}.mp4"
     alt = Path.cwd() / "processed" / "proxies" / f"{insv.stem}.mp4"
-    for cand in (alt, out):
-        if cand.is_file():
+    frames = video_frame_count(insv)
+
+    def complete(path: Path) -> bool:
+        if not frames:
+            return True
+        n = video_frame_count(path)
+        # Some original X4 previews have one extra final picture.
+        return frames <= n <= frames + 1
+
+    for cand in dict.fromkeys((alt, out)):
+        if cand.is_file() and complete(cand):
             return cand
     out = alt if alt.parent.is_dir() else out
+    if out.exists():
+        # An incomplete cached stitch can still have sound for the whole clip.
+        # Leave the old file alone and reuse the corrected copy on subsequent opens.
+        out = out.with_name(f"{insv.stem}.{frames}f.mp4")
+        if out.is_file() and complete(out):
+            return out
     out.parent.mkdir(parents=True, exist_ok=True)
     lrv = paired_proxy(insv)
+    if lrv is not None and not complete(lrv):
+        lrv = None
     stitch_src = lrv if lrv is not None else insv
     size = None
     if lrv is not None:
@@ -206,9 +224,14 @@ def editor_proxy(plan: dict, insv: Path, *, show_progress: bool = True) -> Path:
     if show_progress:
         print(f"stitching a preview proxy from {stitch_src.name} -> {out}")
     dive = bool(plan.get("dive_case"))
-    stitch_one(stitch_src, out, quality="proxy", size=size, quiet=not show_progress,
-               dive_case="on" if dive else "off",
-               water_segments=[tuple(s) for s in plan.get("water", [])] if dive else None)
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        built = Path(tmp) / out.name
+        stitch_one(stitch_src, built, quality="proxy", size=size, quiet=not show_progress,
+                   dive_case="on" if dive else "off",
+                   water_segments=[tuple(s) for s in plan.get("water", [])] if dive else None)
+        if not complete(built):
+            raise LookError(f"could not create a complete preview for {insv.name}")
+        built.replace(out)
     return out
 
 

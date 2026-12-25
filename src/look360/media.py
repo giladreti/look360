@@ -128,7 +128,7 @@ def _corners_dark(path: Path) -> bool | None:
         return None
 
 
-_NAME_RE = re.compile(r"^(?:VID|IMG|LRV)_(\d{8}_\d{6})_\d{2}_(\d+)$", re.I)
+_NAME_RE = re.compile(r"^(?:VID|IMG|LRV)_(\d{8}_\d{6})_\d{2}_(\d+(?:-trim)*)$", re.I)
 
 
 def paired_proxy(path: Path) -> Path | None:
@@ -137,6 +137,9 @@ def paired_proxy(path: Path) -> Path | None:
     Insta360 names them by capture stamp plus a sequence number, e.g.
     ``VID_20181006_160646_00_011.insv`` <-> ``LRV_20181006_160646_01_011.lrv``.
     """
+    same_stem = Path(path).with_suffix(".lrv")
+    if Path(path).suffix.lower() == ".insv" and same_stem.is_file():
+        return same_stem
     m = _NAME_RE.match(Path(path).stem)
     if not m:
         return None
