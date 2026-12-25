@@ -232,9 +232,10 @@ def cmd_plan(args):
 
 def _denoise_arg(text: str):
     try:
-        return "auto" if text.strip().lower() == "auto" else int(text)
+        text = text.strip().lower()
+        return text if text in ("auto", "iso") else int(text)
     except ValueError:
-        raise argparse.ArgumentTypeError("expected auto or a number of frames") from None
+        raise argparse.ArgumentTypeError("expected auto, iso or a number of frames") from None
 
 
 def _render_input(args):
@@ -774,8 +775,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="direct renders: take out the flicker of 50 / 60 Hz lamps")
     p.add_argument("--defringe", type=float, nargs="?", const=1.0, default=None, metavar="STRENGTH",
                    help="direct renders: take the violet out of fringes beside burnt-out areas (0..1, default 1)")
-    p.add_argument("--denoise", type=_denoise_arg, default=None, metavar="auto|N",
-                   help="direct renders: \"auto\" cleans in two passes, as strongly as the shot's own noise asks for; "
+    p.add_argument("--denoise", type=_denoise_arg, default=None, metavar="auto|iso|N",
+                   help="direct renders: \"auto\" cleans in two passes, every place as strongly as its own noise asks "
+                        "for; \"iso\" does it by the ISO the camera wrote down, the same everywhere; "
                         "a number cleans up the camera encoder's ripple / block / mush with a "
                         "motion-compensated filter over N frames on each side (2 is a good value, 0 = off); "
                         "the shot is stitched at 2/3 size, cleaned and enlarged. Overrides the plan's "

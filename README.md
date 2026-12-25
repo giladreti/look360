@@ -221,7 +221,7 @@ written by hand or by a program:
 | `color_match` | plan, shot | bring the two lenses to one brightness and colour |
 | `defringe` | plan, shot | take the violet out of fringes beside burnt-out areas (`true`, or a strength from 0 to 1) |
 | `deflicker` | plan, shot | take out the flicker of lamps on 50 / 60 Hz mains |
-| `denoise`, `fade` | plan, shot | clean-up, `"auto"` (as strong as the shot's noise asks for) or a number; fade in and out, in seconds |
+| `denoise`, `fade` | plan, shot | clean-up: `"auto"` (every patch as strongly as its noise asks for), `"iso"` (by the camera's ISO) or a number; fade in and out, in seconds |
 | `bits` | plan, shot | `10` renders HEVC with 10 bits per sample |
 | `dive_case`, `water` | plan | dive-case footage and the time spans spent under water |
 | `objects` | plan | named directions over time, for the editor's Objects tab |

@@ -115,6 +115,36 @@ def timing(path: Path) -> Timing:
         return Timing()
 
 
+def frame_iso(path: Path, start: int, n: int) -> np.ndarray | None:
+    """The ISO the camera wrote down for pictures ``start`` ... ``start + n`` of a clip, or ``None`` where the file
+    does not say.  Record 9 has a 48 byte row per exposure: its time in ms, and at byte 18 a number whose
+    upper 13 bits are the ISO in units of 100 / 64 (Insta360's MediaSDK reads it so).  Values under 100 are no
+    reading; the ones around them stand in."""
+    clock = timing(path)
+    try:
+        with path.open("rb") as f:
+            rec = directory(f, path.stat().st_size)
+            rows = record(f, rec, 9)
+            stamps = np.frombuffer(record(f, rec, 4), "<u8")[::2].astype(np.float64)
+    except (OSError, struct.error, ValueError):
+        return None
+    if not rows or len(rows) % 48:
+        return None
+    iso = (np.frombuffer(rows, "<u2").reshape(-1, 24)[:, 9].astype(np.int64) >> 3) * 100 >> 6
+    ms = np.frombuffer(rows, "<u8").reshape(-1, 6)[:, 0].astype(np.float64)
+    good = iso >= 100
+    if not good.any() or np.any(np.diff(ms) < 0):
+        return None
+    if clock.mapped_ts:
+        at = np.asarray(clock.mapped_ts, np.float64)
+    elif clock.trim_start is not None:
+        at = stamps[clock.trim_start:]
+    else:
+        return None
+    at = at[start:start + n]
+    return np.interp(at / 1000.0, ms[good], iso[good]) if len(at) == n else None
+
+
 @functools.lru_cache(maxsize=16)
 def _timing(path: Path, size: int, mtime_ns: int) -> Timing:
     with path.open("rb") as f:

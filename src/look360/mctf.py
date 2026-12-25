@@ -32,6 +32,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
+
 from .fog import FOG_STRENGTH
 from .lensguard import guard_mode
 from .lensfix import P010_CL
@@ -178,15 +180,35 @@ GUIDED_H = 0.0085            # difference on the first pass' picture (luma) at w
 GUIDED_HC = 0.008            # the same for chroma
 GUIDED_SPATIAL_W = 0.8       # a place in the same frame counts this much of one in another frame
 
+# "denoise": "auto" -- the strength of every 8 px block from its own noise: what does not come back in the
+# neighbouring frames once the motion is taken out
+NOISE_SLIP = 1.75            # px a block may lie beside its match: a difference this much of its gradient explains is no noise
+NOISE_COARSE = (0.10, 0.16)  # share of the difference left when it is averaged over 6 px: noise up to the first, a failed
+                             # match from the second on
+NOISE_CLEAN = 0.8            # noise (levels of 255, working picture) up to which the shot's own strength is enough
+NOISE_GAIN = 0.8             # strength per level above that
+NOISE_TOP = 1.25             # ... up to this
+STRENGTH_SPAN = 2.0          # strength the full scale of the map stands for
 
-def denoise_value(d) -> tuple[int, bool]:
-    """A plan's ``"denoise"`` -> (neighbour frames on each side, two guided passes?)."""
-    if isinstance(d, str) and d.strip().lower() == "auto":
-        return MCTF_RADIUS, True
+# "denoise": "iso" -- the strength from the sensitivity the camera wrote down for the frame
+ISO_STRENGTH = ((100, 1.25), (200, 1.35), (400, 1.45), (800, 1.6), (1600, 1.8), (5000, 2.0))
+
+
+def iso_strength(iso):
+    """Strength of the clean-up at an ISO (a number or an array): straight lines between ``ISO_STRENGTH`` over log ISO."""
+    x, y = zip(*ISO_STRENGTH)
+    return np.interp(np.log2(np.maximum(iso, 1.0)), np.log2(x), y)
+
+
+def denoise_value(d) -> tuple[int, str]:
+    """A plan's ``"denoise"`` -> (neighbour frames on each side, what sets the strength of the two guided
+    passes: ``"auto"``, ``"iso"`` or, for the plain clean-up, ``""``)."""
+    if isinstance(d, str) and d.strip().lower() in ("auto", "iso"):
+        return MCTF_RADIUS, d.strip().lower()
     try:
-        return (MCTF_RADIUS if d is True else max(0, int(d or 0))), False
+        return (MCTF_RADIUS if d is True else max(0, int(d or 0))), ""
     except (TypeError, ValueError):
-        raise LookError(f"denoise: expected \"auto\" or a number of frames, not {d!r}") from None
+        raise LookError(f"denoise: expected \"auto\", \"iso\" or a number of frames, not {d!r}") from None
 
 
 def bits_value(v) -> int:
@@ -220,7 +242,10 @@ class Finish:
     rolling_shutter: float = 0.0     # sensor readout in ms to correct for (-1 = the camera file's own value, 0 = off)
     vibrance: float = 0.0            # colour for what has little of it (-1..1)
     blackpoint: float = 0.0          # + deepens the darkest tones, - lifts them (-1..1)
-    guided: bool = False             # the clean-up in two passes ("denoise": "auto"): the second is guided by the first
+    guided: str = ""                 # the clean-up in two passes, the second guided by the first: "auto" (as strong as
+                                     # the noise of each place asks for) or "iso" (as the camera's ISO does)
+    strengths: tuple[float, ...] = ()    # "iso": the strength of every frame of the shot
+    floor: float = 0.35              # "auto": the least strength anywhere, from the shot's finest grain
     color_match: bool = False        # bring the two lenses to one brightness and colour (see look360.lensfix)
     lens_guard: str = "legacy"
     parallax: bool = False           # one parallax per degree along the seam (see look360.seamlens); on for every plan
@@ -637,7 +662,7 @@ inline void frame_y(__read_only image2d_t nb, __read_only image2d_t lo, __read_o
 }
 
 inline void frame_uv(__read_only image2d_t nb, __read_only image2d_t lo, __read_only image2d_t mvc, int j,
-                     float2 uv, int2 dsz, int index, const float4 *p0, float2 *acc, float *wsum)
+                     float2 uv, int2 dsz, int index, const float4 *p0, float hc, float2 *acc, float *wsum)
 {
     const sampler_t lin = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
     int ok;
@@ -648,7 +673,7 @@ inline void frame_uv(__read_only image2d_t nb, __read_only image2d_t lo, __read_
     for (int i = 0; i < NT; i++) {
         float2 q = p + (float2)(TP_OFF[2 * i], TP_OFF[2 * i + 1]) * px;
         float4 cv = read_imagef(nb, lin, q);
-        float w = GAIN[j] * exp(-patch_dc(lo, q, 2.0f * px, p0) / (HC * HC));
+        float w = GAIN[j] * exp(-patch_dc(lo, q, 2.0f * px, p0) / (hc * hc));
         *acc += w * (float2)(cv.x, cv.y);
         *wsum += w;
     }
@@ -660,7 +685,7 @@ inline void frame_uv(__read_only image2d_t nb, __read_only image2d_t lo, __read_
 // average away, anything that differs (an edge, an object passing) is left out.
 __kernel void mctf_merge(__write_only image2d_t dst, unsigned int index, __read_only image2d_t cur@NB_ARGS@,
                          __read_only image2d_t lc@LO_ARGS@,
-                         __read_only image2d_t mv, __read_only image2d_t mvc)
+                         __read_only image2d_t mv, __read_only image2d_t mvc@NM_ARGS@)
 {
     const sampler_t nst = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;
     const sampler_t lin = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
@@ -673,12 +698,13 @@ __kernel void mctf_merge(__write_only image2d_t dst, unsigned int index, __read_
     float4 p0[5];
     patch_get(lc, uv, 2.0f * px, p0);
     if (dsz.x < OUT_W) {
+        float hc = HC * @KS_UV@;
         float2 acc = (float2)(c.x, c.y);
         float wsum = 1.0f;
         for (int i = 0; i < NS; i++) {
             float2 q = uv + (float2)(SP_OFF[2 * i], SP_OFF[2 * i + 1]) * px;
             float4 cv = read_imagef(cur, lin, q);
-            float w = exp(-patch_dc(lc, q, 2.0f * px, p0) / (HC * HC));
+            float w = exp(-patch_dc(lc, q, 2.0f * px, p0) / (hc * hc));
             acc += w * (float2)(cv.x, cv.y);
             wsum += w;
         }
@@ -692,7 +718,7 @@ __kernel void mctf_merge(__write_only image2d_t dst, unsigned int index, __read_
     }
     // stronger in the shadows, where the camera's encoder gave up first
     float yl = clamp((p0[0].x - 0.0627f) / 0.8588f, 0.0f, 1.0f);
-    float h1 = H1 * (1.0f + SHADOW * (1.0f - yl) * (1.0f - yl));
+    float h1 = H1 * @KS_Y@ * (1.0f + SHADOW * (1.0f - yl) * (1.0f - yl));
     float ih1 = 1.0f / (h1 * h1);
     float ih0 = 1.0f / (H0 * H0 * (h1 / H1) * (h1 / H1));
     float fl = 0.16f * h1 * h1;
@@ -756,7 +782,7 @@ inline void near_y(__read_only image2d_t nb, __read_only image2d_t g, __read_onl
     }
 }
 inline void near_uv(__read_only image2d_t nb, __read_only image2d_t g, __read_only image2d_t mvc, int j, float2 uv, int2 dsz,
-                    int index, const float2 *p0, float2 *acc, float *wsum)
+                    int index, const float2 *p0, float hc, float2 *acc, float *wsum)
 {
     const sampler_t lin = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
     int ok;
@@ -766,14 +792,14 @@ inline void near_uv(__read_only image2d_t nb, __read_only image2d_t g, __read_on
     for (int i = 0; i < NT; i++) {
         float2 q = p + (float2)(TP_OFF[2 * i], TP_OFF[2 * i + 1]) * px;
         float4 cv = read_imagef(nb, lin, q);
-        float w = GAIN[j] * exp(-diff_uv(g, q, px, p0) / (HC * HC));
+        float w = GAIN[j] * exp(-diff_uv(g, q, px, p0) / (hc * hc));
         *acc += w * (float2)(cv.x, cv.y);
         *wsum += w;
     }
 }
 
 __kernel void mctf_guided(__write_only image2d_t dst, unsigned int index, __read_only image2d_t cur@NB_ARGS@,
-                          __read_only image2d_t gc@G_ARGS@, __read_only image2d_t mv, __read_only image2d_t mvc)
+                          __read_only image2d_t gc@G_ARGS@, __read_only image2d_t mv, __read_only image2d_t mvc@NM_ARGS@)
 {
     const sampler_t nst = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;
     const sampler_t lin = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
@@ -789,12 +815,13 @@ __kernel void mctf_guided(__write_only image2d_t dst, unsigned int index, __read
             float4 g = read_imagef(gc, nst, loc + (int2)(k % 3 - 1, k / 3 - 1));
             p0[k] = (float2)(g.x, g.y);
         }
+        float hc = HC * @KS_UV@;
         float2 acc = (float2)(c.x, c.y);
         float wsum = 1.0f;
         for (int i = 0; i < NS; i++) {
             float2 q = uv + (float2)(SP_OFF[2 * i], SP_OFF[2 * i + 1]) * px;
             float4 cv = read_imagef(cur, lin, q);
-            float w = SPATIAL_W * exp(-diff_uv(gc, q, px, p0) / (HC * HC));
+            float w = SPATIAL_W * exp(-diff_uv(gc, q, px, p0) / (hc * hc));
             acc += w * (float2)(cv.x, cv.y);
             wsum += w;
         }
@@ -806,7 +833,7 @@ __kernel void mctf_guided(__write_only image2d_t dst, unsigned int index, __read
     float p0[9];
     for (int k = 0; k < 9; k++) p0[k] = read_imagef(gc, nst, loc + (int2)(k % 3 - 1, k / 3 - 1)).x;
     float yl = clamp((p0[4] - 0.0627f) / 0.8588f, 0.0f, 1.0f);
-    float h = H1 * (1.0f + SHADOW * (1.0f - yl) * (1.0f - yl));
+    float h = H1 * @KS_Y@ * (1.0f + SHADOW * (1.0f - yl) * (1.0f - yl));
     float ih = 1.0f / (h * h);
     float acc = c.x;
     float wsum = 1.0f;
@@ -817,7 +844,93 @@ __kernel void mctf_guided(__write_only image2d_t dst, unsigned int index, __read
         wsum += w;
     }
 @Y_TAPS@
+#if DEBUG_W == 2
+    acc = 0.0627f + 0.8588f * 0.5f * @KS_Y@; wsum = 1.0f;
+#endif
     write_imagef(dst, loc, (float4)(acc / wsum, 0.0f, 0.0f, 1.0f));
+}
+"""
+
+# "denoise": "auto": how strong the clean-up is, block by block.  ``mctf_noise`` measures what a block and its
+# match in the frame before and after do not share: noise changes from frame to frame, texture comes back.  Where
+# the match is off, texture is left as well, and two things tell: it goes with the block's gradients (on the
+# quarter-size picture, which has no noise to speak of), and it is still there when the difference is averaged
+# over a few pixels.  The smaller of the two frames counts, so that something uncovered in one of them does not.
+# ``mctf_level`` evens the map out and makes it a strength.
+_MCTF_NOISE = r"""
+#define LAST @LAST@
+__kernel void mctf_noise(__write_only image2d_t dst, unsigned int index, __read_only image2d_t l2,
+                         __read_only image2d_t mv, __read_only image2d_t cur, __read_only image2d_t na,
+                         __read_only image2d_t nb)
+{
+    const sampler_t nst = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;
+    const sampler_t lin = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
+    int2 loc = (int2)(get_global_id(0), get_global_id(1));
+    int2 dsz = get_image_dim(dst);
+    if (loc.x >= dsz.x || loc.y >= dsz.y) return;
+    if (dsz.x < GW) { write_imagef(dst, loc, (float4)(0.5f, 0.5f, 0.0f, 1.0f)); return; }
+    int2 fsz = (int2)(OUT_W, OUT_H);
+    float2 px = 1.0f / (float2)((float)OUT_W, (float)OUT_H);
+    float best = -1.0f;
+    for (int k = 0; k < 2; k++) {
+        int j = NB / 2 - 1 + k;
+        if ((int)index + OFFS[j] < 0 || (int)index + OFFS[j] > LAST) continue;
+        float df[100];
+        float s = 0.0f, s2 = 0.0f, g2 = 0.0f;
+        int n = 0;
+        for (int c = 0; c < 100; c++) {
+            int2 at = clamp(loc * 8 + 4 + (int2)(c % 10, c / 10) * 2 - 9, (int2)(0, 0), fsz - 1);
+            float2 uv = (convert_float2(at) + 0.5f) * px;
+            int ok;
+            float2 q = reproject(uv, (int)index, OFFS[j], &ok) + motion_y(mv, uv, j) * px;
+            if (!ok || q.x < 3.0f * px.x || q.x > 1.0f - 3.0f * px.x || q.y < 3.0f * px.y || q.y > 1.0f - 3.0f * px.y) break;
+            float d = read_imagef(cur, nst, at).x - (k ? sample_cubic(nb, q, fsz) : sample_cubic(na, q, fsz)).x;
+            float gx = read_imagef(l2, lin, uv + (float2)(4.0f * px.x, 0.0f)).x - read_imagef(l2, lin, uv - (float2)(4.0f * px.x, 0.0f)).x;
+            float gy = read_imagef(l2, lin, uv + (float2)(0.0f, 4.0f * px.y)).x - read_imagef(l2, lin, uv - (float2)(0.0f, 4.0f * px.y)).x;
+            df[c] = d;
+            s += d; s2 += d * d; g2 += (gx * gx + gy * gy) / 64.0f;
+            n++;
+        }
+        if (n < 100) continue;                             // at the edge of the picture: what is beside it decides
+        float m = s * 0.01f;
+        float all = max(s2 * 0.01f - m * m, 0.0f);
+        float wide = 0.0f;
+        for (int c = 0; c < 64; c++) {
+            int o = c / 8 * 10 + c % 8;
+            float a = (df[o] + df[o + 1] + df[o + 2] + df[o + 10] + df[o + 11] + df[o + 12]
+                       + df[o + 20] + df[o + 21] + df[o + 22]) / 9.0f - m;
+            wide += a * a / 64.0f;
+        }
+        float v = max(all - @SLIP@ * @SLIP@ * g2 * 0.01f, 0.0f) * 0.5f
+                * clamp((@FAILED@ - wide / (all + 3.0e-6f)) / (@FAILED@ - @COARSE@), 0.0f, 1.0f);
+        best = best < 0.0f ? v : min(best, v);
+    }
+    write_imagef(dst, loc, (float4)(clamp(sqrt(max(best, 0.0f)) * 16.0f, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f));
+}
+"""
+
+_MCTF_LEVEL = r"""
+__kernel void mctf_level(__write_only image2d_t dst, unsigned int index, __read_only image2d_t src)
+{
+    const sampler_t nst = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;
+    int2 loc = (int2)(get_global_id(0), get_global_id(1));
+    int2 dsz = get_image_dim(dst);
+    if (loc.x >= dsz.x || loc.y >= dsz.y) return;
+    if (get_image_channel_order(src) != CLK_R) { write_imagef(dst, loc, (float4)(0.5f, 0.5f, 0.0f, 1.0f)); return; }
+    float v[25];
+    for (int k = 0; k < 25; k++) {
+        float x = read_imagef(src, nst, loc + 2 * (int2)(k % 5 - 2, k / 5 - 2)).x;
+        int i = k;
+        for (; i > 0 && v[i - 1] > x; i--) v[i] = v[i - 1];
+        v[i] = x;
+    }
+    // Noise changes slowly over the picture, and a block with a gradient of its own reads low: the upper middle
+    // of the 25 around it.  A stray block does not count.
+    float m = 0.0f;
+    for (int k = 14; k < 21; k++) m += v[k];
+    m *= 255.0f / (7.0f * 16.0f);
+    float s = max(@BASE@, min(@TOP@, 0.4f + @GAIN@ * (m - @CLEAN@)));
+    write_imagef(dst, loc, (float4)(clamp(s / @SPAN@, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f));
 }
 """
 
@@ -1135,6 +1248,16 @@ def mctf_graph(
         offs = [k for k in range(-radius, radius + 1) if k != 0]
         nb = len(offs)
         k_s = max(0.1, fin.strength)
+        by_place, by_frame = fin.guided == "auto", fin.guided == "iso"
+        ks = {"NM_ARGS": "", "KS_Y": "1.0f", "KS_UV": "1.0f"}
+        if by_place:
+            ks = {"NM_ARGS": ", __read_only image2d_t nm, __read_only image2d_t nmc",
+                  "KS_Y": f"({STRENGTH_SPAN:.1f}f * read_imagef(nm, lin, uv).x)",
+                  "KS_UV": f"({STRENGTH_SPAN:.1f}f * read_imagef(nmc, lin, uv).x)"}
+        elif by_frame:
+            ks["KS_Y"] = ks["KS_UV"] = "FRAME_S[min((int)index, N_S - 1)]"
+        frame_s = (f"#define N_S {len(fin.strengths)}\n__constant float FRAME_S[N_S] = {{ "
+                   + ", ".join(f"{s:.4f}f" for s in fin.strengths) + " };\n") if by_frame else ""
         header = sub(_MCTF_HEADER, {
             "OUT_W": str(w), "OUT_H": str(h), "GW": str(gw), "GH": str(gh), "NB": str(nb),
             "N_VIEW": str(len(world_mats) if world_mats else 0),
@@ -1161,33 +1284,37 @@ def mctf_graph(
                 for i in range(nb)),
         }))
         merge_path = td / "mctf_merge.cl"
-        merge_path.write_text(head + header + sub(_MCTF_MERGE, {
+        debug = {"weights": "1", "strength": "2"}.get(os.environ.get("LOOK360_MCTF_DEBUG", ""), "0")
+        merge_path.write_text(head + header + frame_s + sub(_MCTF_MERGE, ks | {
             "H1": f"{MCTF_H_LUMA * k_s:.6f}f", "H0": f"{MCTF_H_LUMA * MCTF_H_PIXEL * k_s:.6f}f",
             "HC": f"{MCTF_H_CHROMA * k_s:.6f}f", "SHADOW": f"{MCTF_SHADOW:.4f}f",
             "NS": str(len(MCTF_SPATIAL)), "NT": str(len(MCTF_TEMPORAL)),
             "SP_OFF": flat(MCTF_SPATIAL), "TP_OFF": flat(MCTF_TEMPORAL),
-            "DEBUG_W": "1" if os.environ.get("LOOK360_MCTF_DEBUG") == "weights" else "0",
+            "DEBUG_W": "1" if debug == "1" else "0",
             "NB_ARGS": nb_args, "LO_ARGS": lo_args,
             "Y_TAPS": "\n".join(
                 f"    frame_y(n{i}, l{i}, mv, {i}, uv, dsz, (int)index, c.x, p0, ih1, ih0, fl, &acc, &wsum);"
                 for i in range(nb)),
             "UV_TAPS": "\n".join(
-                f"        frame_uv(n{i}, l{i}, mvc, {i}, uv, dsz, (int)index, p0, &acc, &wsum);"
+                f"        frame_uv(n{i}, l{i}, mvc, {i}, uv, dsz, (int)index, p0, hc, &acc, &wsum);"
                 for i in range(nb)),
         }))
         labels = lambda p: "".join(f"[{p}{i}]" for i in range(nb))                                            # noqa: E731
-        two = fin.guided
-        lines.append(f"[{cur}]split={4 if two else 3}[mc_c][mc_n][mc_p]" + ("[mc_c2]" if two else ""))
+        two = bool(fin.guided)
+        lines.append(f"[{cur}]split={3 + two + by_place}[mc_c][mc_n][mc_p]"
+                     + ("[mc_c2]" if two else "") + ("[mc_c3]" if by_place else ""))
         lines.append(f"{dn_first('mc_p', l1, 'nv_a')},split=2[mc_l1][mc_l1b]")
         lines.append(f"[mc_l1b]{dn(l2)},split=2[mc_l2][mc_l2b]")
         lines.append(f"[mc_l2b]{dn((gw, gh))},split={nb + 1 + (1 if need_low else 0)}[mc_l3c]{labels('mc_l3s')}"
                      + ("[mc_low]" if need_low else ""))
         # the half-size low-pass feeds both the motion refinement and the neighbourhood matching
         lines.append(f"[mc_l1]split={2 * nb + 2}[mc_l1c][mc_l1d]{labels('mc_l1s')}{labels('mc_l1t')}")
-        lines.append(f"[mc_l2]split={nb + 1}[mc_l2c]{labels('mc_l2s')}")
+        lines.append(f"[mc_l2]split={nb + 1 + by_place}[mc_l2c]{labels('mc_l2s')}" + ("[mc_l2n]" if by_place else ""))
         lines.append(f"[mc_n]split={nb}{labels('mc_fs')}")
         for i, k in enumerate(offs):
-            lines.append(f"[mc_fs{i}]{shift(k)}" + (f",split=2[mc_f{i}][mc_e{i}]" if two else f"[mc_f{i}]"))
+            near = by_place and abs(k) == 1
+            lines.append(f"[mc_fs{i}]{shift(k)}" + (f",split={2 + near}[mc_f{i}][mc_e{i}]" + (f"[mc_n{k + 1}]" if near else "")
+                                                    if two else f"[mc_f{i}]"))
             lines.append(f"[mc_l1s{i}]{shift(k)}[mc_h{i}]")
             lines.append(f"[mc_l1t{i}]{shift(k)}[mc_p{i}]")
             lines.append(f"[mc_l2s{i}]{shift(k)}[mc_m{i}]")
@@ -1209,32 +1336,49 @@ def mctf_graph(
                      + (",split=2[mc_mvc][mc_mvc2]" if two else "[mc_mvc]"))
         if two:
             assert lines[-6].endswith("split=2[mc_mv][mc_mvd]")
-            lines[-6] = lines[-6].replace("split=2[mc_mv][mc_mvd]", "split=3[mc_mv][mc_mvd][mc_mv2nd]")
-        lines.append(f"[mc_c]{labels('mc_f')}[mc_l1d]{labels('mc_p')}[mc_mv][mc_mvc]program_opencl="
-                     f"source={merge_path}:kernel=mctf_merge:inputs={2 * nb + 4}:size={w}x{h}[mc_out]")
+            lines[-6] = lines[-6].replace("split=2[mc_mv][mc_mvd]", f"split={3 + by_place}[mc_mv][mc_mvd][mc_mv2nd]"
+                                          + ("[mc_mv3rd]" if by_place else ""))
+        if by_place:
+            pick, n_path, v_path = _MCTF_MERGE.split("inline float4 cubic_w")[1], td / "mctf_noise.cl", td / "mctf_level.cl"
+            n_path.write_text(head + header + "inline float4 cubic_w" + pick.split("inline float2 motion_uv")[0]
+                              + sub(_MCTF_NOISE, {"LAST": str(n_frames - 1), "SLIP": f"{NOISE_SLIP:.4f}f", "COARSE": f"{NOISE_COARSE[0]:.4f}f",
+                                                "FAILED": f"{NOISE_COARSE[1]:.4f}f"}))
+            v_path.write_text(sub(_MCTF_LEVEL, {"BASE": f"{fin.floor:.4f}f", "TOP": f"{NOISE_TOP:.4f}f",
+                                                "GAIN": f"{NOISE_GAIN:.4f}f", "CLEAN": f"{NOISE_CLEAN:.4f}f",
+                                                "SPAN": f"{STRENGTH_SPAN:.1f}f"}))
+            lines.append(f"[mc_l2n][mc_mv3rd][mc_c3][mc_n0][mc_n2]program_opencl=source={n_path}:kernel=mctf_noise:inputs=5"
+                         f":size={gw}x{gh},program_opencl=source={v_path}:kernel=mctf_level:size={gw}x{gh}"
+                         f",split=3[mc_nm][mc_nm2][mc_nmd]")
+            # the chroma passes read it from chroma planes, like the vectors
+            lines.append("[mc_nmd]hwdownload,format=nv12,extractplanes=y,split=3[mc_ny][mc_nu][mc_nv]")
+            lines.append(f"[mc_ny]pad={2 * gw}:{2 * gh}:0:0[mc_ny2]")
+            lines.append("[mc_ny2][mc_nu][mc_nv]mergeplanes=0x001020:yuv420p,format=nv12,hwupload,split=2[mc_nmc][mc_nmc2]")
+        nm, nm2 = ("[mc_nm][mc_nmc]", "[mc_nm2][mc_nmc2]") if by_place else ("", "")
+        lines.append(f"[mc_c]{labels('mc_f')}[mc_l1d]{labels('mc_p')}[mc_mv][mc_mvc]{nm}program_opencl="
+                     f"source={merge_path}:kernel=mctf_merge:inputs={2 * nb + 4 + 2 * by_place}:size={w}x{h}[mc_out]")
         cur = "mc_out"
         if two:
             # second pass: the first one's result tells which candidates show the same thing; what is
             # averaged are the pictures as they were shot
             g_path = td / "mctf_guided.cl"
-            g_path.write_text(head + header + sub(_MCTF_MERGE.split("// Motion beyond")[0] + "// Motion beyond"
+            g_path.write_text(head + header + frame_s + sub(_MCTF_MERGE.split("// Motion beyond")[0] + "// Motion beyond"
                                                   + _MCTF_MERGE.split("// Motion beyond")[1].split("// The pixel's neigh")[0]
-                                                  + _MCTF_GUIDED, {
+                                                  + _MCTF_GUIDED, ks | {
                 "H1": f"{GUIDED_H * k_s:.6f}f", "H0": "0.0f", "HC": f"{GUIDED_HC * k_s:.6f}f",
-                "SHADOW": f"{MCTF_SHADOW:.4f}f", "DEBUG_W": "0",
+                "SHADOW": f"{MCTF_SHADOW:.4f}f", "DEBUG_W": debug,
                 "NS": str(len(GUIDED_SPATIAL)), "NT": str(len(GUIDED_TEMPORAL)),
                 "SP_OFF": flat(GUIDED_SPATIAL), "TP_OFF": flat(GUIDED_TEMPORAL),
                 "SPATIAL_W": f"{GUIDED_SPATIAL_W:.4f}f",
                 "NB_ARGS": nb_args, "G_ARGS": "".join(f", __read_only image2d_t g{i}" for i in range(nb)),
                 "Y_TAPS": "\n".join(f"    near_y(n{i}, g{i}, mv, {i}, uv, dsz, (int)index, p0, ih, &acc, &wsum);" for i in range(nb)),
-                "UV_TAPS": "\n".join(f"        near_uv(n{i}, g{i}, mvc, {i}, uv, dsz, (int)index, p0, &acc, &wsum);"
+                "UV_TAPS": "\n".join(f"        near_uv(n{i}, g{i}, mvc, {i}, uv, dsz, (int)index, p0, hc, &acc, &wsum);"
                                      for i in range(nb)),
             }))
             lines[-1] = lines[-1][:-len("[mc_out]")] + f",split={nb + 1}[mc_g0c]{labels('mc_gs')}"
             for i, k in enumerate(offs):
                 lines.append(f"[mc_gs{i}]{shift(k)}[mc_gd{i}]")
-            lines.append(f"[mc_c2]{labels('mc_e')}[mc_g0c]{labels('mc_gd')}[mc_mv2nd][mc_mvc2]program_opencl="
-                         f"source={g_path}:kernel=mctf_guided:inputs={2 * nb + 4}:size={w}x{h}[mc_out]")
+            lines.append(f"[mc_c2]{labels('mc_e')}[mc_g0c]{labels('mc_gd')}[mc_mv2nd][mc_mvc2]{nm2}program_opencl="
+                         f"source={g_path}:kernel=mctf_guided:inputs={2 * nb + 4 + 2 * by_place}:size={w}x{h}[mc_out]")
         low_label = "mc_low" if need_low else None
 
     if fin.grades or (out_w, out_h) != (w, h):

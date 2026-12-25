@@ -63,7 +63,8 @@ from .calib import _dive_case_on, parse_insv_calibration, seam_base
 from .media import MediaInfo, inspect
 from .fog import estimate_fog_tables
 from .lensfix import LensFix, denoise_strength, measure_flicker, measure_noise
-from .mctf import Finish, denoise_value, mctf_graph
+from .insv import frame_iso
+from .mctf import NOISE_TOP, Finish, denoise_value, iso_strength, mctf_graph
 from .stitch import (BLEND_REACH, DEFAULT_DIVE_AIR_FOV, DEFAULT_DIVE_WATER_CUBIC, DEFAULT_DIVE_WATER_FOV,
                      DiveSpec, RollingShutter, _color_range, dive_fill_taps, dive_filter_graph, encoder,
                      flow_filter_graph, run_gpu_ffmpeg, stitch_one, v_fov, view_half_width)
@@ -994,12 +995,25 @@ def _reframe_direct(
     if shot.curves and fin is not None and fin.denoise > 0:
         raise LookError(f"shot '{shot.name}': the clean-up pass (\"denoise\") needs one plain projection for the "
                         "whole shot; this shot changes its flattening between keyframes")
-    if fin is not None and fin.guided and fin.denoise > 0:
-        # "auto": as strong as this shot's noise asks for ("denoise_strength" scales it)
+    if fin is not None and fin.guided == "iso" and fin.denoise > 0:
+        iso = frame_iso(insv, f_start, n_out)
+        if iso is None:
+            print(f"  {insv.name} does not say its ISO: \"denoise\": \"auto\" instead")
+            fin = dataclasses.replace(fin, guided="auto")
+        else:
+            by = iso_strength(iso)
+            fin = dataclasses.replace(fin, strengths=tuple(float(s) for s in by))
+            if show_progress:
+                print(f"  ISO {iso.min():.0f}-{iso.max():.0f} -> clean-up at strength "
+                      f"{by.min() * fin.strength:.2f}-{by.max() * fin.strength:.2f}")
+    if fin is not None and fin.guided == "auto" and fin.denoise > 0:
+        # "auto": every place as strong as its own noise asks for, and nowhere less than the shot's finest grain
+        # does ("denoise_strength" scales both)
         noise = measure_noise(insv, [shot.start + (shot.end - shot.start) * q for q in (0.15, 0.5, 0.85)])
-        fin = dataclasses.replace(fin, strength=fin.strength * denoise_strength(noise))
+        fin = dataclasses.replace(fin, floor=denoise_strength(noise))
         if show_progress:
-            print(f"  noise: {noise:.1f} levels of 255 -> clean-up at strength {fin.strength:.2f}")
+            print(f"  noise: {noise:.1f} levels of 255 -> clean-up at strength {fin.floor * fin.strength:.2f}, "
+                  f"up to {max(fin.floor, NOISE_TOP) * fin.strength:.2f} where there is more")
     # with a clean-up pass the shot is stitched at the lens' native scale and enlarged afterwards
     ww, wh = fin.work_size(w, h) if fin else (w, h)
     rolling = None

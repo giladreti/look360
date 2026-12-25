@@ -23,7 +23,7 @@
 ```
 look360 render PLAN.json -o OUT [--w W --h H | --aspect 9:16] [--join FILM.mp4]
         [--cut FROM-TO ...] [--keep FROM-TO ...]
-        [--look NAME] [--grade name=value,...] [--defog [STRENGTH]] [--denoise auto|N]
+        [--look NAME] [--grade name=value,...] [--defog [STRENGTH]] [--denoise auto|iso|N]
         [--no-parallax] [--color-match] [--defringe [STRENGTH]] [--deflicker]
         [--bits 10] [--enhance [STRENGTH]]
         [--no-audio] [-q]
@@ -45,7 +45,8 @@ look360 render PLAN.json -o OUT [--w W --h H | --aspect 9:16] [--join FILM.mp4]
   time left.
 - `--denoise 2` switches the clean-up on (about 2 frames a second at 4K), `--denoise
   0` off.
-- `--denoise auto` measures the shot's noise and cleans as strongly as it asks for.
+- `--denoise auto` measures the noise of every patch and cleans it as strongly as it
+  asks for; `--denoise iso` goes by the ISO the camera recorded, the same everywhere.
 - `--parallax`, `--color-match`, `--deflicker` (or `--no-...`), `--defringe` and
   `--bits 10` switch what the plan keys of those names do, for this run.
 - `--enhance` sets every shot's picture controls from what it looks like, for this run
